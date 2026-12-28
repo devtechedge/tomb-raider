@@ -48,9 +48,18 @@ const _wpPos = new THREE.Vector3();
 const _zone1Bg = new THREE.Color(0xc8a982);
 const _zone2Bg = new THREE.Color(0x13202e);
 const _zone3Bg = new THREE.Color(0x171411);
-const _zone1Fog = new THREE.Color(0xcba87d);
-const _zone2Fog = new THREE.Color(0x132230);
-const _zone3Fog = new THREE.Color(0x1c1712);
+const _zone1Fog = new THREE.Color(0xc59f72);
+const _zone2Fog = new THREE.Color(0x11202e);
+const _zone3Fog = new THREE.Color(0x191410);
+const _zone1Zenith = new THREE.Color(0x3a6a98);
+const _zone2Zenith = new THREE.Color(0x0c1826);
+const _zone3Zenith = new THREE.Color(0x110e0c);
+const _zone1Horizon = new THREE.Color(0xe6be8a);
+const _zone2Horizon = new THREE.Color(0x284d59);
+const _zone3Horizon = new THREE.Color(0x36281c);
+const _zone1Ground = new THREE.Color(0x5b4029);
+const _zone2Ground = new THREE.Color(0x0e1c24);
+const _zone3Ground = new THREE.Color(0x120e0b);
 const _targetBg = new THREE.Color();
 const _targetFog = new THREE.Color();
 const _dummyMat = new THREE.Matrix4();
@@ -100,6 +109,12 @@ export class GameEngine {
   private readonly particleMesh: THREE.InstancedMesh;
   private readonly particles: Particle[] = [];
   private particleCursor = 0;
+
+  // Ambient rising smoke & campfire ember pools
+  private readonly smokePoints: THREE.Points;
+  private readonly smokeData: { ox: number; oy: number; oz: number; life: number; maxLife: number; driftX: number; driftZ: number; scale: number }[] = [];
+  private readonly emberPoints: THREE.Points;
+  private readonly emberData: { ox: number; oy: number; oz: number; life: number; maxLife: number; phase: number }[] = [];
 
   // Game state
   public save: SaveData;
@@ -187,7 +202,7 @@ export class GameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.94;
+    this.renderer.toneMappingExposure = 0.86;
     this.applyGraphicsQuality(this.save.settings.graphicsQuality);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.save.settings.graphicsQuality !== 'performance';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -209,12 +224,12 @@ export class GameEngine {
     const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
     this.camera = new THREE.PerspectiveCamera(58, aspect, 0.15, 320);
 
-    // 3-point warm/cool lighting rig (1 shadow caster with tight frustum following Nadia)
-    this.hemiLight = new THREE.HemisphereLight(0x88b8de, 0x5c3e26, 0.72);
+    // 3-point golden-hour warm/cool lighting rig (1 shadow caster with tight frustum following Nadia)
+    this.hemiLight = new THREE.HemisphereLight(0x5d8cb8, 0x422a18, 0.48);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffd08f, 2.05);
-    this.sunLight.position.set(22, 34, 18);
+    this.sunLight = new THREE.DirectionalLight(0xffb76e, 2.55);
+    this.sunLight.position.set(26, 20, -6);
     this.sunLight.castShadow = !this.isSoftwareGl;
     this.sunLight.shadow.mapSize.set(1024, 1024);
     const d = 26;
@@ -243,7 +258,7 @@ export class GameEngine {
 
     this.traversal = new TraversalSystem(this.scene);
     this.scanner = new ScannerSystem(this.scene);
-    this.enemies = new EnemyManager(this.scene);
+    this.enemies = new EnemyManager(this.scene, this.textures);
 
     // Pooled spark/dust particle instanced mesh
     const pGeo = new THREE.OctahedronGeometry(0.08, 0);
@@ -264,6 +279,76 @@ export class GameEngine {
       this.particleMesh.setMatrixAt(i, _dummyMat);
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
+
+    // Continuous rising campfire & brazier smoke plumes
+    const smokeOrigins = this.world.smokeOrigins.length ? this.world.smokeOrigins : [{ x: -7.5, y: 1.2, z: -7.5, scale: 1 }];
+    const smokeCount = this.isSoftwareGl ? 32 : 64;
+    const smokePos = new Float32Array(smokeCount * 3);
+    for (let i = 0; i < smokeCount; i++) {
+      const origin = smokeOrigins[i % smokeOrigins.length];
+      const maxLife = 2.8 + Math.random() * 1.8;
+      const life = Math.random() * maxLife;
+      this.smokeData.push({
+        ox: origin.x,
+        oy: origin.y,
+        oz: origin.z,
+        life,
+        maxLife,
+        driftX: (Math.random() - 0.5) * 0.45,
+        driftZ: (Math.random() - 0.5) * 0.35 - 0.2,
+        scale: origin.scale,
+      });
+      const t = life / maxLife;
+      smokePos[i * 3] = origin.x + t * 0.3;
+      smokePos[i * 3 + 1] = origin.y + t * 3.8 * origin.scale;
+      smokePos[i * 3 + 2] = origin.z;
+    }
+    const smokeGeo = new THREE.BufferGeometry();
+    smokeGeo.setAttribute('position', new THREE.BufferAttribute(smokePos, 3));
+    const smokeMat = new THREE.PointsMaterial({
+      size: 1.35,
+      map: this.textures.smokeSprite,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+    });
+    this.smokePoints = new THREE.Points(smokeGeo, smokeMat);
+    this.smokePoints.frustumCulled = false;
+    this.scene.add(this.smokePoints);
+
+    // Floating warm campfire embers
+    const emberOrigins = this.world.campfireOrigins.length ? this.world.campfireOrigins : [{ x: -7.5, y: 0.4, z: -7.5 }];
+    const emberCount = this.isSoftwareGl ? 20 : 40;
+    const emberPos = new Float32Array(emberCount * 3);
+    for (let i = 0; i < emberCount; i++) {
+      const origin = emberOrigins[i % emberOrigins.length];
+      const maxLife = 1.6 + Math.random() * 1.4;
+      this.emberData.push({
+        ox: origin.x,
+        oy: origin.y + 0.3,
+        oz: origin.z,
+        life: Math.random() * maxLife,
+        maxLife,
+        phase: Math.random() * Math.PI * 2,
+      });
+      emberPos[i * 3] = origin.x;
+      emberPos[i * 3 + 1] = origin.y + 0.5;
+      emberPos[i * 3 + 2] = origin.z;
+    }
+    const emberGeo = new THREE.BufferGeometry();
+    emberGeo.setAttribute('position', new THREE.BufferAttribute(emberPos, 3));
+    const emberMat = new THREE.PointsMaterial({
+      size: 0.16,
+      color: 0xffaa44,
+      map: this.textures.sparkSprite,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.emberPoints = new THREE.Points(emberGeo, emberMat);
+    this.emberPoints.frustumCulled = false;
+    this.scene.add(this.emberPoints);
 
     this.wireSystemCallbacks();
     this.resetRunState();
@@ -863,40 +948,61 @@ export class GameEngine {
     }
 
     const darkness = this.save.settings.ngPlus.darknessDescent;
+    const skyU = this.world.skyMat.uniforms;
+    const lerpAmt = Math.min(1, dt * 1.8);
     if (this.zone === 'zone1') {
       _targetBg.copy(darkness ? _zone3Bg : _zone1Bg);
       _targetFog.copy(darkness ? _zone3Fog : _zone1Fog);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.032 : 0.011, 2.0, dt);
-      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.25 : 2.35, 2.0, dt);
-      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.18 : 0.95, 2.0, dt);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.032 : 0.0125, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.25 : 2.55, 2.0, dt);
+      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.18 : 0.48, 2.0, dt);
+      skyU.uZenith.value.lerp(darkness ? _zone3Zenith : _zone1Zenith, lerpAmt);
+      skyU.uHorizon.value.lerp(darkness ? _zone3Horizon : _zone1Horizon, lerpAmt);
+      skyU.uGround.value.lerp(darkness ? _zone3Ground : _zone1Ground, lerpAmt);
+      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, darkness ? 0.05 : 0.34, 1.5, dt);
     } else if (this.zone === 'zone2') {
       _targetBg.copy(_zone2Bg);
       _targetFog.copy(_zone2Fog);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.036 : 0.019, 2.0, dt);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.036 : 0.0185, 2.0, dt);
       this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.18 : 0.95, 2.0, dt);
-      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.16 : 0.72, 2.0, dt);
+      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.16 : 0.68, 2.0, dt);
+      skyU.uZenith.value.lerp(_zone2Zenith, lerpAmt);
+      skyU.uHorizon.value.lerp(_zone2Horizon, lerpAmt);
+      skyU.uGround.value.lerp(_zone2Ground, lerpAmt);
+      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.12, 1.5, dt);
     } else {
       _targetBg.copy(_zone3Bg);
       _targetFog.copy(_zone3Fog);
       this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.034 : 0.015, 2.0, dt);
       this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.22 : 1.15, 2.0, dt);
-      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.2 : 0.65, 2.0, dt);
+      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.2 : 0.62, 2.0, dt);
+      skyU.uZenith.value.lerp(_zone3Zenith, lerpAmt);
+      skyU.uHorizon.value.lerp(_zone3Horizon, lerpAmt);
+      skyU.uGround.value.lerp(_zone3Ground, lerpAmt);
+      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.04, 1.5, dt);
+    }
+
+    // Center sky dome around camera to eliminate parallax edges
+    this.world.skyDome.position.set(this.camera.position.x, 0, this.camera.position.z);
+    skyU.uTime.value = this.totalTime;
+    for (const gm of this.world.godRayMats) {
+      gm.uniforms.uTime.value = this.totalTime;
     }
 
     if (this.scene.background instanceof THREE.Color) {
-      this.scene.background.lerp(_targetBg, Math.min(1, dt * 1.8));
+      this.scene.background.lerp(_targetBg, lerpAmt);
     }
-    this.fog.color.lerp(_targetFog, Math.min(1, dt * 1.8));
+    this.fog.color.lerp(_targetFog, lerpAmt);
 
-    // Keep shadow frustum anchored tightly on Nadia
+    // Keep shadow frustum anchored tightly on Nadia with lower golden-hour angle
     this.sunLight.position.set(
-      this.traversal.position.x + 18,
-      this.traversal.position.y + 32,
-      this.traversal.position.z + 14
+      this.traversal.position.x + 26,
+      this.traversal.position.y + 20,
+      this.traversal.position.z - 6
     );
     this.sunLight.target.position.copy(this.traversal.position);
 
-    // Animate ambient world motion (pennants, birds, water normal scroll, dust motes, fires)
+    // Animate ambient world motion (pennants, birds, water normal scroll, dust motes, flames, smoke, embers)
     for (let i = 0; i < this.world.pennants.length; i++) {
       this.world.pennants[i].rotation.x = 0.14 + Math.sin(this.totalTime * 2.6 + i) * 0.12;
       this.world.pennants[i].rotation.z = Math.cos(this.totalTime * 1.8 + i) * 0.05;
@@ -910,13 +1016,67 @@ export class GameEngine {
     this.textures.waterNormal.offset.x += dt * 0.03;
     this.textures.waterNormal.offset.y += dt * 0.02;
     this.world.dustPoints.position.y = Math.sin(this.totalTime * 0.35) * 0.4;
-    for (let i = 0; i < this.world.campfireLights.length; i++) {
-      this.world.campfireLights[i].intensity = 22 + Math.sin(this.totalTime * 11 + i * 3) * 4;
+
+    // Organic brazier & campfire flame flicker
+    for (let i = 0; i < this.world.flameMeshes.length; i++) {
+      const fm = this.world.flameMeshes[i];
+      const ud = fm.userData as { baseY?: number; baseScaleX?: number; baseScaleY?: number; phase?: number };
+      const ph = ud.phase ?? i * 1.7;
+      const flicker = 0.88 + Math.sin(this.totalTime * 13.0 + ph) * 0.12 + Math.cos(this.totalTime * 21.0 + ph * 1.3) * 0.06;
+      if (ud.baseScaleY !== undefined) {
+        fm.scale.y = ud.baseScaleY * flicker;
+        const bx = ud.baseScaleX ?? 1;
+        fm.scale.x = bx * (0.94 + Math.sin(this.totalTime * 9.5 + ph) * 0.08);
+        if (!(fm instanceof THREE.Sprite)) {
+          fm.scale.z = 0.94 + Math.cos(this.totalTime * 8.2 + ph) * 0.08;
+        }
+      }
+      if (ud.baseY !== undefined) {
+        fm.position.y = ud.baseY + (flicker - 1.0) * 0.08;
+      }
     }
+
+    for (let i = 0; i < this.world.campfireLights.length; i++) {
+      this.world.campfireLights[i].intensity = 24 + Math.sin(this.totalTime * 11 + i * 3) * 4.5 + Math.cos(this.totalTime * 19 + i) * 1.8;
+    }
+
+    // Update rising campfire & brazier smoke particles
+    const sAttr = this.smokePoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < this.smokeData.length; i++) {
+      const sd = this.smokeData[i];
+      sd.life += dt;
+      if (sd.life >= sd.maxLife) sd.life = 0;
+      const t = sd.life / sd.maxLife;
+      const sway = Math.sin(this.totalTime * 1.4 + i) * 0.28 * t;
+      sAttr.setXYZ(
+        i,
+        sd.ox + sd.driftX * t * 2.2 + sway,
+        sd.oy + t * 3.8 * sd.scale,
+        sd.oz + sd.driftZ * t * 2.2
+      );
+    }
+    sAttr.needsUpdate = true;
+
+    // Update floating campfire embers
+    const eAttr = this.emberPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < this.emberData.length; i++) {
+      const ed = this.emberData[i];
+      ed.life += dt;
+      if (ed.life >= ed.maxLife) ed.life = 0;
+      const t = ed.life / ed.maxLife;
+      eAttr.setXYZ(
+        i,
+        ed.ox + Math.sin(this.totalTime * 3.2 + ed.phase) * (0.18 + t * 0.52),
+        ed.oy + t * 3.2,
+        ed.oz + Math.cos(this.totalTime * 2.7 + ed.phase) * (0.18 + t * 0.48)
+      );
+    }
+    eAttr.needsUpdate = true;
+
     const core = this.world.crownAltar.getObjectByName('crownCore');
     if (core) {
       core.rotation.y += dt * 1.2;
-      core.position.y = 2.0 + Math.sin(this.totalTime * 2.5) * 0.14;
+      core.position.y = 2.05 + Math.sin(this.totalTime * 2.5) * 0.14;
     }
   }
 
@@ -1310,6 +1470,10 @@ export class GameEngine {
     this.textures.dispose();
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();
+    this.smokePoints.geometry.dispose();
+    (this.smokePoints.material as THREE.Material).dispose();
+    this.emberPoints.geometry.dispose();
+    (this.emberPoints.material as THREE.Material).dispose();
     this.pmrem.dispose();
     this.sound.dispose();
     this.renderer.dispose();

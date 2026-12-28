@@ -11,10 +11,12 @@ import type {
   SurfaceType,
   ZoneId,
 } from '../types';
-import type { ProceduralTextureSet } from './TextureFactory';
+import { scaleBoxUVs, type ProceduralTextureSet } from './TextureFactory';
 
 export interface WorldRefs {
   group: THREE.Group;
+  skyMat: THREE.ShaderMaterial;
+  skyDome: THREE.Mesh;
   grappleAnchors: GrappleAnchor[];
   grappleMeshes: Map<string, THREE.Object3D>;
   mirrors: MirrorContraption[];
@@ -26,6 +28,9 @@ export interface WorldRefs {
   leverMeshes: Map<string, THREE.Group>;
   campfires: CampfireSpot[];
   campfireLights: THREE.PointLight[];
+  campfireOrigins: { x: number; y: number; z: number }[];
+  smokeOrigins: { x: number; y: number; z: number; scale: number }[];
+  flameMeshes: THREE.Object3D[];
   relicMeshes: Map<string, THREE.Group>;
   shardMeshes: Map<string, THREE.Group>;
   gate1Mesh: THREE.Group;
@@ -33,6 +38,7 @@ export interface WorldRefs {
   waterMesh: THREE.Mesh;
   astrolabeRings: THREE.Mesh[];
   godRays: THREE.Mesh[];
+  godRayMats: THREE.ShaderMaterial[];
   pennants: THREE.Mesh[];
   braziers: THREE.PointLight[];
   birds: THREE.Mesh[];
@@ -42,6 +48,30 @@ export interface WorldRefs {
   sunBeamCore: THREE.Mesh;
   scannableMeshes: { id: string; obj: THREE.Object3D; baseEmissive: number }[];
   dispose: () => void;
+}
+
+function addContactShadow(
+  parent: THREE.Object3D,
+  tex: THREE.Texture,
+  radius: number,
+  x: number,
+  y: number,
+  z: number,
+  opacity = 0.55
+): THREE.Mesh {
+  const geo = new THREE.PlaneGeometry(radius * 2, radius * 2);
+  geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    opacity,
+    depthWrite: false,
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y + 0.018, z);
+  m.renderOrder = 1;
+  parent.add(m);
+  return m;
 }
 
 function addBox(
@@ -55,9 +85,17 @@ function addBox(
   z: number,
   material: THREE.Material,
   surface: SurfaceType,
-  options?: { climbable?: boolean; isGate?: boolean; gateId?: string; castShadow?: boolean; receiveShadow?: boolean; collider?: boolean }
+  options?: {
+    climbable?: boolean;
+    isGate?: boolean;
+    gateId?: string;
+    castShadow?: boolean;
+    receiveShadow?: boolean;
+    collider?: boolean;
+    tileMeters?: number;
+  }
 ): THREE.Mesh {
-  const geo = new THREE.BoxGeometry(w, h, d);
+  const geo = scaleBoxUVs(new THREE.BoxGeometry(w, h, d), w, h, d, options?.tileMeters ?? 3.4);
   const mesh = new THREE.Mesh(geo, material);
   mesh.position.set(x, y, z);
   mesh.castShadow = options?.castShadow ?? true;
@@ -82,152 +120,662 @@ function addBox(
   return mesh;
 }
 
+function createSkyDome(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
+  const geo = new THREE.SphereGeometry(235, 32, 20);
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      uZenith: { value: new THREE.Color(0x3f6f9d) },
+      uHorizon: { value: new THREE.Color(0xe6be8a) },
+      uGround: { value: new THREE.Color(0x5b4029) },
+      uSunColor: { value: new THREE.Color(0xfff0c8) },
+      uSunDir: { value: new THREE.Vector3(0.46, 0.56, 0.68).normalize() },
+      uCloudOpacity: { value: 0.34 },
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldDir;
+      void main() {
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldDir = normalize(position);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uZenith;
+      uniform vec3 uHorizon;
+      uniform vec3 uGround;
+      uniform vec3 uSunColor;
+      uniform vec3 uSunDir;
+      uniform float uCloudOpacity;
+      uniform float uTime;
+      varying vec3 vWorldDir;
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash(i);
+        float b = hash(i + vec2(1.0, 0.0));
+        float c = hash(i + vec2(0.0, 1.0));
+        float d = hash(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise(p);
+          p *= 2.05;
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        vec3 d = normalize(vWorldDir);
+        float h = d.y;
+        // Horizon-to-zenith Rayleigh gradient with crisp atmospheric band
+        float skyFactor = pow(clamp(h, 0.0, 1.0), 0.52);
+        vec3 col = mix(uHorizon, uZenith, skyFactor);
+        // Ground hemisphere dust bounce
+        if (h < 0.0) {
+          col = mix(uHorizon, uGround, pow(clamp(-h, 0.0, 1.0), 0.45));
+        }
+
+        // Subtle horizon haze glow
+        float haze = exp(-abs(h) * 6.5);
+        col = mix(col, mix(uHorizon, uSunColor, 0.25), haze * 0.35);
+
+        // Wispy high-altitude cirrus clouds
+        if (h > 0.03 && uCloudOpacity > 0.01) {
+          vec2 uv = d.xz / (h + 0.22) * 1.45 + vec2(uTime * 0.008, uTime * 0.003);
+          float c = fbm(uv);
+          float mask = smoothstep(0.47, 0.78, c) * smoothstep(0.03, 0.22, h) * (1.0 - smoothstep(0.75, 0.98, h));
+          vec3 cloudCol = mix(uHorizon * 1.08, uSunColor, 0.45);
+          col = mix(col, cloudCol, mask * uCloudOpacity);
+        }
+
+        // Mie solar scatter & crisp sun disc
+        float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+        col += uSunColor * pow(sunDot, 12.0) * 0.22;
+        col += uSunColor * pow(sunDot, 180.0) * 0.9;
+        col += uSunColor * smoothstep(0.9985, 0.9996, sunDot) * 2.2;
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -10;
+  return { mesh, mat };
+}
+
+function createGodRayMaterial(colorHex: number, opacity: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uOpacity: { value: opacity },
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vUv = uv;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mvPos.xyz;
+        vNormalView = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vec3 viewDir = normalize(vViewPos);
+        // Soften silhouettes sharply using Fresnel so shaft never reads as a hard cone
+        float edge = pow(abs(dot(normalize(vNormalView), viewDir)), 1.75);
+        // Vertical attenuation: brighter near oculus, dissolves into mist at base
+        float vert = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.12, 1.0 - vUv.y);
+        float verticalFade = mix(0.25, 1.0, vUv.y);
+        // Subtle drifting dusty striations
+        float streak = 0.78 + 0.22 * sin(vUv.x * 24.0 + uTime * 0.18) * cos(vUv.y * 8.0 - uTime * 0.12);
+        float alpha = edge * vert * verticalFade * streak * uOpacity;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
+  });
+}
+
 function buildCompositeArch(
   parent: THREE.Group,
+  textures: ProceduralTextureSet,
   x: number,
   y: number,
   z: number,
   span: number,
   height: number,
   stoneMat: THREE.Material,
-  trimMat: THREE.Material
+  flutedMat: THREE.Material,
+  trimMat: THREE.Material,
+  bronzeMat: THREE.Material,
+  flameMat: THREE.Material,
+  flameMeshes: THREE.Object3D[],
+  smokeOrigins: { x: number; y: number; z: number; scale: number }[],
+  withLanterns = true
 ): void {
   const g = new THREE.Group();
   g.position.set(x, y, z);
-  const colW = 2.4;
-  // Left & right piers
-  const lPier = new THREE.Mesh(new THREE.BoxGeometry(colW, height, 3.2), stoneMat);
-  lPier.position.set(-span / 2, height / 2, 0);
-  lPier.castShadow = true;
-  lPier.receiveShadow = true;
-  const rPier = lPier.clone();
-  rPier.position.x = span / 2;
-  // Capital ledges
-  const lCap = new THREE.Mesh(new THREE.BoxGeometry(colW + 0.9, 0.9, 3.8), trimMat);
-  lCap.position.set(-span / 2, height - 0.2, 0);
-  const rCap = lCap.clone();
-  rCap.position.x = span / 2;
-  // Overhead lintel + keystone
-  const lintel = new THREE.Mesh(new THREE.BoxGeometry(span + colW + 1.2, 1.8, 3.4), stoneMat);
-  lintel.position.set(0, height + 0.85, 0);
-  lintel.castShadow = true;
-  const keystone = new THREE.Mesh(new THREE.BoxGeometry(2.0, 2.4, 3.9), trimMat);
-  keystone.position.set(0, height + 0.9, 0);
-  g.add(lPier, rPier, lCap, rCap, lintel, keystone);
+  const colW = 2.55;
+
+  for (const side of [-1, 1]) {
+    const sx = side * (span / 2);
+    // Ground contact shadow under plinth
+    addContactShadow(g, textures.contactShadow, 2.35, sx, 0, 0, 0.52);
+
+    // Stepped monumental plinth base
+    const plinthLow = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(colW + 1.1, 0.65, 4.1), colW + 1.1, 0.65, 4.1, 2.5), stoneMat);
+    plinthLow.position.set(sx, 0.325, 0);
+    plinthLow.castShadow = true;
+    plinthLow.receiveShadow = true;
+    const plinthHigh = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(colW + 0.6, 0.85, 3.6), colW + 0.6, 0.85, 3.6, 2.5), trimMat);
+    plinthHigh.position.set(sx, 1.075, 0);
+    plinthHigh.castShadow = true;
+    plinthHigh.receiveShadow = true;
+
+    // Fluted column shaft
+    const shaftH = height - 2.3;
+    const pier = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(colW, shaftH, 3.15), colW, shaftH, 3.15, 2.4), flutedMat);
+    pier.position.set(sx, 1.5 + shaftH / 2, 0);
+    pier.castShadow = true;
+    pier.receiveShadow = true;
+
+    // Weathered bronze structural tie-bands around shaft
+    for (const bandY of [height * 0.38, height * 0.72]) {
+      const band = new THREE.Mesh(new THREE.BoxGeometry(colW + 0.16, 0.24, 3.3), bronzeMat);
+      band.position.set(sx, bandY, 0);
+      g.add(band);
+    }
+
+    // Carved capital + stepped corbel brackets
+    const capNeck = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(colW + 0.5, 0.55, 3.6), colW + 0.5, 0.55, 3.6, 2.2), trimMat);
+    capNeck.position.set(sx, height - 0.65, 0);
+    const capTop = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(colW + 1.05, 0.65, 4.15), colW + 1.05, 0.65, 4.15, 2.4), stoneMat);
+    capTop.position.set(sx, height - 0.05, 0);
+    capTop.castShadow = true;
+
+    // Corbel bracket projecting inward toward arch span
+    const corbel = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(1.15, 1.25, 2.6), 1.15, 1.25, 2.6, 2.2), trimMat);
+    corbel.position.set(sx - side * (colW / 2 + 0.35), height - 1.25, 0);
+    corbel.rotation.z = side * 0.22;
+
+    g.add(plinthLow, plinthHigh, pier, capNeck, capTop, corbel);
+
+    // Suspended bronze chain lantern hanging beneath corbel
+    if (withLanterns) {
+      const lx = sx - side * 1.95;
+      const chainLen = 1.9;
+      const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, chainLen, 6), bronzeMat);
+      chain.position.set(lx, height - 1.3 - chainLen / 2, 0.2);
+      const cageTop = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.24, 6), bronzeMat);
+      cageTop.position.set(lx, height - 1.3 - chainLen, 0.2);
+      const cageCore = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.14, 0),
+        new THREE.MeshBasicMaterial({ color: 0xffd17d, transparent: true, opacity: 0.92 })
+      );
+      cageCore.position.set(lx, height - 1.3 - chainLen - 0.24, 0.2);
+      cageCore.userData = { baseY: cageCore.position.y, phase: x + z + side };
+      const cageHalo = new THREE.Mesh(new THREE.SphereGeometry(0.26, 8, 8), flameMat);
+      cageHalo.position.copy(cageCore.position);
+      const cageBot = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.2, 6), bronzeMat);
+      cageBot.rotation.x = Math.PI;
+      cageBot.position.set(lx, height - 1.3 - chainLen - 0.46, 0.2);
+      g.add(chain, cageTop, cageCore, cageHalo, cageBot);
+      flameMeshes.push(cageCore, cageHalo);
+      smokeOrigins.push({ x: x + lx, y: y + cageCore.position.y + 0.2, z: z + 0.2, scale: 0.35 });
+    }
+  }
+
+  // Multi-tiered architrave lintel, frieze, cornice & projecting keystone
+  const lintelW = span + colW + 1.4;
+  const architrave = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(lintelW, 1.35, 3.5), lintelW, 1.35, 3.5, 3.2), stoneMat);
+  architrave.position.set(0, height + 0.92, 0);
+  architrave.castShadow = true;
+  architrave.receiveShadow = true;
+
+  const frieze = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(lintelW - 0.6, 0.75, 3.15), lintelW - 0.6, 0.75, 3.15, 2.8), trimMat);
+  frieze.position.set(0, height + 1.95, 0);
+
+  const cornice = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(lintelW + 1.0, 0.62, 4.25), lintelW + 1.0, 0.62, 4.25, 3.0), stoneMat);
+  cornice.position.set(0, height + 2.6, 0);
+  cornice.castShadow = true;
+
+  // Recessed bronze solar boss / keystone medallion
+  const keystone = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(1.9, 2.75, 4.15), 1.9, 2.75, 4.15, 2.2), trimMat);
+  keystone.position.set(0, height + 1.25, 0);
+  const bossRing = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.08, 8, 20), bronzeMat);
+  bossRing.position.set(0, height + 1.25, 2.12);
+  const bossBack = bossRing.clone();
+  bossBack.position.z = -2.12;
+
+  g.add(architrave, frieze, cornice, keystone, bossRing, bossBack);
   parent.add(g);
 }
 
-function buildBrazier(
+function addFlamePlume(
   parent: THREE.Group,
   x: number,
   y: number,
   z: number,
+  scale: number,
+  _flameMat: THREE.Material,
+  flameMeshes: THREE.Object3D[],
+  sparkTex?: THREE.Texture
+): void {
+  const outerMat = new THREE.SpriteMaterial({
+    map: sparkTex,
+    color: 0xff5a12,
+    transparent: true,
+    opacity: 0.72,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const outer = new THREE.Sprite(outerMat);
+  outer.position.set(x, y + 0.42 * scale, z);
+  outer.scale.set(0.88 * scale, 1.38 * scale, 1);
+  outer.userData = { baseY: outer.position.y, baseScaleX: 0.88 * scale, baseScaleY: 1.38 * scale, phase: x * 1.7 + z * 2.3 };
+
+  const midMat = new THREE.SpriteMaterial({
+    map: sparkTex,
+    color: 0xff9e2c,
+    transparent: true,
+    opacity: 0.8,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const mid = new THREE.Sprite(midMat);
+  mid.position.set(x, y + 0.3 * scale, z);
+  mid.scale.set(0.56 * scale, 0.96 * scale, 1);
+  mid.userData = { baseY: mid.position.y, baseScaleX: 0.56 * scale, baseScaleY: 0.96 * scale, phase: x * 2.1 + z * 1.3 + 1.2 };
+
+  const coreMat = new THREE.SpriteMaterial({
+    map: sparkTex,
+    color: 0xffe896,
+    transparent: true,
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const core = new THREE.Sprite(coreMat);
+  core.position.set(x, y + 0.18 * scale, z);
+  core.scale.set(0.34 * scale, 0.54 * scale, 1);
+  core.userData = { baseY: core.position.y, baseScaleX: 0.34 * scale, baseScaleY: 0.54 * scale, phase: x * 3.1 + z * 0.9 + 2.4 };
+
+  parent.add(outer, mid, core);
+  flameMeshes.push(outer, mid, core);
+}
+
+function buildBrazier(
+  parent: THREE.Group,
+  textures: ProceduralTextureSet,
+  x: number,
+  y: number,
+  z: number,
   bronzeMat: THREE.Material,
-  flameMat: THREE.Material
+  brassMat: THREE.Material,
+  flameMat: THREE.Material,
+  flameMeshes: THREE.Object3D[],
+  smokeOrigins: { x: number; y: number; z: number; scale: number }[]
 ): THREE.Group {
   const g = new THREE.Group();
   g.position.set(x, y, z);
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.58, 0.28, 10), bronzeMat);
-  base.position.y = 0.14;
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 1.15, 10), bronzeMat);
-  stem.position.y = 0.8;
-  const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.26, 0.36, 12), bronzeMat);
-  bowl.position.y = 1.45;
+  addContactShadow(g, textures.contactShadow, 0.9, 0, 0, 0, 0.58);
+
+  // Tripod claw foot base
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.58, 0.2, 8), bronzeMat);
+  plinth.position.y = 0.1;
+  plinth.castShadow = true;
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const strut = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.92, 0.14), bronzeMat);
+    strut.position.set(Math.cos(a) * 0.34, 0.54, Math.sin(a) * 0.34);
+    strut.rotation.y = -a;
+    strut.rotation.z = 0.2;
+    g.add(strut);
+  }
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.19, 1.1, 10), bronzeMat);
+  stem.position.y = 0.72;
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.04, 6, 14), brassMat);
+  collar.rotation.x = Math.PI / 2;
+  collar.position.y = 1.18;
+
+  // Sculpted LatheGeometry fire bowl
+  const bowlProfile = [
+    new THREE.Vector2(0.0, 0.0),
+    new THREE.Vector2(0.24, 0.04),
+    new THREE.Vector2(0.5, 0.18),
+    new THREE.Vector2(0.6, 0.36),
+    new THREE.Vector2(0.54, 0.39),
+    new THREE.Vector2(0.44, 0.22),
+  ];
+  const bowl = new THREE.Mesh(new THREE.LatheGeometry(bowlProfile, 14), bronzeMat);
+  bowl.position.y = 1.24;
+  bowl.castShadow = true;
+
+  // Glowing ember coals bed
   const coals = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.42, 0.38, 0.12, 10),
-    new THREE.MeshBasicMaterial({ color: 0x3b1708 })
+    new THREE.CylinderGeometry(0.42, 0.36, 0.1, 10),
+    new THREE.MeshBasicMaterial({ color: 0x612108 })
   );
-  coals.position.y = 1.62;
-  const outerFlame = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 1), flameMat);
-  outerFlame.scale.set(0.85, 1.55, 0.85);
-  outerFlame.position.y = 1.88;
-  const innerFlame = new THREE.Mesh(
-    new THREE.OctahedronGeometry(0.16, 0),
-    new THREE.MeshBasicMaterial({ color: 0xfff0c2, transparent: true, opacity: 0.92 })
+  coals.position.y = 1.54;
+  const emberGlow = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.32, 0.28, 0.06, 9),
+    new THREE.MeshBasicMaterial({ color: 0xff5a18, transparent: true, opacity: 0.72 })
   );
-  innerFlame.scale.set(0.75, 1.35, 0.75);
-  innerFlame.position.y = 1.79;
-  g.add(base, stem, bowl, coals, outerFlame, innerFlame);
+  emberGlow.position.y = 1.58;
+
+  g.add(plinth, stem, collar, bowl, coals, emberGlow);
+  addFlamePlume(g, 0, 1.58, 0, 1.05, flameMat, flameMeshes, textures.sparkSprite);
+  smokeOrigins.push({ x, y: y + 2.25, z, scale: 0.75 });
+  parent.add(g);
+  return g;
+}
+
+function buildCampfireSite(
+  parent: THREE.Group,
+  textures: ProceduralTextureSet,
+  x: number,
+  y: number,
+  z: number,
+  basaltMat: THREE.Material,
+  timberMat: THREE.Material,
+  flameMat: THREE.Material,
+  flameMeshes: THREE.Object3D[],
+  smokeOrigins: { x: number; y: number; z: number; scale: number }[]
+): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  addContactShadow(g, textures.contactShadow, 1.45, 0, 0, 0, 0.65);
+
+  // Irregular stone ring around fire pit
+  const stoneGeo = new THREE.DodecahedronGeometry(0.24, 0);
+  for (let i = 0; i < 11; i++) {
+    const a = (i / 11) * Math.PI * 2;
+    const stone = new THREE.Mesh(stoneGeo, basaltMat);
+    stone.scale.set(1.0 + (i % 3) * 0.22, 0.62 + (i % 2) * 0.18, 0.9 + ((i + 1) % 3) * 0.14);
+    stone.position.set(Math.cos(a) * 0.88, 0.1, Math.sin(a) * 0.88);
+    stone.rotation.set(i * 0.4, a, 0.1);
+    stone.castShadow = true;
+    stone.receiveShadow = true;
+    g.add(stone);
+  }
+
+  // Charred ash bed & glowing ember disc
+  const ash = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.76, 0.82, 0.08, 12),
+    new THREE.MeshStandardMaterial({ color: 0x201915, roughness: 0.98 })
+  );
+  ash.position.y = 0.04;
+  const embers = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.45, 0.52, 0.07, 10),
+    new THREE.MeshBasicMaterial({ color: 0xe64812 })
+  );
+  embers.position.y = 0.08;
+  g.add(ash, embers);
+
+  // Crossed weathered firewood logs
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 + 0.25;
+    const log = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.085, 1.15, 7), timberMat);
+    log.position.set(Math.cos(a) * 0.22, 0.19, Math.sin(a) * 0.22);
+    log.rotation.set(0.32 * Math.sin(a), a, Math.PI / 2 - 0.32);
+    log.castShadow = true;
+    g.add(log);
+  }
+
+  // Layered warm fire tongues
+  addFlamePlume(g, 0, 0.14, 0, 1.25, flameMat, flameMeshes, textures.sparkSprite);
+  smokeOrigins.push({ x, y: y + 1.15, z, scale: 1.25 });
+  parent.add(g);
+  return g;
+}
+
+function buildExpeditionCamp(
+  parent: THREE.Group,
+  textures: ProceduralTextureSet,
+  fabricMat: THREE.Material,
+  timberMat: THREE.Material,
+  leatherMat: THREE.Material,
+  brassMat: THREE.Material,
+  basaltMat: THREE.Material
+): void {
+  const camp = new THREE.Group();
+  camp.position.set(-10.4, 0, -2.4);
+
+  // Weathered canvas A-frame tent
+  const tent = new THREE.Group();
+  tent.rotation.y = 0.56;
+  addContactShadow(tent, textures.contactShadow, 2.3, 0, 0, 0, 0.5);
+  const slopeGeo = new THREE.PlaneGeometry(2.6, 1.95);
+  const lSlope = new THREE.Mesh(slopeGeo, fabricMat);
+  lSlope.position.set(0, 0.72, 0.55);
+  lSlope.rotation.x = -0.78;
+  lSlope.castShadow = true;
+  lSlope.receiveShadow = true;
+  const rSlope = new THREE.Mesh(slopeGeo, fabricMat);
+  rSlope.position.set(0, 0.72, -0.55);
+  rSlope.rotation.x = 0.78;
+  rSlope.rotation.y = Math.PI;
+  rSlope.castShadow = true;
+  rSlope.receiveShadow = true;
+  // Ridge pole & A-frame poles
+  const ridge = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 2.85, 7), timberMat);
+  ridge.rotation.z = Math.PI / 2;
+  ridge.position.y = 1.42;
+  for (const sx of [-1.22, 1.22]) {
+    for (const sz of [-0.5, 0.5]) {
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.04, 1.65, 6), timberMat);
+      pole.position.set(sx, 0.72, sz);
+      pole.rotation.x = sz > 0 ? -0.52 : 0.52;
+      tent.add(pole);
+    }
+  }
+  // Rolled bedroll inside entrance
+  const bedroll = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 1.1, 10), leatherMat);
+  bedroll.rotation.x = Math.PI / 2;
+  bedroll.position.set(0.35, 0.18, 0.0);
+  tent.add(lSlope, rSlope, ridge, bedroll);
+  camp.add(tent);
+
+  // Wooden supply crate with brass straps
+  const crateG = new THREE.Group();
+  crateG.position.set(2.35, 0, -0.6);
+  crateG.rotation.y = -0.28;
+  addContactShadow(crateG, textures.contactShadow, 0.85, 0, 0, 0, 0.52);
+  const crate = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(0.92, 0.62, 0.72), 0.92, 0.62, 0.72, 1.2), timberMat);
+  crate.position.y = 0.31;
+  crate.castShadow = true;
+  crate.receiveShadow = true;
+  const strap1 = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.06, 0.75), brassMat);
+  strap1.position.y = 0.16;
+  const strap2 = strap1.clone();
+  strap2.position.y = 0.46;
+  // Coiled expedition rope resting atop crate
+  const rope = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.048, 7, 16), leatherMat);
+  rope.rotation.x = Math.PI / 2;
+  rope.position.set(0.05, 0.67, 0);
+  crateG.add(crate, strap1, strap2, rope);
+  camp.add(crateG);
+
+  // Surveyor tripod & brass theodolite positioned neatly clear of the campfire
+  const tripod = new THREE.Group();
+  tripod.position.set(3.55, 0, 0.65);
+  addContactShadow(tripod, textures.contactShadow, 0.6, 0, 0, 0, 0.42);
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.025, 1.45, 6), timberMat);
+    leg.position.set(Math.cos(a) * 0.24, 0.66, Math.sin(a) * 0.24);
+    leg.rotation.z = Math.cos(a) * 0.22;
+    leg.rotation.x = -Math.sin(a) * 0.22;
+    tripod.add(leg);
+  }
+  const scopeBase = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.12, 10), brassMat);
+  scopeBase.position.y = 1.36;
+  const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.075, 0.42, 10), brassMat);
+  scope.rotation.x = Math.PI / 2;
+  scope.position.set(0, 1.48, -0.05);
+  tripod.add(scopeBase, scope);
+  camp.add(tripod);
+
+  // Ground anchor boulders framing tent corner
+  const bRock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.45, 0), basaltMat);
+  bRock.scale.set(1.25, 0.55, 1.1);
+  bRock.position.set(-1.5, 0.2, 1.2);
+  camp.add(bRock);
+
+  parent.add(camp);
+}
+
+function buildAmphora(parent: THREE.Group, clayMat: THREE.Material, shadowTex: THREE.Texture, x: number, y: number, z: number, scale = 1): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  g.scale.setScalar(scale);
+  addContactShadow(g, shadowTex, 0.42, 0, 0, 0, 0.48);
+  const profile = [
+    new THREE.Vector2(0.0, 0.0),
+    new THREE.Vector2(0.16, 0.02),
+    new THREE.Vector2(0.28, 0.28),
+    new THREE.Vector2(0.31, 0.52),
+    new THREE.Vector2(0.22, 0.72),
+    new THREE.Vector2(0.13, 0.88),
+    new THREE.Vector2(0.18, 0.98),
+    new THREE.Vector2(0.15, 1.0),
+    new THREE.Vector2(0.11, 0.86),
+  ];
+  const body = new THREE.Mesh(new THREE.LatheGeometry(profile, 12), clayMat);
+  body.castShadow = true;
+  body.receiveShadow = true;
+  g.add(body);
+  // Subtle ear handles
+  for (const s of [-1, 1]) {
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.022, 5, 10, Math.PI), clayMat);
+    handle.position.set(s * 0.2, 0.72, 0);
+    handle.rotation.z = s > 0 ? -Math.PI / 2 : Math.PI / 2;
+    g.add(handle);
+  }
   parent.add(g);
   return g;
 }
 
 function buildGrappleRingMesh(brassMat: THREE.Material, glowMat: THREE.Material): THREE.Group {
   const g = new THREE.Group();
-  const mount = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 0.55, 8), brassMat);
-  mount.position.y = 0.35;
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.085, 8, 18), glowMat);
+  const mount = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.34, 0.6, 10), brassMat);
+  mount.position.y = 0.36;
+  const flange = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.05, 6, 14), brassMat);
+  flange.rotation.x = Math.PI / 2;
+  flange.position.y = 0.62;
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.082, 10, 22), glowMat);
   ring.rotation.x = Math.PI / 2;
-  const cross = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.1, 0.1), brassMat);
-  g.add(mount, ring, cross);
+  const cross = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.09, 0.1), brassMat);
+  g.add(mount, flange, ring, cross);
   return g;
 }
 
-function buildMirrorMesh(bronzeMat: THREE.Material, brassMat: THREE.Material): THREE.Group {
+function buildMirrorMesh(bronzeMat: THREE.Material, brassMat: THREE.Material, shadowTex: THREE.Texture): THREE.Group {
   const g = new THREE.Group();
-  const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.88, 1.05, 8), bronzeMat);
-  pedestal.position.y = 0.525;
+  addContactShadow(g, shadowTex, 1.35, 0, 0, 0, 0.62);
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.86, 1.04, 0.24, 10), bronzeMat);
+  plinth.position.y = 0.12;
+  const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.8, 0.88, 10), bronzeMat);
+  pedestal.position.y = 0.66;
   pedestal.castShadow = true;
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.58, 0.09, 8, 16), brassMat);
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.58, 0.085, 8, 20), brassMat);
   collar.rotation.x = Math.PI / 2;
-  collar.position.y = 1.1;
+  collar.position.y = 1.12;
 
   const head = new THREE.Group();
   head.name = 'mirrorHead';
-  head.position.y = 2.05;
-  const frame = new THREE.Mesh(new THREE.BoxGeometry(1.75, 1.75, 0.24), bronzeMat);
+  head.position.y = 2.08;
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(1.78, 1.78, 0.26), bronzeMat);
   frame.castShadow = true;
+  const trimFrame = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.075, 8, 4), brassMat);
+  trimFrame.rotation.z = Math.PI / 4;
+  trimFrame.position.z = 0.13;
   const glassMat = new THREE.MeshStandardMaterial({
     color: 0xeaf6f4,
     metalness: 0.96,
-    roughness: 0.08,
+    roughness: 0.06,
     emissive: 0xffe4a1,
     emissiveIntensity: 0.08,
   });
   const glass = new THREE.Mesh(new THREE.PlaneGeometry(1.38, 1.38), glassMat);
   glass.name = 'mirrorGlass';
-  glass.position.z = 0.13;
+  glass.position.z = 0.14;
   const backGlass = glass.clone();
-  backGlass.position.z = -0.13;
+  backGlass.position.z = -0.14;
   backGlass.rotation.y = Math.PI;
-  const fin = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.48, 6), brassMat);
-  fin.position.set(0, 1.05, 0);
-  head.add(frame, glass, backGlass, fin);
-  g.add(pedestal, collar, head);
+  const fin = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.52, 6), brassMat);
+  fin.position.set(0, 1.1, 0);
+  head.add(frame, trimFrame, glass, backGlass, fin);
+  g.add(plinth, pedestal, collar, head);
   return g;
 }
 
-function buildLeverMesh(bronzeMat: THREE.Material, brassMat: THREE.Material): THREE.Group {
+function buildLeverMesh(bronzeMat: THREE.Material, brassMat: THREE.Material, shadowTex: THREE.Texture): THREE.Group {
   const g = new THREE.Group();
-  const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.72, 0.7), bronzeMat);
-  plinth.position.y = 0.36;
+  addContactShadow(g, shadowTex, 0.72, 0, 0, 0, 0.52);
+  const basePlate = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.16, 0.86), bronzeMat);
+  basePlate.position.y = 0.08;
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.62, 0.64), bronzeMat);
+  plinth.position.y = 0.44;
+  plinth.castShadow = true;
+  const gear = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.1, 12), brassMat);
+  gear.rotation.z = Math.PI / 2;
+  gear.position.set(0.42, 0.58, 0);
   const arm = new THREE.Group();
   arm.name = 'leverArm';
   arm.position.y = 0.72;
-  const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.05, 8), brassMat);
-  rod.position.y = 0.5;
-  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 10), brassMat);
-  knob.position.y = 1.05;
+  const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 1.08, 8), brassMat);
+  rod.position.y = 0.52;
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 10), brassMat);
+  knob.position.y = 1.08;
   arm.add(rod, knob);
   arm.rotation.x = -0.45;
-  g.add(plinth, arm);
+  g.add(basePlate, plinth, gear, arm);
   return g;
 }
 
 function buildRelicMesh(brassMat: THREE.Material): THREE.Group {
   const g = new THREE.Group();
-  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 0), brassMat);
+  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.26, 0), brassMat);
   const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(0.42, 0.032, 6, 18),
+    new THREE.TorusGeometry(0.4, 0.032, 6, 20),
     new THREE.MeshStandardMaterial({
       color: 0xf4cf78,
       emissive: 0xd99b38,
       emissiveIntensity: 0.75,
-      metalness: 0.9,
-      roughness: 0.2,
+      metalness: 0.92,
+      roughness: 0.18,
     })
   );
-  g.add(core, ring);
+  const innerRing = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.02, 6, 16), brassMat);
+  innerRing.rotation.x = Math.PI / 3;
+  g.add(core, ring, innerRing);
   return g;
 }
 
@@ -236,14 +784,30 @@ function buildShardMesh(): THREE.Group {
   const mat = new THREE.MeshStandardMaterial({
     color: 0x76e0d4,
     emissive: 0x39b8ab,
-    emissiveIntensity: 0.8,
-    roughness: 0.14,
+    emissiveIntensity: 0.85,
+    roughness: 0.12,
     metalness: 0.45,
   });
   const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), mat);
-  crystal.scale.set(0.75, 1.4, 0.75);
-  g.add(crystal);
+  crystal.scale.set(0.75, 1.45, 0.75);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.022, 6, 16), mat);
+  ring.rotation.x = Math.PI / 2;
+  g.add(crystal, ring);
   return g;
+}
+
+function buildHangingVine(parent: THREE.Group, mat: THREE.Material, x: number, y: number, z: number, len: number, seed: number): void {
+  const pts = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(Math.sin(seed) * 0.25, -len * 0.35, Math.cos(seed) * 0.2),
+    new THREE.Vector3(Math.cos(seed * 1.4) * 0.32, -len * 0.7, Math.sin(seed * 1.2) * 0.25),
+    new THREE.Vector3(Math.sin(seed * 2.1) * 0.18, -len, Math.cos(seed * 1.9) * 0.15),
+  ];
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const geo = new THREE.TubeGeometry(curve, 10, 0.032, 5, false);
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  parent.add(m);
 }
 
 export function buildWorld(
@@ -254,29 +818,45 @@ export function buildWorld(
   const group = new THREE.Group();
   group.name = 'VesperaWorld';
 
+  // Atmospheric procedural sky dome
+  const sky = createSkyDome();
+  group.add(sky.mesh);
+
   // Core shared PBR materials
   const basaltMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.basalt.map,
     normalMap: textures.basalt.normalMap,
     roughnessMap: textures.basalt.roughnessMap,
-    roughness: 0.92,
+    normalScale: new THREE.Vector2(1.25, 1.25),
+    roughness: 0.94,
     metalness: 0.04,
   });
   const sandstoneMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0xdab88f,
     map: textures.sandstone.map,
     normalMap: textures.sandstone.normalMap,
     roughnessMap: textures.sandstone.roughnessMap,
-    roughness: 0.9,
-    metalness: 0.02,
+    normalScale: new THREE.Vector2(1.25, 1.25),
+    roughness: 0.94,
+    metalness: 0.01,
   });
   const travertineMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0xddd0bc,
     map: textures.travertine.map,
     normalMap: textures.travertine.normalMap,
     roughnessMap: textures.travertine.roughnessMap,
-    roughness: 0.7,
+    normalScale: new THREE.Vector2(1.25, 1.25),
+    roughness: 0.78,
+    metalness: 0.04,
+  });
+  const flutedMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.flutedStone.map,
+    normalMap: textures.flutedStone.normalMap,
+    roughnessMap: textures.flutedStone.roughnessMap,
+    normalScale: new THREE.Vector2(1.3, 1.3),
+    roughness: 0.76,
     metalness: 0.04,
   });
   const mossyMat = new THREE.MeshStandardMaterial({
@@ -284,7 +864,8 @@ export function buildWorld(
     map: textures.mossyStone.map,
     normalMap: textures.mossyStone.normalMap,
     roughnessMap: textures.mossyStone.roughnessMap,
-    roughness: 0.74,
+    normalScale: new THREE.Vector2(1.2, 1.2),
+    roughness: 0.78,
     metalness: 0.05,
   });
   const verdigrisMat = new THREE.MeshStandardMaterial({
@@ -292,49 +873,89 @@ export function buildWorld(
     map: textures.verdigrisBronze.map,
     normalMap: textures.verdigrisBronze.normalMap,
     roughnessMap: textures.verdigrisBronze.roughnessMap,
-    roughness: 0.65,
-    metalness: 0.72,
+    normalScale: new THREE.Vector2(1.25, 1.25),
+    roughness: 0.62,
+    metalness: 0.76,
   });
   const brassMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.polishedBrass.map,
     normalMap: textures.polishedBrass.normalMap,
     roughnessMap: textures.polishedBrass.roughnessMap,
-    roughness: 0.25,
-    metalness: 0.92,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughness: 0.24,
+    metalness: 0.94,
   });
   const timberMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.timber.map,
     normalMap: textures.timber.normalMap,
     roughnessMap: textures.timber.roughnessMap,
-    roughness: 0.85,
+    normalScale: new THREE.Vector2(1.2, 1.2),
+    roughness: 0.88,
     metalness: 0.02,
+  });
+  const fabricMat = new THREE.MeshStandardMaterial({
+    color: 0xb9aa8d,
+    map: textures.fabric.map,
+    normalMap: textures.fabric.normalMap,
+    roughnessMap: textures.fabric.roughnessMap,
+    roughness: 0.96,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const leatherMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.leather.map,
+    normalMap: textures.leather.normalMap,
+    roughnessMap: textures.leather.roughnessMap,
+    roughness: 0.72,
+    metalness: 0.05,
+  });
+  const clayMat = new THREE.MeshStandardMaterial({
+    color: 0x864c31,
+    normalMap: textures.sandstone.normalMap,
+    roughnessMap: textures.sandstone.roughnessMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughness: 0.86,
+    metalness: 0.02,
+  });
+  const scrubMat = new THREE.MeshStandardMaterial({
+    color: 0x565e3d,
+    roughness: 0.95,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const vineMat = new THREE.MeshStandardMaterial({
+    color: 0x354529,
+    roughness: 0.94,
+    metalness: 0.0,
   });
   const inscriptionMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.inscriptions,
-    roughness: 0.76,
+    roughness: 0.78,
     metalness: 0.08,
   });
   const pennantMat = new THREE.MeshStandardMaterial({
-    color: 0x9b4628,
-    roughness: 0.92,
+    color: 0x8d3a20,
+    map: textures.fabric.map,
+    normalMap: textures.fabric.normalMap,
+    roughness: 0.94,
     side: THREE.DoubleSide,
   });
   const flameMat = new THREE.MeshBasicMaterial({
-    color: 0xff8a2b,
+    color: 0xff5212,
     transparent: true,
-    opacity: 0.78,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.56,
     depthWrite: false,
   });
   const grappleGlowMat = new THREE.MeshStandardMaterial({
     color: 0xe6bf6e,
     emissive: 0xd99b38,
-    emissiveIntensity: 0.35,
-    metalness: 0.9,
-    roughness: 0.22,
+    emissiveIntensity: 0.38,
+    metalness: 0.92,
+    roughness: 0.2,
   });
 
   const grappleAnchors: GrappleAnchor[] = [];
@@ -348,9 +969,13 @@ export function buildWorld(
   const leverMeshes = new Map<string, THREE.Group>();
   const campfires: CampfireSpot[] = [];
   const campfireLights: THREE.PointLight[] = [];
+  const campfireOrigins: { x: number; y: number; z: number }[] = [];
+  const smokeOrigins: { x: number; y: number; z: number; scale: number }[] = [];
+  const flameMeshes: THREE.Object3D[] = [];
   const relicMeshes = new Map<string, THREE.Group>();
   const shardMeshes = new Map<string, THREE.Group>();
   const godRays: THREE.Mesh[] = [];
+  const godRayMats: THREE.ShaderMaterial[] = [];
   const pennants: THREE.Mesh[] = [];
   const braziers: THREE.PointLight[] = [];
   const birds: THREE.Mesh[] = [];
@@ -359,18 +984,32 @@ export function buildWorld(
   const scannableMeshes: WorldRefs['scannableMeshes'] = [];
 
   // =========================================================================
-  // OUTER CANYON TERRAIN BACKDROP (No rectangular box void!)
+  // OUTER CANYON TERRAIN BACKDROP (Noise-displaced Socotra basalt cliffs!)
   // =========================================================================
-  const vistaFloorGeo = new THREE.PlaneGeometry(340, 340);
+  const vistaFloorGeo = new THREE.PlaneGeometry(360, 360, 12, 12);
   vistaFloorGeo.rotateX(-Math.PI / 2);
   const vistaFloor = new THREE.Mesh(vistaFloorGeo, sandstoneMat);
   vistaFloor.position.set(0, -14, -70);
   vistaFloor.receiveShadow = true;
   group.add(vistaFloor);
 
-  // Instanced natural basalt cliff columns framing the outer horizon
-  const cliffGeo = new THREE.CylinderGeometry(3.2, 4.6, 28, 7);
-  const cliffCount = 46;
+  // Noise-displaced stratified basalt cliff spire geometry
+  const cliffGeo = new THREE.CylinderGeometry(3.4, 5.2, 30, 11, 7);
+  const posAttr = cliffGeo.attributes.position;
+  for (let i = 0; i < posAttr.count; i++) {
+    const vx = posAttr.getX(i);
+    const vy = posAttr.getY(i);
+    const vz = posAttr.getZ(i);
+    const angle = Math.atan2(vz, vx);
+    const strata = Math.sin(vy * 0.62) * 0.42 + Math.cos(vy * 1.45) * 0.16;
+    const ridge = Math.sin(angle * 3.0 + vy * 0.12) * 0.55;
+    const radScale = 1.0 + (strata + ridge) * 0.14;
+    posAttr.setX(i, vx * radScale);
+    posAttr.setZ(i, vz * radScale);
+  }
+  cliffGeo.computeVertexNormals();
+
+  const cliffCount = 52;
   const cliffInst = new THREE.InstancedMesh(cliffGeo, basaltMat, cliffCount);
   cliffInst.castShadow = false;
   cliffInst.receiveShadow = true;
@@ -378,17 +1017,17 @@ export function buildWorld(
   const cColor = new THREE.Color();
   for (let i = 0; i < cliffCount; i++) {
     const side = i % 2 === 0 ? -1 : 1;
-    const z = 22 - Math.floor(i / 2) * 8.4;
-    const x = side * (24 + ((i * 7) % 14) + Math.abs(Math.sin(z * 0.08)) * 5);
-    const scaleY = 0.7 + ((i * 13) % 10) * 0.14;
-    const scaleXZ = 0.85 + ((i * 5) % 8) * 0.1;
-    dummy.position.set(x, 8 + scaleY * 4, z);
-    dummy.rotation.set(0, i * 0.9, (side * 0.05));
+    const z = 26 - Math.floor(i / 2) * 8.2;
+    const x = side * (22.5 + ((i * 7) % 13) + Math.abs(Math.sin(z * 0.08)) * 5.2);
+    const scaleY = 0.72 + ((i * 13) % 10) * 0.15;
+    const scaleXZ = 0.85 + ((i * 5) % 8) * 0.11;
+    dummy.position.set(x, 7.5 + scaleY * 4.2, z);
+    dummy.rotation.set(0, i * 0.9, side * 0.06);
     dummy.scale.set(scaleXZ, scaleY, scaleXZ);
     dummy.updateMatrix();
     cliffInst.setMatrixAt(i, dummy.matrix);
-    const shade = 0.82 + ((i * 17) % 10) * 0.032;
-    cColor.setRGB(shade, shade * 0.96, shade * 0.92);
+    const shade = 0.76 + ((i * 17) % 10) * 0.036;
+    cColor.setRGB(shade, shade * 0.95, shade * 0.89);
     cliffInst.setColorAt(i, cColor);
   }
   cliffInst.instanceMatrix.needsUpdate = true;
@@ -396,44 +1035,179 @@ export function buildWorld(
   cliffInst.computeBoundingSphere();
   group.add(cliffInst);
 
+  // Instanced angular talus boulders & scree framing wall edges
+  const boulderGeo = new THREE.DodecahedronGeometry(0.95, 1);
+  const bp = boulderGeo.attributes.position;
+  for (let i = 0; i < bp.count; i++) {
+    const n = 0.82 + 0.34 * Math.sin(bp.getX(i) * 4.1 + bp.getY(i) * 3.3 + bp.getZ(i) * 2.9);
+    bp.setXYZ(i, bp.getX(i) * n, bp.getY(i) * n * 0.68, bp.getZ(i) * n);
+  }
+  boulderGeo.computeVertexNormals();
+  const boulderCount = 68;
+  const boulderInst = new THREE.InstancedMesh(boulderGeo, basaltMat, boulderCount);
+  boulderInst.castShadow = !isSoftwareGl;
+  boulderInst.receiveShadow = true;
+  for (let i = 0; i < boulderCount; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const isZone2 = i >= 38;
+    const z = isZone2 ? -54 - (i - 38) * 1.65 : 8 - (i / 38) * 52;
+    const x = side * (12.8 + ((i * 11) % 5) * 0.85);
+    const s = 0.42 + ((i * 7) % 10) * 0.11;
+    const by = isZone2 ? -2.0 + s * 0.32 : 0 + s * 0.28;
+    dummy.position.set(x, by, z);
+    dummy.rotation.set(i * 0.5, i * 1.13, i * 0.25);
+    dummy.scale.set(s * 1.25, s * 0.85, s);
+    dummy.updateMatrix();
+    boulderInst.setMatrixAt(i, dummy.matrix);
+    const shade = 0.72 + ((i * 13) % 8) * 0.04;
+    cColor.setRGB(shade, shade * 0.94, shade * 0.88);
+    boulderInst.setColorAt(i, cColor);
+  }
+  boulderInst.instanceMatrix.needsUpdate = true;
+  if (boulderInst.instanceColor) boulderInst.instanceColor.needsUpdate = true;
+  boulderInst.computeBoundingSphere();
+  group.add(boulderInst);
+
+  // Instanced dry desert grass/scrub tufts tucked beside boulders & ruins
+  const bladeGeo = new THREE.ConeGeometry(0.06, 0.78, 4);
+  bladeGeo.translate(0, 0.36, 0);
+  const scrubCount = 180;
+  const scrubInst = new THREE.InstancedMesh(bladeGeo, scrubMat, scrubCount);
+  for (let i = 0; i < scrubCount; i++) {
+    const cluster = Math.floor(i / 6);
+    const bladeIdx = i % 6;
+    const side = cluster % 2 === 0 ? -1 : 1;
+    const baseZ = 7 - cluster * 1.65;
+    const baseX = side * (10.6 + ((cluster * 7) % 6) * 0.78);
+    const a = (bladeIdx / 6) * Math.PI * 2 + cluster * 0.8;
+    const lean = 0.28 + (bladeIdx % 3) * 0.16;
+    const s = 0.62 + ((i * 5) % 6) * 0.15;
+    dummy.position.set(baseX + Math.cos(a) * 0.12, -0.02, baseZ + Math.sin(a) * 0.12);
+    dummy.rotation.set(Math.sin(a) * lean, a, Math.cos(a) * lean);
+    dummy.scale.set(s * 0.85, s, s * 0.85);
+    dummy.updateMatrix();
+    scrubInst.setMatrixAt(i, dummy.matrix);
+    cColor.setHSL(0.18 + (i % 5) * 0.02, 0.28, 0.26 + (i % 4) * 0.045);
+    scrubInst.setColorAt(i, cColor);
+  }
+  scrubInst.instanceMatrix.needsUpdate = true;
+  if (scrubInst.instanceColor) scrubInst.instanceColor.needsUpdate = true;
+  scrubInst.computeBoundingSphere();
+  group.add(scrubInst);
+
+  // Craggy layered basalt cliff buttresses breaking up flat flanking canyon walls
+  const buttressGeo = new THREE.CylinderGeometry(2.6, 3.8, 17, 9, 5);
+  const bPos = buttressGeo.attributes.position;
+  for (let i = 0; i < bPos.count; i++) {
+    const vx = bPos.getX(i);
+    const vy = bPos.getY(i);
+    const vz = bPos.getZ(i);
+    const jag = 1.0 + Math.sin(vy * 0.85 + vx * 0.6) * 0.16 + Math.cos(vz * 0.9 - vy * 0.4) * 0.12;
+    bPos.setXYZ(i, vx * jag, vy, vz * jag);
+  }
+  buttressGeo.computeVertexNormals();
+  const buttressCount = 16;
+  const buttressInst = new THREE.InstancedMesh(buttressGeo, basaltMat, buttressCount);
+  buttressInst.receiveShadow = true;
+  for (let i = 0; i < buttressCount; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const z = 4 - Math.floor(i / 2) * 6.4;
+    dummy.position.set(side * (16.4 + (i % 3) * 0.6), 7.8, z);
+    dummy.rotation.set(0, i * 1.1, side * 0.04);
+    dummy.scale.set(0.82 + (i % 3) * 0.14, 0.92 + (i % 4) * 0.12, 1.15);
+    dummy.updateMatrix();
+    buttressInst.setMatrixAt(i, dummy.matrix);
+    const sh = 0.72 + (i % 5) * 0.05;
+    cColor.setRGB(sh, sh * 0.95, sh * 0.9);
+    buttressInst.setColorAt(i, cColor);
+  }
+  buttressInst.instanceMatrix.needsUpdate = true;
+  if (buttressInst.instanceColor) buttressInst.instanceColor.needsUpdate = true;
+  buttressInst.computeBoundingSphere();
+  group.add(buttressInst);
+
   // =========================================================================
   // ZONE 1 — THE SUN-BLEACHED SLUICE (z: 8 to -46)
   // =========================================================================
   // Starting overlook terrace
-  addBox(group, physics, 32, 4, 24, 0, -2, -2, sandstoneMat, 'sandstone', { castShadow: false });
-  // Natural carved travertine path slabs
-  addBox(group, physics, 5.2, 0.12, 18, 0, 0.06, -4, travertineMat, 'sandstone', { collider: false, castShadow: false });
-  // Flanking cliff barrier walls (natural thick rock edges)
-  addBox(group, physics, 6, 16, 56, -19, 6, -18, basaltMat, 'basalt', { castShadow: false });
-  addBox(group, physics, 6, 16, 56, 19, 6, -18, basaltMat, 'basalt', { castShadow: false });
-  addBox(group, physics, 44, 14, 5, 0, 5, 11, basaltMat, 'basalt', { castShadow: false });
+  addBox(group, physics, 32, 4, 24, 0, -2, -2, sandstoneMat, 'sandstone', { castShadow: false, tileMeters: 4.5 });
+  // Natural carved travertine path slabs with stepped curb edging
+  addBox(group, physics, 5.2, 0.14, 18, 0, 0.07, -4, travertineMat, 'sandstone', { collider: false, castShadow: false, tileMeters: 2.6 });
+  addBox(group, physics, 0.45, 0.24, 18, -2.75, 0.12, -4, flutedMat, 'sandstone', { collider: false, castShadow: false, tileMeters: 2.0 });
+  addBox(group, physics, 0.45, 0.24, 18, 2.75, 0.12, -4, flutedMat, 'sandstone', { collider: false, castShadow: false, tileMeters: 2.0 });
 
-  // Elevated side alcoves for relics (climbed/jumped)
-  addBox(group, physics, 6, 1.0, 6, -12, 0.5, -8, travertineMat, 'sandstone', { climbable: true });
-  addBox(group, physics, 7, 2.2, 7, 13.5, 1.1, -24, travertineMat, 'sandstone', { climbable: true });
-  // Stepping block to right alcove
-  addBox(group, physics, 3.2, 1.0, 3.2, 9.2, 0.5, -24, travertineMat, 'sandstone', { climbable: true });
+  // Flanking cliff barrier walls
+  addBox(group, physics, 6, 16, 56, -19, 6, -18, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.2 });
+  addBox(group, physics, 6, 16, 56, 19, 6, -18, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.2 });
+  addBox(group, physics, 44, 14, 5, 0, 5, 11, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.2 });
 
-  // Collapsed Aqueduct chasm (z: -14 to -22) with stepping stones + grapple overhead
-  addBox(group, physics, 3.6, 3.6, 2.8, -4.5, -1.85, -17.5, travertineMat, 'sandstone', { climbable: true });
-  addBox(group, physics, 3.4, 3.4, 2.8, 3.5, -1.85, -18.5, travertineMat, 'sandstone', { climbable: true });
-  addBox(group, physics, 4.2, 3.5, 8.2, 0, -2.0, -18.0, mossyMat, 'basalt', { climbable: true }); // Low safe bridge spine
+  // Elevated side alcoves for relics
+  addBox(group, physics, 6, 1.0, 6, -12, 0.5, -8, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.5 });
+  addBox(group, physics, 7, 2.2, 7, 13.5, 1.1, -24, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.5 });
+  addBox(group, physics, 3.2, 1.0, 3.2, 9.2, 0.5, -24, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.2 });
+
+  // Collapsed Aqueduct chasm (z: -14 to -22)
+  addBox(group, physics, 3.6, 3.6, 2.8, -4.5, -1.85, -17.5, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.4 });
+  addBox(group, physics, 3.4, 3.4, 2.8, 3.5, -1.85, -18.5, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.4 });
+  addBox(group, physics, 4.2, 3.5, 8.2, 0, -2.0, -18.0, mossyMat, 'basalt', { climbable: true, tileMeters: 2.8 });
+
+  // Fallen broken fluted column drum resting beside chasm for archaeological depth
+  const fallenCol = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.65, 3.2, 12), flutedMat);
+  fallenCol.rotation.set(0.08, 0.65, Math.PI / 2);
+  fallenCol.position.set(7.4, 0.56, -13.2);
+  fallenCol.castShadow = true;
+  fallenCol.receiveShadow = true;
+  group.add(fallenCol);
+  addContactShadow(group, textures.contactShadow, 1.4, 7.4, 0, -13.2, 0.45);
 
   // North courtyard beyond aqueduct (z: -22 to -46)
-  addBox(group, physics, 32, 4, 25, 0, -2, -34.5, sandstoneMat, 'sandstone', { castShadow: false });
-  // Subtle worn travertine runner leading to Zone 1 Gate
-  addBox(group, physics, 4.8, 0.12, 18, 0, 0.06, -34, travertineMat, 'sandstone', { collider: false, castShadow: false });
+  addBox(group, physics, 32, 4, 25, 0, -2, -34.5, sandstoneMat, 'sandstone', { castShadow: false, tileMeters: 4.5 });
+  addBox(group, physics, 4.8, 0.14, 18, 0, 0.07, -34, travertineMat, 'sandstone', { collider: false, castShadow: false, tileMeters: 2.6 });
 
   // Left carved relief stone with astrolabe inscription
-  const tabletMesh = new THREE.Mesh(new THREE.BoxGeometry(2.6, 3.2, 0.4), inscriptionMat);
+  const tabletMesh = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(2.6, 3.2, 0.44), 2.6, 3.2, 0.44, 2.6), inscriptionMat);
   tabletMesh.position.set(-10, 1.6, -26);
   tabletMesh.rotation.y = 0.4;
+  tabletMesh.castShadow = true;
   group.add(tabletMesh);
+  addContactShadow(group, textures.contactShadow, 1.6, -10, 0, -26, 0.48);
   scannableMeshes.push({ id: 'insc_1', obj: tabletMesh, baseEmissive: 0 });
 
-  // Grand Basalt Arches framing the sightline from Spawn
-  buildCompositeArch(group, 0, 0, -12, 14, 11.5, sandstoneMat, travertineMat);
-  buildCompositeArch(group, 0, 0, -28, 15, 12.0, basaltMat, travertineMat);
+  // Grand Fluted Composite Arches framing the sightline from Spawn
+  buildCompositeArch(group, textures, 0, 0, -12, 14, 11.5, sandstoneMat, flutedMat, travertineMat, verdigrisMat, flameMat, flameMeshes, smokeOrigins, true);
+  buildCompositeArch(group, textures, 0, 0, -28, 15, 12.0, basaltMat, flutedMat, travertineMat, verdigrisMat, flameMat, flameMeshes, smokeOrigins, true);
+
+  // Archaeological terracotta amphorae clusters
+  buildAmphora(group, clayMat, textures.contactShadow, -5.8, 0, -10.8, 1.05);
+  buildAmphora(group, clayMat, textures.contactShadow, -5.05, 0, -11.3, 0.78);
+  buildAmphora(group, clayMat, textures.contactShadow, 5.8, 0, -10.4, 0.96);
+  buildAmphora(group, clayMat, textures.contactShadow, 8.6, 0, -3.5, 0.88);
+  buildAmphora(group, clayMat, textures.contactShadow, -9.2, 0, -30.5, 1.0);
+  buildAmphora(group, clayMat, textures.contactShadow, 8.8, 0, -40.2, 1.1);
+
+  // Leaning wooden scaffolding ladder against left cliff wall
+  const ladderG = new THREE.Group();
+  ladderG.position.set(-15.2, 0, -15.5);
+  ladderG.rotation.z = -0.18;
+  ladderG.rotation.y = 0.1;
+  for (const lz of [-0.32, 0.32]) {
+    const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, 6.2, 6), timberMat);
+    rail.position.set(0, 3.1, lz);
+    ladderG.add(rail);
+  }
+  for (let r = 0; r < 11; r++) {
+    const rung = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.72, 6), timberMat);
+    rung.rotation.x = Math.PI / 2;
+    rung.position.set(0, 0.45 + r * 0.52, 0);
+    ladderG.add(rung);
+  }
+  group.add(ladderG);
+
+  // Hanging roots/vines draping from Arch 1 & Arch 2
+  buildHangingVine(group, vineMat, -4.5, 12.2, -11.6, 3.6, 0.7);
+  buildHangingVine(group, vineMat, 5.2, 12.2, -12.2, 2.9, 1.9);
+  buildHangingVine(group, vineMat, -5.6, 12.8, -27.8, 4.1, 2.7);
+  buildHangingVine(group, vineMat, 4.4, 12.8, -28.4, 3.2, 3.9);
 
   // Grapple Anchor #1 over the collapsed aqueduct
   const g1Pos = { x: 0, y: 6.4, z: -18.0 };
@@ -444,17 +1218,19 @@ export function buildWorld(
   grappleMeshes.set('grapple_z1_aqueduct', g1Mesh);
   scannableMeshes.push({ id: 'grapple_z1_aqueduct', obj: g1Mesh, baseEmissive: 0.35 });
 
-  // Overhead beam holding grapple anchor
-  addBox(group, physics, 18, 0.9, 1.2, 0, 7.1, -18.0, timberMat, 'wood', { collider: false });
+  // Overhead heavy weathered timber cross-beam anchored into canyon buttresses
+  addBox(group, physics, 32.0, 0.92, 1.3, 0, 7.1, -18.0, timberMat, 'wood', { collider: false, tileMeters: 2.2 });
+  addBox(group, physics, 1.4, 1.5, 1.7, -14.8, 6.9, -18.0, travertineMat, 'sandstone', { collider: false, tileMeters: 2.0 });
+  addBox(group, physics, 1.4, 1.5, 1.7, 14.8, 6.9, -18.0, travertineMat, 'sandstone', { collider: false, tileMeters: 2.0 });
 
   // Fluttering expedition pennants reacting to canyon breeze
-  const pennantGeo = new THREE.PlaneGeometry(0.85, 2.6, 2, 5);
-  pennantGeo.translate(0, -1.3, 0);
+  const pennantGeo = new THREE.PlaneGeometry(0.88, 2.7, 2, 6);
+  pennantGeo.translate(0, -1.35, 0);
   const pennantCoords = [
-    [-7.2, 9.6, -12],
-    [7.2, 9.6, -12],
-    [-7.5, 9.8, -28],
-    [7.5, 9.8, -28],
+    [-7.1, 9.7, -12],
+    [7.1, 9.7, -12],
+    [-7.5, 10.0, -28],
+    [7.5, 10.0, -28],
     [-4.8, 6.4, -44.2],
     [4.8, 6.4, -44.2],
   ];
@@ -466,38 +1242,46 @@ export function buildWorld(
   }
 
   // Soaring canyon birds circling overhead
-  const birdGeo = new THREE.ConeGeometry(0.28, 0.9, 3);
+  const birdGeo = new THREE.ConeGeometry(0.26, 0.86, 3);
   birdGeo.rotateX(Math.PI / 2);
-  const birdMat = new THREE.MeshBasicMaterial({ color: 0x2a231c });
-  for (let i = 0; i < 6; i++) {
+  const birdMat = new THREE.MeshBasicMaterial({ color: 0x261f19 });
+  for (let i = 0; i < 7; i++) {
     const b = new THREE.Mesh(birdGeo, birdMat);
-    b.position.set((i - 3) * 4, 15 + (i % 3) * 2.2, -16 - i * 4);
-    b.userData = { angle: i * 1.1, radius: 10 + (i % 3) * 4, height: 14 + (i % 2) * 3, centerZ: -20 };
+    b.position.set((i - 3) * 4, 15.5 + (i % 3) * 2.2, -16 - i * 4);
+    b.userData = { angle: i * 1.0, radius: 10.5 + (i % 3) * 4, height: 14.5 + (i % 2) * 3, centerZ: -20 };
     group.add(b);
     birds.push(b);
   }
 
-  // Zone 1 Braziers & Campfire #1
-  buildBrazier(group, -4.4, 0, -4.5, verdigrisMat, flameMat);
-  buildBrazier(group, 4.4, 0, -4.5, verdigrisMat, flameMat);
-  const braz1Light = new THREE.PointLight(0xffa652, 18, 16, 1.8);
-  braz1Light.position.set(0, 2.2, -4.5);
+  // Zone 1 Braziers, Expedition Camp & Campfire #1
+  buildBrazier(group, textures, -4.4, 0, -4.5, verdigrisMat, brassMat, flameMat, flameMeshes, smokeOrigins);
+  buildBrazier(group, textures, 4.4, 0, -4.5, verdigrisMat, brassMat, flameMat, flameMeshes, smokeOrigins);
+  const braz1Light = new THREE.PointLight(0xffa652, 20, 18, 1.75);
+  braz1Light.position.set(0, 2.3, -4.5);
   group.add(braz1Light);
   braziers.push(braz1Light);
 
+  buildExpeditionCamp(group, textures, fabricMat, timberMat, leatherMat, brassMat, basaltMat);
+
   const cf1Pos = { x: -7.5, y: 0, z: -7.5 };
-  buildBrazier(group, cf1Pos.x, cf1Pos.y, cf1Pos.z, timberMat, flameMat);
-  const cf1Light = new THREE.PointLight(0xff9c44, 24, 14, 1.7);
-  cf1Light.position.set(cf1Pos.x, cf1Pos.y + 1.8, cf1Pos.z);
+  buildCampfireSite(group, textures, cf1Pos.x, cf1Pos.y, cf1Pos.z, basaltMat, timberMat, flameMat, flameMeshes, smokeOrigins);
+  const cf1Light = new THREE.PointLight(0xff9c44, 26, 15, 1.65);
+  cf1Light.position.set(cf1Pos.x, cf1Pos.y + 1.4, cf1Pos.z);
   group.add(cf1Light);
   campfireLights.push(cf1Light);
+  campfireOrigins.push(cf1Pos);
   campfires.push({ id: 'campfire_1', zone: 'zone1', position: cf1Pos, lit: true });
 
   // Zone 1 Counterweight Pressure Plates + Bronze Gate Lever
   const addPlate = (id: string, zone: ZoneId, x: number, y: number, z: number) => {
-    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.32, 0.22, 12), verdigrisMat.clone());
-    mesh.position.set(x, y + 0.11, z);
+    addContactShadow(group, textures.contactShadow, 1.5, x, y, z, 0.45);
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.34, 0.24, 16), verdigrisMat.clone());
+    mesh.position.set(x, y + 0.12, z);
     mesh.receiveShadow = true;
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(1.1, 0.05, 6, 20), brassMat);
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = 0.12;
+    mesh.add(rim);
     group.add(mesh);
     plates.push({ id, zone, position: { x, y, z }, radius: 1.45, pressed: false, weighted: false });
     plateMeshes.set(id, mesh);
@@ -516,7 +1300,7 @@ export function buildWorld(
     type: LeverSwitch['type'],
     targetId?: string
   ) => {
-    const lm = buildLeverMesh(verdigrisMat, brassMat);
+    const lm = buildLeverMesh(verdigrisMat, brassMat, textures.contactShadow);
     lm.position.set(x, y, z);
     group.add(lm);
     levers.push({ id, zone, position: { x, y, z }, activated: false, label, type, targetId });
@@ -525,20 +1309,37 @@ export function buildWorld(
   };
   addLever('lever_z1_gate', 'zone1', 0, 0, -41.5, 'Unlatch Hydraulic Gate', 'hydraulic_gate', 'gate_1');
 
-  // Zone 1 -> Zone 2 Monumental Hydraulic Gate
+  // Zone 1 -> Zone 2 Monumental Hydraulic Gate (with lintel, cogwheels, racks & chains)
   const gate1Mesh = new THREE.Group();
-  const g1Left = new THREE.Mesh(new THREE.BoxGeometry(3.8, 6.2, 1.1), verdigrisMat);
+  const g1Left = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(3.85, 6.2, 1.1), 3.85, 6.2, 1.1, 2.5), verdigrisMat);
   g1Left.position.set(-1.95, 3.1, -45.2);
+  g1Left.castShadow = true;
   const g1Right = g1Left.clone();
   g1Right.position.x = 1.95;
-  const g1Seal = new THREE.Mesh(new THREE.TorusGeometry(1.15, 0.14, 8, 24), brassMat);
-  g1Seal.position.set(0, 3.3, -44.6);
-  gate1Mesh.add(g1Left, g1Right, g1Seal);
+  const g1Seal = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.14, 10, 28), brassMat);
+  g1Seal.position.set(0, 3.3, -44.58);
+  const g1Hub = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.25, 12), brassMat);
+  g1Hub.rotation.x = Math.PI / 2;
+  g1Hub.position.set(0, 3.3, -44.58);
+  gate1Mesh.add(g1Left, g1Right, g1Seal, g1Hub);
+  // Twin vertical brass gear racks & horizontal cross ribs
+  for (const ry of [1.4, 3.3, 5.1]) {
+    const rib = new THREE.Mesh(new THREE.BoxGeometry(7.7, 0.2, 1.24), brassMat);
+    rib.position.set(0, ry, -45.2);
+    gate1Mesh.add(rib);
+  }
   group.add(gate1Mesh);
-  // Wall jambs flanking Gate 1
-  addBox(group, physics, 12, 12, 2.2, -10, 6, -45.2, basaltMat, 'basalt');
-  addBox(group, physics, 12, 12, 2.2, 10, 6, -45.2, basaltMat, 'basalt');
-  // Gate 1 blocker collider
+
+  // Wall jambs + full masonry lintel header flanking Gate 1 so sky never peeks through
+  addBox(group, physics, 12, 12.2, 2.4, -10, 6.1, -45.2, basaltMat, 'basalt', { tileMeters: 3.8 });
+  addBox(group, physics, 12, 12.2, 2.4, 10, 6.1, -45.2, basaltMat, 'basalt', { tileMeters: 3.8 });
+  addBox(group, physics, 8.8, 6.0, 2.6, 0, 9.2, -45.2, flutedMat, 'basalt', { collider: false, tileMeters: 2.8 });
+  // Twin decorative bronze counterweight cogwheels above gate lintel
+  for (const sx of [-4.6, 4.6]) {
+    const cog = new THREE.Mesh(new THREE.TorusGeometry(1.25, 0.16, 8, 16), brassMat);
+    cog.position.set(sx, 7.6, -43.9);
+    group.add(cog);
+  }
   physics.colliders.push({
     minX: -4.0,
     maxX: 4.0,
@@ -551,64 +1352,67 @@ export function buildWorld(
     gateId: 'gate_1',
   });
 
-  // Smooth stone stair ramp descending from Zone 1 (y: 0, z: -46) into Zone 2 (y: -2.0, z: -53)
+  // Smooth stone stair ramp descending from Zone 1 into Zone 2
   for (let i = 0; i < 6; i++) {
     const sy = -0.35 * (i + 1);
     const sz = -46.8 - i * 1.15;
-    addBox(group, physics, 9.5, 2.0, 1.4, 0, sy - 0.85, sz, travertineMat, 'sandstone', { castShadow: false });
+    addBox(group, physics, 9.5, 2.0, 1.4, 0, sy - 0.85, sz, travertineMat, 'sandstone', { castShadow: false, tileMeters: 2.6 });
   }
 
   // =========================================================================
   // ZONE 2 — HALL OF MIRRORS & CISTERN (z: -53 to -105)
   // =========================================================================
-  // Cistern basin floor (deep under water)
-  addBox(group, physics, 38, 2.0, 56, 0, -4.6, -79, mossyMat, 'basalt', { castShadow: false });
-  // Raised perimeter dry walkways (y: -2.0)
-  addBox(group, physics, 8, 2.0, 56, -15, -3.0, -79, travertineMat, 'sandstone', { castShadow: false });
-  addBox(group, physics, 8, 2.0, 56, 15, -3.0, -79, travertineMat, 'sandstone', { castShadow: false });
-  addBox(group, physics, 38, 2.0, 10, 0, -3.0, -56, travertineMat, 'sandstone', { castShadow: false });
-  addBox(group, physics, 38, 2.0, 10, 0, -3.0, -100, travertineMat, 'sandstone', { castShadow: false });
-  // Central mirror island
-  addBox(group, physics, 9.5, 2.0, 12, 0, -3.0, -78, travertineMat, 'sandstone', { climbable: true });
-  // Connecting low stepping causeways
-  addBox(group, physics, 6.2, 2.0, 5.2, -7.8, -3.0, -78, mossyMat, 'basalt', { climbable: true });
-  addBox(group, physics, 6.2, 2.0, 5.2, 7.8, -3.0, -78, mossyMat, 'basalt', { climbable: true });
-  addBox(group, physics, 5.0, 2.0, 12.0, 0, -3.0, -66.5, mossyMat, 'basalt', { climbable: true });
-  addBox(group, physics, 5.0, 2.0, 12.0, 0, -3.0, -89.5, mossyMat, 'basalt', { climbable: true });
+  addBox(group, physics, 38, 2.0, 56, 0, -4.6, -79, mossyMat, 'basalt', { castShadow: false, tileMeters: 4.0 });
+  addBox(group, physics, 8, 2.0, 56, -15, -3.0, -79, travertineMat, 'sandstone', { castShadow: false, tileMeters: 3.4 });
+  addBox(group, physics, 8, 2.0, 56, 15, -3.0, -79, travertineMat, 'sandstone', { castShadow: false, tileMeters: 3.4 });
+  addBox(group, physics, 38, 2.0, 10, 0, -3.0, -56, travertineMat, 'sandstone', { castShadow: false, tileMeters: 3.4 });
+  addBox(group, physics, 38, 2.0, 10, 0, -3.0, -100, travertineMat, 'sandstone', { castShadow: false, tileMeters: 3.4 });
+  addBox(group, physics, 9.5, 2.0, 12, 0, -3.0, -78, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.8 });
+  addBox(group, physics, 6.2, 2.0, 5.2, -7.8, -3.0, -78, mossyMat, 'basalt', { climbable: true, tileMeters: 2.6 });
+  addBox(group, physics, 6.2, 2.0, 5.2, 7.8, -3.0, -78, mossyMat, 'basalt', { climbable: true, tileMeters: 2.6 });
+  addBox(group, physics, 5.0, 2.0, 12.0, 0, -3.0, -66.5, mossyMat, 'basalt', { climbable: true, tileMeters: 2.6 });
+  addBox(group, physics, 5.0, 2.0, 12.0, 0, -3.0, -89.5, mossyMat, 'basalt', { climbable: true, tileMeters: 2.6 });
 
   // Subterranean enclosing walls + vaulted ceiling with central Oculus
-  addBox(group, physics, 5, 22, 58, -21, 7, -79, basaltMat, 'basalt', { castShadow: false });
-  addBox(group, physics, 5, 22, 58, 21, 7, -79, basaltMat, 'basalt', { castShadow: false });
-  // Ceiling panels leaving a central oculus shaft open at (0, 18, -78)
-  addBox(group, physics, 44, 2.5, 20, 0, 18, -60, basaltMat, 'basalt', { collider: false, castShadow: false });
-  addBox(group, physics, 44, 2.5, 20, 0, 18, -98, basaltMat, 'basalt', { collider: false, castShadow: false });
-  addBox(group, physics, 14, 2.5, 20, -16, 18, -79, basaltMat, 'basalt', { collider: false, castShadow: false });
-  addBox(group, physics, 14, 2.5, 20, 16, 18, -79, basaltMat, 'basalt', { collider: false, castShadow: false });
+  addBox(group, physics, 5, 22, 58, -21, 7, -79, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.5 });
+  addBox(group, physics, 5, 22, 58, 21, 7, -79, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.5 });
+  addBox(group, physics, 44, 2.5, 20, 0, 18, -60, basaltMat, 'basalt', { collider: false, castShadow: false, tileMeters: 4.5 });
+  addBox(group, physics, 44, 2.5, 20, 0, 18, -98, basaltMat, 'basalt', { collider: false, castShadow: false, tileMeters: 4.5 });
+  addBox(group, physics, 14, 2.5, 20, -16, 18, -79, basaltMat, 'basalt', { collider: false, castShadow: false, tileMeters: 4.5 });
+  addBox(group, physics, 14, 2.5, 20, 16, 18, -79, basaltMat, 'basalt', { collider: false, castShadow: false, tileMeters: 4.5 });
 
-  // Dramatic volumetric Oculus god-ray piercing the cistern
-  const rayGeo = new THREE.ConeGeometry(7.2, 22, 20, 1, true);
-  const rayMat = new THREE.MeshBasicMaterial({
-    color: 0xdff5f0,
-    transparent: true,
-    opacity: 0.14,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-  });
-  const oculusRay = new THREE.Mesh(rayGeo, rayMat);
+  // Carved circular bronze oculus collar + hanging stalactites & root curtains
+  const oculusRing = new THREE.Mesh(new THREE.TorusGeometry(6.2, 0.55, 10, 32), verdigrisMat);
+  oculusRing.rotation.x = Math.PI / 2;
+  oculusRing.position.set(0, 17.2, -78);
+  group.add(oculusRing);
+
+  const stalactiteGeo = new THREE.ConeGeometry(0.45, 3.6, 7);
+  stalactiteGeo.rotateX(Math.PI);
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2;
+    const rad = 7.4 + (i % 3) * 2.8;
+    const st = new THREE.Mesh(stalactiteGeo, basaltMat);
+    st.scale.set(0.7 + (i % 4) * 0.25, 0.75 + (i % 3) * 0.45, 0.7 + (i % 4) * 0.22);
+    st.position.set(Math.cos(a) * rad, 15.8, -78 + Math.sin(a) * rad);
+    group.add(st);
+    if (i % 2 === 0) {
+      buildHangingVine(group, vineMat, Math.cos(a) * 6.3, 17.0, -78 + Math.sin(a) * 6.3, 4.8 + (i % 3) * 1.4, i * 1.4);
+    }
+  }
+
+  // Soft Fresnel Volumetric Oculus god-ray piercing the cistern
+  const oculusRayMat = createGodRayMaterial(0xe3f6f2, 0.24);
+  const rayGeo = new THREE.CylinderGeometry(5.1, 8.2, 22, 24, 1, true);
+  const oculusRay = new THREE.Mesh(rayGeo, oculusRayMat);
   oculusRay.position.set(0, 7.6, -78);
   group.add(oculusRay);
   godRays.push(oculusRay);
+  godRayMats.push(oculusRayMat);
 
   const sunBeamCore = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.42, 0.75, 19.5, 12),
-    new THREE.MeshBasicMaterial({
-      color: 0xffe49c,
-      transparent: true,
-      opacity: 0.28,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    })
+    new THREE.CylinderGeometry(0.42, 0.72, 19.5, 14),
+    createGodRayMaterial(0xffe7a8, 0.44)
   );
   sunBeamCore.position.set(0, 8.2, -78);
   group.add(sunBeamCore);
@@ -617,13 +1421,13 @@ export function buildWorld(
   const waterGeo = new THREE.PlaneGeometry(34, 44);
   waterGeo.rotateX(-Math.PI / 2);
   const waterMat = new THREE.MeshStandardMaterial({
-    color: 0x1e6f74,
+    color: 0x165f65,
     normalMap: textures.waterNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
-    roughness: 0.16,
-    metalness: 0.55,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.12,
+    metalness: 0.62,
     transparent: true,
-    opacity: isSoftwareGl ? 0.68 : 0.78,
+    opacity: isSoftwareGl ? 0.72 : 0.82,
   });
   const waterMesh = new THREE.Mesh(waterGeo, waterMat);
   waterMesh.position.set(0, -2.35, -78);
@@ -640,18 +1444,19 @@ export function buildWorld(
 
   // Campfire #2 in Zone 2 entry
   const cf2Pos = { x: -11.5, y: -2.0, z: -56.5 };
-  buildBrazier(group, cf2Pos.x, cf2Pos.y, cf2Pos.z, timberMat, flameMat);
-  const cf2Light = new THREE.PointLight(0xff9c44, 24, 15, 1.7);
-  cf2Light.position.set(cf2Pos.x, cf2Pos.y + 1.8, cf2Pos.z);
+  buildCampfireSite(group, textures, cf2Pos.x, cf2Pos.y, cf2Pos.z, basaltMat, timberMat, flameMat, flameMeshes, smokeOrigins);
+  const cf2Light = new THREE.PointLight(0xff9c44, 26, 16, 1.65);
+  cf2Light.position.set(cf2Pos.x, cf2Pos.y + 1.4, cf2Pos.z);
   group.add(cf2Light);
   campfireLights.push(cf2Light);
+  campfireOrigins.push(cf2Pos);
   campfires.push({ id: 'campfire_2', zone: 'zone2', position: cf2Pos, lit: true });
 
   // Zone 2 Sluice Wheel + Reset Lever
   addLever('lever_z2_sluice', 'zone2', 11.5, -2.0, -60, 'Drain Cistern Sluice', 'sluice_wheel');
   addLever('lever_z2_reset', 'zone2', -11.5, -2.0, -60, 'Reset Prism Mirrors', 'puzzle_reset');
 
-  // Zone 2 Grapple Ring over southern cistern
+  // Zone 2 Grapple Ring
   const g2Pos = { x: 0, y: 4.8, z: -87.5 };
   const g2Mesh = buildGrappleRingMesh(brassMat, grappleGlowMat);
   g2Mesh.position.set(g2Pos.x, g2Pos.y, g2Pos.z);
@@ -662,7 +1467,7 @@ export function buildWorld(
 
   // Three Rotatable Bronze Prism Mirrors
   const addMirror = (id: string, x: number, y: number, z: number, initialYaw: number, targetYaw: number, emitsToId: string | null, label: string) => {
-    const mm = buildMirrorMesh(verdigrisMat, brassMat);
+    const mm = buildMirrorMesh(verdigrisMat, brassMat, textures.contactShadow);
     mm.position.set(x, y, z);
     const head = mm.getObjectByName('mirrorHead')!;
     head.rotation.y = initialYaw;
@@ -686,11 +1491,10 @@ export function buildWorld(
   addMirror('mirror_2', 13.5, -2.0, -78, -0.45, Math.PI, 'mirror_3', 'Rotate East Prism');
   addMirror('mirror_3', 13.5, -2.0, -96, 1.15, -Math.PI * 0.5, 'receptor', 'Rotate Vault Prism');
 
-  // Light beam segments (hidden until upstream mirror aligns)
   const beamMat = new THREE.MeshBasicMaterial({
     color: 0xffe8a3,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.78,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -704,17 +1508,20 @@ export function buildWorld(
 
   // Zone 2 -> Zone 3 Receptor Gate
   const gate2Mesh = new THREE.Group();
-  const g2Left = new THREE.Mesh(new THREE.BoxGeometry(4.0, 6.2, 1.1), verdigrisMat);
+  const g2Left = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(4.0, 6.2, 1.1), 4.0, 6.2, 1.1, 2.5), verdigrisMat);
   g2Left.position.set(-2.05, 1.1, -104.5);
   const g2Right = g2Left.clone();
   g2Right.position.x = 2.05;
-  const g2Core = new THREE.Mesh(new THREE.OctahedronGeometry(0.75, 0), brassMat);
-  g2Core.position.set(0, 1.5, -103.7);
-  gate2Mesh.add(g2Left, g2Right, g2Core);
+  const g2Core = new THREE.Mesh(new THREE.OctahedronGeometry(0.76, 0), brassMat);
+  g2Core.position.set(0, 1.5, -103.65);
+  const g2Ring = new THREE.Mesh(new THREE.TorusGeometry(1.15, 0.08, 8, 24), brassMat);
+  g2Ring.position.set(0, 1.5, -103.65);
+  gate2Mesh.add(g2Left, g2Right, g2Core, g2Ring);
   group.add(gate2Mesh);
 
-  addBox(group, physics, 15, 16, 2.2, -11.5, 4, -104.5, basaltMat, 'basalt');
-  addBox(group, physics, 15, 16, 2.2, 11.5, 4, -104.5, basaltMat, 'basalt');
+  addBox(group, physics, 15, 16, 2.2, -11.5, 4, -104.5, basaltMat, 'basalt', { tileMeters: 4.0 });
+  addBox(group, physics, 15, 16, 2.2, 11.5, 4, -104.5, basaltMat, 'basalt', { tileMeters: 4.0 });
+  addBox(group, physics, 9.0, 7.2, 2.4, 0, 7.6, -104.5, flutedMat, 'basalt', { collider: false, tileMeters: 2.8 });
   physics.colliders.push({
     minX: -4.2,
     maxX: 4.2,
@@ -730,24 +1537,32 @@ export function buildWorld(
   // =========================================================================
   // ZONE 3 — THE SUNKEN ASTROLABE (z: -105 to -162, floor y: -2.0)
   // =========================================================================
-  // Monumental octagonal vault arena floor
-  addBox(group, physics, 52, 2.0, 60, 0, -3.0, -134, basaltMat, 'basalt', { castShadow: false });
-  // Brass astrolabe inlaid floor ring (offset +0.02 Y to prevent Z-fighting)
-  const floorInlay = new THREE.Mesh(new THREE.RingGeometry(10.5, 11.2, 48), brassMat);
+  addBox(group, physics, 52, 2.0, 60, 0, -3.0, -134, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.5 });
+
+  // Detailed bronze compass rose & astrolabe degree inlay rings on arena floor
+  const floorInlay = new THREE.Mesh(new THREE.RingGeometry(10.5, 11.35, 64), brassMat);
   floorInlay.rotation.x = -Math.PI / 2;
   floorInlay.position.set(0, -1.97, -134);
   group.add(floorInlay);
-  const floorInlayInner = new THREE.Mesh(new THREE.RingGeometry(5.5, 5.9, 36), verdigrisMat);
+  const floorInlayInner = new THREE.Mesh(new THREE.RingGeometry(5.5, 5.95, 48), verdigrisMat);
   floorInlayInner.rotation.x = -Math.PI / 2;
   floorInlayInner.position.set(0, -1.96, -134);
   group.add(floorInlayInner);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const spoke = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 10.6), brassMat);
+    spoke.rotation.x = -Math.PI / 2;
+    spoke.rotation.z = a;
+    spoke.position.set(Math.sin(a) * 5.3, -1.965, -134 + Math.cos(a) * 5.3);
+    group.add(spoke);
+  }
 
-  // Vault outer ring pillars & walls
-  addBox(group, physics, 5, 28, 60, -25, 10, -134, basaltMat, 'basalt', { castShadow: false });
-  addBox(group, physics, 5, 28, 60, 25, 10, -134, basaltMat, 'basalt', { castShadow: false });
-  addBox(group, physics, 54, 28, 5, 0, 10, -163, basaltMat, 'basalt', { castShadow: false });
+  // Vault outer ring walls
+  addBox(group, physics, 5, 28, 60, -25, 10, -134, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
+  addBox(group, physics, 5, 28, 60, 25, 10, -134, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
+  addBox(group, physics, 54, 28, 5, 0, 10, -163, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
 
-  // Four crumbling stone cover pillars for the Bronze Sentinel encounter
+  // Four fluted stone cover pillars with bronze capitals for the Bronze Sentinel encounter
   const pillarCoords = [
     [-9.5, -124],
     [9.5, -124],
@@ -755,31 +1570,48 @@ export function buildWorld(
     [9.5, -144],
   ];
   for (const [px, pz] of pillarCoords) {
-    const pMesh = addBox(group, physics, 2.8, 7.2, 2.8, px, 1.6, pz, travertineMat, 'sandstone', { climbable: true });
+    addContactShadow(group, textures.contactShadow, 2.3, px, -2.0, pz, 0.58);
+    const pMesh = addBox(group, physics, 2.8, 7.2, 2.8, px, 1.6, pz, flutedMat, 'sandstone', { climbable: true, tileMeters: 2.6 });
     coverPillars.push(pMesh);
-    const cap = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.7, 3.4), verdigrisMat);
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(3.45, 0.72, 3.45), verdigrisMat);
     cap.position.set(px, 5.4, pz);
     group.add(cap);
+    const pBase = new THREE.Mesh(new THREE.BoxGeometry(3.35, 0.65, 3.35), travertineMat);
+    pBase.position.set(px, -1.68, pz);
+    group.add(pBase);
   }
 
-  // Colossal counter-rotating brass celestial rings suspended above the arena
+  // Colossal counter-rotating brass celestial rings with degree plates & planetary orbs
   const ringRadii = [16.5, 12.2, 8.2];
   ringRadii.forEach((rad, i) => {
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(rad, 0.52 - i * 0.08, 12, 64), i === 1 ? verdigrisMat : brassMat);
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(rad, 0.54 - i * 0.08, 12, 64),
+      i === 1 ? verdigrisMat : brassMat
+    );
     ring.position.set(0, 12.5, -134);
     ring.rotation.x = i === 0 ? 0.42 : i === 1 ? -0.58 : 0.25;
     ring.rotation.y = i * 0.7;
+    // Add planetary indicator spheres & degree ticks riveted directly to each ring
+    const orbCount = i === 0 ? 4 : i === 1 ? 3 : 2;
+    for (let k = 0; k < orbCount; k++) {
+      const ang = (k / orbCount) * Math.PI * 2;
+      const orb = new THREE.Mesh(new THREE.SphereGeometry(0.46 - i * 0.08, 12, 10), i === 1 ? brassMat : verdigrisMat);
+      orb.position.set(Math.cos(ang) * rad, Math.sin(ang) * rad, 0);
+      ring.add(orb);
+    }
     group.add(ring);
     astrolabeRings.push(ring);
   });
 
-  // Dramatic Vault Zenith God-Ray illuminating the Astrolabe core
-  const zenithRay = new THREE.Mesh(new THREE.ConeGeometry(9.5, 28, 20, 1, true), rayMat);
+  // Dramatic Vault Zenith Fresnel God-Ray illuminating the Astrolabe core
+  const zenithRayMat = createGodRayMaterial(0xffefc2, 0.22);
+  const zenithRay = new THREE.Mesh(new THREE.CylinderGeometry(6.8, 10.6, 28, 24, 1, true), zenithRayMat);
   zenithRay.position.set(0, 11.5, -134);
   group.add(zenithRay);
   godRays.push(zenithRay);
+  godRayMats.push(zenithRayMat);
 
-  // Two high arena grapple anchors for acrobatic evasion during the boss fight
+  // Two high arena grapple anchors
   const bossGrapples = [
     { id: 'grapple_z3_west', x: -13.5, y: 5.8, z: -134, label: 'Grapple West Ring' },
     { id: 'grapple_z3_east', x: 13.5, y: 5.8, z: -134, label: 'Grapple East Ring' },
@@ -801,32 +1633,35 @@ export function buildWorld(
   // Final Astrolabe Crown Altar
   const crownAltar = new THREE.Group();
   crownAltar.position.set(0, -2.0, -156);
-  const altarBase = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.8, 0.9, 12), travertineMat);
-  altarBase.position.y = 0.45;
-  const altarCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.68, 0), brassMat);
-  altarCore.position.y = 2.0;
+  addContactShadow(crownAltar, textures.contactShadow, 3.2, 0, 0, 0, 0.65);
+  const altarStep = new THREE.Mesh(new THREE.CylinderGeometry(2.8, 3.25, 0.45, 16), basaltMat);
+  altarStep.position.y = 0.225;
+  const altarBase = new THREE.Mesh(new THREE.CylinderGeometry(2.15, 2.55, 0.72, 16), travertineMat);
+  altarBase.position.y = 0.75;
+  const altarCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.66, 0), brassMat);
+  altarCore.position.y = 2.05;
   altarCore.name = 'crownCore';
   const altarHalo = new THREE.Mesh(
-    new THREE.TorusGeometry(1.15, 0.06, 8, 28),
+    new THREE.TorusGeometry(1.18, 0.065, 8, 32),
     new THREE.MeshStandardMaterial({
       color: 0xf4cf78,
       emissive: 0xd69a34,
-      emissiveIntensity: 0.9,
-      metalness: 0.9,
-      roughness: 0.2,
+      emissiveIntensity: 0.95,
+      metalness: 0.92,
+      roughness: 0.18,
     })
   );
-  altarHalo.position.y = 2.0;
-  crownAltar.add(altarBase, altarCore, altarHalo);
+  altarHalo.position.y = 2.05;
+  crownAltar.add(altarStep, altarBase, altarCore, altarHalo);
   group.add(crownAltar);
 
-  // Subtle Zone 3 braziers (keep active PointLights capped <= 6 total)
-  const b3L = new THREE.PointLight(0xffb466, 28, 30, 1.4);
+  // Zone 3 accent lights (6 PointLights total across entire world)
+  const b3L = new THREE.PointLight(0xffb466, 30, 32, 1.4);
   b3L.position.set(-14, 4.5, -134);
   group.add(b3L);
   braziers.push(b3L);
 
-  const b3R = new THREE.PointLight(0x52c7c2, 24, 30, 1.5);
+  const b3R = new THREE.PointLight(0x52c7c2, 26, 32, 1.5);
   b3R.position.set(14, 4.5, -134);
   group.add(b3R);
   braziers.push(b3R);
@@ -850,7 +1685,7 @@ export function buildWorld(
   }
 
   // Drifting golden dust & pollen motes across all 3 zones
-  const moteCount = isSoftwareGl ? 120 : 280;
+  const moteCount = isSoftwareGl ? 130 : 320;
   const motePositions = new Float32Array(moteCount * 3);
   for (let i = 0; i < moteCount; i++) {
     motePositions[i * 3] = (Math.random() - 0.5) * 34;
@@ -860,10 +1695,10 @@ export function buildWorld(
   const moteGeo = new THREE.BufferGeometry();
   moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
   const moteMat = new THREE.PointsMaterial({
-    size: 0.22,
+    size: 0.24,
     map: textures.sparkSprite,
     transparent: true,
-    opacity: 0.55,
+    opacity: 0.58,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
@@ -882,6 +1717,8 @@ export function buildWorld(
 
   return {
     group,
+    skyMat: sky.mat,
+    skyDome: sky.mesh,
     grappleAnchors,
     grappleMeshes,
     mirrors,
@@ -893,6 +1730,9 @@ export function buildWorld(
     leverMeshes,
     campfires,
     campfireLights,
+    campfireOrigins,
+    smokeOrigins,
+    flameMeshes,
     relicMeshes,
     shardMeshes,
     gate1Mesh,
@@ -900,6 +1740,7 @@ export function buildWorld(
     waterMesh,
     astrolabeRings,
     godRays,
+    godRayMats,
     pennants,
     braziers,
     birds,

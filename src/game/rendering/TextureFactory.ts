@@ -10,16 +10,50 @@ export interface ProceduralTextureSet {
   basalt: PBRMaterialMaps;
   sandstone: PBRMaterialMaps;
   travertine: PBRMaterialMaps;
+  flutedStone: PBRMaterialMaps;
   verdigrisBronze: PBRMaterialMaps;
   polishedBrass: PBRMaterialMaps;
   timber: PBRMaterialMaps;
   mossyStone: PBRMaterialMaps;
   fabric: PBRMaterialMaps;
+  leather: PBRMaterialMaps;
   inscriptions: THREE.CanvasTexture;
   waterNormal: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   sparkSprite: THREE.CanvasTexture;
+  smokeSprite: THREE.CanvasTexture;
   dispose: () => void;
+}
+
+/**
+ * Scales box UVs to real-world meters so masonry blocks, stone grain,
+ * and basalt strata never stretch on tall pillars or wide cliff walls.
+ */
+export function scaleBoxUVs(
+  geometry: THREE.BoxGeometry,
+  width: number,
+  height: number,
+  depth: number,
+  tileMeters = 3.2
+): THREE.BoxGeometry {
+  const uv = geometry.attributes.uv;
+  const scales: [number, number][] = [
+    [depth / tileMeters, height / tileMeters], // +X
+    [depth / tileMeters, height / tileMeters], // -X
+    [width / tileMeters, depth / tileMeters],  // +Y
+    [width / tileMeters, depth / tileMeters],  // -Y
+    [width / tileMeters, height / tileMeters], // +Z
+    [width / tileMeters, height / tileMeters], // -Z
+  ];
+  for (let face = 0; face < 6; face++) {
+    const [su, sv] = scales[face];
+    for (let i = 0; i < 4; i++) {
+      const idx = face * 4 + i;
+      uv.setXY(idx, uv.getX(idx) * su, uv.getY(idx) * sv);
+    }
+  }
+  uv.needsUpdate = true;
+  return geometry;
 }
 
 function hash2d(x: number, y: number, seed: number): number {
@@ -57,6 +91,21 @@ function fbmTileable(u: number, v: number, baseFreq: number, octaves: number, se
   let norm = 0;
   for (let i = 0; i < octaves; i++) {
     value += tileableNoise(u, v, freq, seed + i * 19) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return value / norm;
+}
+
+function ridgedFbm(u: number, v: number, baseFreq: number, octaves: number, seed: number): number {
+  let value = 0;
+  let amp = 0.55;
+  let freq = baseFreq;
+  let norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    const n = 1 - Math.abs(tileableNoise(u, v, freq, seed + i * 31) * 2 - 1);
+    value += n * n * amp;
     norm += amp;
     amp *= 0.5;
     freq *= 2;
@@ -120,197 +169,356 @@ function configureTexture(
   return tex;
 }
 
-function buildRockSet(
-  size: number,
-  seed: number,
-  baseRgb: [number, number, number],
-  veinRgb: [number, number, number],
-  creviceRgb: [number, number, number],
-  strataFactor: number,
-  baseRoughness: number,
-  normalStrength: number,
-  repeat: number,
-  maxAniso: number,
-  masonryBlocks = false
-): PBRMaterialMaps {
-  const colorCanvas = document.createElement('canvas');
-  colorCanvas.width = size;
-  colorCanvas.height = size;
-  const cCtx = colorCanvas.getContext('2d')!;
+function buildBasaltSet(size: number, maxAniso: number): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
   const cImg = cCtx.createImageData(size, size);
 
-  const roughCanvas = document.createElement('canvas');
-  roughCanvas.width = size;
-  roughCanvas.height = size;
-  const rCtx = roughCanvas.getContext('2d')!;
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
   const rImg = rCtx.createImageData(size, size);
 
   const heights = new Float32Array(size * size);
 
   for (let y = 0; y < size; y++) {
     const v = y / size;
-    const row = Math.floor(v * 4);
-    const mortarY = masonryBlocks ? Math.abs(((v * 4) % 1) - 0.5) > 0.465 : false;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const offsetU = masonryBlocks ? (u + (row % 2) * 0.5) % 1 : u;
-      const mortarX = masonryBlocks ? Math.abs(((offsetU * 2) % 1) - 0.5) > 0.478 : false;
-      const isMortar = mortarX || mortarY;
+      // Angular volcanic fracture ridges + columnar vertical cleavage + desert dust pockets
+      const fractures = ridgedFbm(u, v, 4, 4, 17);
+      const fine = fbmTileable(u, v, 12, 3, 61);
+      const verticalJoint = Math.pow(1 - Math.abs(Math.sin(u * Math.PI * 6 + fine * 0.45)), 14);
+      const dustMask = Math.max(0, Math.min(1, (fbmTileable(u, v, 5, 3, 143) - 0.56) * 3.0)) * (1 - fractures * 0.55);
+      const pit = hash2d(x, y, 211) < 0.08 ? -0.18 : 0;
+      const grain = (hash2d(x, y, 97) - 0.5) * 0.08;
 
-      // Multi-scale granular noise (zero wavy zebra sine patterns)
-      const nMacro = fbmTileable(u, v, 3, 3, seed);
-      const nMid = fbmTileable(u, v, 8, 3, seed + 23);
-      const nGrain = hash2d(x, y, seed + 97);
-
-      // Subtle natural horizontal sedimentary bedding
-      const strata = fbmTileable(u * 0.25, v, 4, 2, seed + 53);
-      const blockTint = masonryBlocks ? (hash2d(Math.floor(offsetU * 2), row, seed + 131) - 0.5) * 0.14 : 0;
-
-      const rawH =
-        nMacro * 0.38 +
-        nMid * 0.32 +
-        strata * strataFactor * 0.3 +
-        nGrain * 0.1 +
-        blockTint;
-      const h = isMortar ? rawH * 0.25 - 0.25 : rawH;
+      const h = fractures * 0.48 + fine * 0.32 - verticalJoint * 0.38 + pit + grain;
       heights[y * size + x] = h;
 
-      const idx = (y * size + x) * 4;
-      const t = Math.max(0, Math.min(1, rawH));
-      const ao = isMortar ? 0.46 : 0.8 + t * 0.26 - (1 - nMid) * 0.14;
-      const r = (baseRgb[0] * (1 - t * 0.28) + veinRgb[0] * t * 0.28) * ao + (isMortar ? creviceRgb[0] * 0.35 : 0);
-      const g = (baseRgb[1] * (1 - t * 0.28) + veinRgb[1] * t * 0.28) * ao + (isMortar ? creviceRgb[1] * 0.35 : 0);
-      const b = (baseRgb[2] * (1 - t * 0.28) + veinRgb[2] * t * 0.28) * ao + (isMortar ? creviceRgb[2] * 0.35 : 0);
+      const ao = Math.max(0.28, 0.72 + fractures * 0.25 - verticalJoint * 0.52 + pit * 0.7);
+      const warmDustR = 132;
+      const warmDustG = 104;
+      const warmDustB = 76;
+      const baseR = (44 + fine * 26 + fractures * 18) * ao;
+      const baseG = (42 + fine * 24 + fractures * 16) * ao;
+      const baseB = (44 + fine * 22 + fractures * 15) * ao;
 
+      const idx = (y * size + x) * 4;
+      cImg.data[idx] = Math.min(255, Math.max(0, Math.round(baseR * (1 - dustMask * 0.48) + warmDustR * dustMask * 0.48)));
+      cImg.data[idx + 1] = Math.min(255, Math.max(0, Math.round(baseG * (1 - dustMask * 0.48) + warmDustG * dustMask * 0.48)));
+      cImg.data[idx + 2] = Math.min(255, Math.max(0, Math.round(baseB * (1 - dustMask * 0.48) + warmDustB * dustMask * 0.48)));
+      cImg.data[idx + 3] = 255;
+
+      const rough = Math.max(0.45, Math.min(0.98, 0.78 + dustMask * 0.18 - fractures * 0.14 + verticalJoint * 0.16));
+      const rg = Math.round(rough * 255);
+      rImg.data[idx] = rg;
+      rImg.data[idx + 1] = rg;
+      rImg.data[idx + 2] = rg;
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+  const nCan = createNormalFromHeight(heights, size, 4.4);
+  return {
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(nCan, false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+  };
+}
+
+function buildSandstoneSet(size: number, maxAniso: number): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
+  const cImg = cCtx.createImageData(size, size);
+
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
+  const rImg = rCtx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // Subtle desert wind ripples + fine silica grain + pebble flecks
+      const macro = fbmTileable(u, v, 3, 3, 31);
+      const mid = fbmTileable(u, v, 8, 3, 83);
+      const ripple = Math.sin((v * 14 + macro * 1.4 + u * 1.0) * Math.PI * 2) * 0.5 + 0.5;
+      const sandGrain = (hash2d(x, y, 47) - 0.5) * 0.14;
+      const pebble = hash2d(Math.floor(x / 3), Math.floor(y / 3), 173) > 0.965 ? 0.28 : 0;
+
+      const h = macro * 0.3 + mid * 0.26 + ripple * 0.22 + sandGrain + pebble;
+      heights[y * size + x] = h;
+
+      const t = Math.max(0, Math.min(1, macro * 0.5 + ripple * 0.32 + mid * 0.18));
+      const idx = (y * size + x) * 4;
+      const r = (122 + t * 56 + sandGrain * 45) * (pebble > 0 ? 0.72 : 1);
+      const g = (86 + t * 44 + sandGrain * 34) * (pebble > 0 ? 0.72 : 1);
+      const b = (56 + t * 30 + sandGrain * 22) * (pebble > 0 ? 0.72 : 1);
       cImg.data[idx] = Math.max(0, Math.min(255, Math.round(r)));
       cImg.data[idx + 1] = Math.max(0, Math.min(255, Math.round(g)));
       cImg.data[idx + 2] = Math.max(0, Math.min(255, Math.round(b)));
       cImg.data[idx + 3] = 255;
 
-      const roughVal = Math.max(
-        0.32,
-        Math.min(0.98, baseRoughness + (0.5 - nMid) * 0.18 + (isMortar ? 0.14 : 0) + (nGrain - 0.5) * 0.08)
-      );
-      const rg = Math.round(roughVal * 255);
+      const rough = Math.max(0.65, Math.min(0.98, 0.88 - pebble * 0.35 + (0.5 - ripple) * 0.08));
+      const rg = Math.round(rough * 255);
       rImg.data[idx] = rg;
       rImg.data[idx + 1] = rg;
       rImg.data[idx + 2] = rg;
       rImg.data[idx + 3] = 255;
     }
   }
-
   cCtx.putImageData(cImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
-  const normalCanvas = createNormalFromHeight(heights, size, normalStrength);
-
+  const nCan = createNormalFromHeight(heights, size, 3.2);
   return {
-    map: configureTexture(colorCanvas, true, repeat, repeat, maxAniso),
-    normalMap: configureTexture(normalCanvas, false, repeat, repeat, maxAniso),
-    roughnessMap: configureTexture(roughCanvas, false, repeat, repeat, maxAniso),
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(nCan, false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
   };
 }
 
-function buildBronzeSet(
-  size: number,
-  seed: number,
-  verdigrisAmount: number,
-  maxAniso: number
-): PBRMaterialMaps {
-  const colorCanvas = document.createElement('canvas');
-  colorCanvas.width = size;
-  colorCanvas.height = size;
-  const cCtx = colorCanvas.getContext('2d')!;
+function buildAshlarTravertineSet(size: number, maxAniso: number, fluted = false): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
   const cImg = cCtx.createImageData(size, size);
 
-  const roughCanvas = document.createElement('canvas');
-  roughCanvas.width = size;
-  roughCanvas.height = size;
-  const rCtx = roughCanvas.getContext('2d')!;
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
   const rImg = rCtx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
 
+  const rows = 4;
+  const cols = 2;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const row = Math.floor(v * rows);
+    const rv = (v * rows) % 1;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const offsetU = fluted ? u : (u + (row % 2) * 0.5) % 1;
+      const col = Math.floor(offsetU * cols);
+      const ru = (offsetU * cols) % 1;
+
+      const bevelDist = fluted
+        ? Math.min(rv, 1 - rv)
+        : Math.min(Math.min(ru, 1 - ru), Math.min(rv, 1 - rv));
+      const isMortar = bevelDist < 0.028;
+      const isEdgeBevel = bevelDist < 0.075 && !isMortar;
+
+      const n1 = fbmTileable(u, v, 4, 4, fluted ? 109 : 53);
+      const n2 = fbmTileable(u, v, 10, 3, fluted ? 163 : 91);
+      const fluteGroove = fluted ? Math.pow(Math.abs(Math.sin(u * Math.PI * 10)), 0.7) * 0.34 : 0;
+      const blockVar = (hash2d(col, row, 137) - 0.5) * 0.16;
+      const chipNoise = fbmTileable(u, v, 16, 2, 223);
+      const edgeWear = isEdgeBevel ? (0.5 - chipNoise) * 0.28 : 0;
+      const sandSeam = isMortar ? 1 : isEdgeBevel ? 0.35 : 0;
+      const grain = (hash2d(x, y, 71) - 0.5) * 0.06;
+
+      const h = (isMortar ? -0.35 : 0.45 + n1 * 0.22 + n2 * 0.16 + blockVar + edgeWear + grain) - fluteGroove;
+      heights[y * size + x] = h;
+
+      const blockAO = isMortar ? 0.38 : isEdgeBevel ? 0.78 + bevelDist * 2.2 : 0.94;
+      const pitDark = n2 < 0.32 ? 0.88 : 1;
+      const fluteShade = fluted ? 0.76 + (1 - fluteGroove) * 0.26 : 1;
+      const wearTint = blockAO * pitDark * fluteShade;
+
+      const idx = (y * size + x) * 4;
+      const baseR = (158 + n1 * 34 + blockVar * 55) * wearTint;
+      const baseG = (138 + n1 * 30 + blockVar * 46) * wearTint;
+      const baseB = (110 + n1 * 24 + blockVar * 34) * wearTint;
+
+      // Subtle golden sand settled inside deep joints
+      cImg.data[idx] = Math.max(0, Math.min(255, Math.round(baseR * (1 - sandSeam * 0.35) + 98 * sandSeam * 0.35)));
+      cImg.data[idx + 1] = Math.max(0, Math.min(255, Math.round(baseG * (1 - sandSeam * 0.35) + 76 * sandSeam * 0.35)));
+      cImg.data[idx + 2] = Math.max(0, Math.min(255, Math.round(baseB * (1 - sandSeam * 0.35) + 52 * sandSeam * 0.35)));
+      cImg.data[idx + 3] = 255;
+
+      const rough = Math.max(0.42, Math.min(0.96, 0.68 + sandSeam * 0.26 + (0.5 - n2) * 0.16));
+      const rg = Math.round(rough * 255);
+      rImg.data[idx] = rg;
+      rImg.data[idx + 1] = rg;
+      rImg.data[idx + 2] = rg;
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+  const nCan = createNormalFromHeight(heights, size, fluted ? 5.2 : 4.1);
+  return {
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(nCan, false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+  };
+}
+
+function buildMossyStoneSet(size: number, maxAniso: number): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
+  const cImg = cCtx.createImageData(size, size);
+
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
+  const rImg = rCtx.createImageData(size, size);
   const heights = new Float32Array(size * size);
 
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const brush = tileableNoise(u * 0.5, v * 12, 8, seed + 7);
-      const patinaNoise = fbmTileable(u, v, 5, 4, seed + 99);
-      const patina = Math.max(0, Math.min(1, (patinaNoise - (0.58 - verdigrisAmount * 0.35)) * 3.2));
-      const bevelGrid = Math.abs(Math.sin(u * Math.PI * 4)) < 0.04 || Math.abs(Math.sin(v * Math.PI * 4)) < 0.04 ? 0.25 : 0;
+      const frac = ridgedFbm(u, v, 5, 3, 77);
+      const mossNoise = fbmTileable(u, v, 6, 4, 151);
+      const moss = Math.max(0, Math.min(1, (mossNoise - 0.44) * 3.4));
+      const grain = (hash2d(x, y, 33) - 0.5) * 0.08;
+      heights[y * size + x] = frac * 0.55 + moss * 0.28 + grain;
 
-      const h = 0.5 + brush * 0.14 - patina * 0.18 - bevelGrid * 0.5;
-      heights[y * size + x] = h;
-
-      // Brushed warm bronze vs oxidized verdigris teal-green
-      const bronzeR = 192 + (brush - 0.5) * 32;
-      const bronzeG = 148 + (brush - 0.5) * 26;
-      const bronzeB = 78 + (brush - 0.5) * 18;
-
-      const verdR = 72;
-      const verdG = 132;
-      const verdB = 114;
+      const stoneR = 46 + frac * 28;
+      const stoneG = 52 + frac * 30;
+      const stoneB = 54 + frac * 28;
+      const mossR = 46 + mossNoise * 24;
+      const mossG = 82 + mossNoise * 38;
+      const mossB = 56 + mossNoise * 22;
 
       const idx = (y * size + x) * 4;
-      const seamAO = 1 - bevelGrid * 0.65;
-      cImg.data[idx] = Math.round((bronzeR * (1 - patina) + verdR * patina) * seamAO);
-      cImg.data[idx + 1] = Math.round((bronzeG * (1 - patina) + verdG * patina) * seamAO);
-      cImg.data[idx + 2] = Math.round((bronzeB * (1 - patina) + verdB * patina) * seamAO);
+      cImg.data[idx] = Math.round(stoneR * (1 - moss) + mossR * moss);
+      cImg.data[idx + 1] = Math.round(stoneG * (1 - moss) + mossG * moss);
+      cImg.data[idx + 2] = Math.round(stoneB * (1 - moss) + mossB * moss);
       cImg.data[idx + 3] = 255;
 
-      const rough = 0.24 + (1 - verdigrisAmount) * -0.05 + patina * 0.58 + brush * 0.08;
-      const rg = Math.max(0, Math.min(255, Math.round(rough * 255)));
+      // Wet dark stone is glossy (low roughness) vs velvety matte moss
+      const rough = Math.max(0.28, Math.min(0.95, 0.42 * (1 - moss) + 0.9 * moss));
+      const rg = Math.round(rough * 255);
       rImg.data[idx] = rg;
       rImg.data[idx + 1] = rg;
       rImg.data[idx + 2] = rg;
       rImg.data[idx + 3] = 255;
     }
   }
-
   cCtx.putImageData(cImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
-  const normalCanvas = createNormalFromHeight(heights, size, 3.0);
-
   return {
-    map: configureTexture(colorCanvas, true, 1, 1, maxAniso),
-    normalMap: configureTexture(normalCanvas, false, 1, 1, maxAniso),
-    roughnessMap: configureTexture(roughCanvas, false, 1, 1, maxAniso),
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(createNormalFromHeight(heights, size, 4.0), false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
   };
 }
 
-function buildTimberSet(size: number, seed: number, maxAniso: number): PBRMaterialMaps {
-  const colorCanvas = document.createElement('canvas');
-  colorCanvas.width = size;
-  colorCanvas.height = size;
-  const cCtx = colorCanvas.getContext('2d')!;
+function buildBronzeSet(size: number, seed: number, verdigrisAmount: number, maxAniso: number): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
   const cImg = cCtx.createImageData(size, size);
 
-  const roughCanvas = document.createElement('canvas');
-  roughCanvas.width = size;
-  roughCanvas.height = size;
-  const rCtx = roughCanvas.getContext('2d')!;
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
+  const rImg = rCtx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const brush = tileableNoise(u * 0.5, v * 14, 10, seed + 7);
+      const patinaNoise = fbmTileable(u, v, 5, 4, seed + 99);
+      const seamU = Math.min((u * 2) % 1, 1 - ((u * 2) % 1));
+      const seamV = Math.min((v * 2) % 1, 1 - ((v * 2) % 1));
+      const seam = seamU < 0.025 || seamV < 0.025 ? 1 : 0;
+
+      // Rivet heads near panel corners
+      const rx = ((u * 8) % 1) - 0.5;
+      const ry = ((v * 8) % 1) - 0.5;
+      const nearEdge = seamU < 0.09 || seamV < 0.09;
+      const rivet = nearEdge && rx * rx + ry * ry < 0.032 ? 1 : 0;
+
+      const patina = Math.max(0, Math.min(1, (patinaNoise + seam * 0.32 - (0.58 - verdigrisAmount * 0.38)) * 3.0));
+      const h = 0.5 + brush * 0.14 - patina * 0.12 - seam * 0.45 + rivet * 0.38;
+      heights[y * size + x] = h;
+
+      const bronzeR = 198 + (brush - 0.5) * 34;
+      const bronzeG = 152 + (brush - 0.5) * 28;
+      const bronzeB = 82 + (brush - 0.5) * 18;
+      const verdR = 64;
+      const verdG = 128;
+      const verdB = 110;
+
+      const idx = (y * size + x) * 4;
+      const ao = seam ? 0.45 : rivet ? 1.08 : 1.0;
+      cImg.data[idx] = Math.min(255, Math.round((bronzeR * (1 - patina) + verdR * patina) * ao));
+      cImg.data[idx + 1] = Math.min(255, Math.round((bronzeG * (1 - patina) + verdG * patina) * ao));
+      cImg.data[idx + 2] = Math.min(255, Math.round((bronzeB * (1 - patina) + verdB * patina) * ao));
+      cImg.data[idx + 3] = 255;
+
+      const rough = Math.max(0.14, Math.min(0.95, 0.22 + patina * 0.6 + seam * 0.2));
+      const rg = Math.round(rough * 255);
+      rImg.data[idx] = rg;
+      rImg.data[idx + 1] = rg;
+      rImg.data[idx + 2] = rg;
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+  return {
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(createNormalFromHeight(heights, size, 3.6), false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+  };
+}
+
+function buildTimberSet(size: number, maxAniso: number): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
+  const cImg = cCtx.createImageData(size, size);
+
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
   const rImg = rCtx.createImageData(size, size);
   const heights = new Float32Array(size * size);
 
   for (let y = 0; y < size; y++) {
     const v = y / size;
     const plank = Math.floor(v * 6);
-    const seam = Math.abs((v * 6) % 1) < 0.04 ? 1 : 0;
+    const seam = Math.abs((v * 6) % 1) < 0.038 ? 1 : 0;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const grain = fbmTileable(u + plank * 0.37, v * 5, 4, 4, seed + plank * 7);
-      const ring = Math.sin((v * 34 + grain * 5.2) * Math.PI) * 0.5 + 0.5;
-      const h = (ring * 0.45 + grain * 0.55) * (1 - seam * 0.7);
+      const grain = fbmTileable(u + plank * 0.37, v * 5, 4, 4, 149 + plank * 7);
+      const fiber = tileableNoise(u * 12, v * 1.5, 16, 203);
+      const h = (grain * 0.6 + fiber * 0.4) * (1 - seam * 0.72);
       heights[y * size + x] = h;
 
       const idx = (y * size + x) * 4;
-      const tone = 0.65 + grain * 0.35 - seam * 0.45;
-      cImg.data[idx] = Math.round((108 + ring * 26) * tone);
-      cImg.data[idx + 1] = Math.round((78 + ring * 20) * tone);
-      cImg.data[idx + 2] = Math.round((52 + ring * 14) * tone);
+      const tone = 0.62 + grain * 0.38 - seam * 0.48;
+      cImg.data[idx] = Math.round((104 + fiber * 24) * tone);
+      cImg.data[idx + 1] = Math.round((74 + fiber * 18) * tone);
+      cImg.data[idx + 2] = Math.round((48 + fiber * 12) * tone);
       cImg.data[idx + 3] = 255;
 
-      const rg = Math.round(Math.max(0.55, Math.min(0.95, 0.78 + (1 - ring) * 0.14)) * 255);
+      const rg = Math.round(Math.max(0.58, Math.min(0.95, 0.8 + (0.5 - fiber) * 0.14)) * 255);
       rImg.data[idx] = rg;
       rImg.data[idx + 1] = rg;
       rImg.data[idx + 2] = rg;
@@ -319,11 +527,62 @@ function buildTimberSet(size: number, seed: number, maxAniso: number): PBRMateri
   }
   cCtx.putImageData(cImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
-  const normalCanvas = createNormalFromHeight(heights, size, 3.2);
   return {
-    map: configureTexture(colorCanvas, true, 1, 1, maxAniso),
-    normalMap: configureTexture(normalCanvas, false, 1, 1, maxAniso),
-    roughnessMap: configureTexture(roughCanvas, false, 1, 1, maxAniso),
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(createNormalFromHeight(heights, size, 3.4), false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+  };
+}
+
+function buildWeaveSet(
+  size: number,
+  baseRgb: [number, number, number],
+  baseRough: number,
+  maxAniso: number
+): PBRMaterialMaps {
+  const cCan = document.createElement('canvas');
+  cCan.width = size;
+  cCan.height = size;
+  const cCtx = cCan.getContext('2d')!;
+  const cImg = cCtx.createImageData(size, size);
+
+  const rCan = document.createElement('canvas');
+  rCan.width = size;
+  rCan.height = size;
+  const rCtx = rCan.getContext('2d')!;
+  const rImg = rCtx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const warp = Math.sin(u * Math.PI * 64) * 0.5 + 0.5;
+      const weft = Math.sin(v * Math.PI * 64) * 0.5 + 0.5;
+      const wear = fbmTileable(u, v, 5, 3, 271);
+      const weave = (warp * 0.5 + weft * 0.5) * 0.35 + wear * 0.65;
+      heights[y * size + x] = weave;
+
+      const idx = (y * size + x) * 4;
+      const shade = 0.8 + weave * 0.32;
+      cImg.data[idx] = Math.min(255, Math.round(baseRgb[0] * shade));
+      cImg.data[idx + 1] = Math.min(255, Math.round(baseRgb[1] * shade));
+      cImg.data[idx + 2] = Math.min(255, Math.round(baseRgb[2] * shade));
+      cImg.data[idx + 3] = 255;
+
+      const rg = Math.round(Math.max(0.35, Math.min(0.98, baseRough + (0.5 - weave) * 0.14)) * 255);
+      rImg.data[idx] = rg;
+      rImg.data[idx + 1] = rg;
+      rImg.data[idx + 2] = rg;
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+  return {
+    map: configureTexture(cCan, true, 1, 1, maxAniso),
+    normalMap: configureTexture(createNormalFromHeight(heights, size, 2.4), false, 1, 1, maxAniso),
+    roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
   };
 }
 
@@ -334,86 +593,77 @@ function buildWaterNormal(size: number, maxAniso: number): THREE.CanvasTexture {
     for (let x = 0; x < size; x++) {
       const u = x / size;
       const w1 = fbmTileable(u, v, 6, 3, 211);
-      const w2 = Math.sin((u * 8 + v * 5) * Math.PI * 2 + w1 * 3.0) * 0.5 + 0.5;
-      heights[y * size + x] = w1 * 0.6 + w2 * 0.4;
+      const w2 = fbmTileable(u + 0.3, v + 0.5, 10, 2, 239);
+      const r1 = Math.sin((u * 8 + v * 6) * Math.PI * 2 + w1 * 3.0) * 0.5 + 0.5;
+      heights[y * size + x] = w1 * 0.45 + w2 * 0.3 + r1 * 0.25;
     }
   }
-  const normalCanvas = createNormalFromHeight(heights, size, 2.2);
-  return configureTexture(normalCanvas, false, 4, 4, maxAniso);
+  return configureTexture(createNormalFromHeight(heights, size, 2.8), false, 4, 4, maxAniso);
 }
 
 function buildInscriptionTexture(maxAniso: number): THREE.CanvasTexture {
-  const size = 256;
+  const size = 512;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#c4a678';
+  ctx.fillStyle = '#9e8462';
   ctx.fillRect(0, 0, size, size);
 
-  // Subtle stone grain
-  for (let i = 0; i < 600; i++) {
+  for (let i = 0; i < 1800; i++) {
     const x = hash2d(i, 1, 12) * size;
     const y = hash2d(i, 2, 12) * size;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(65,50,36,0.14)' : 'rgba(240,224,190,0.12)';
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(42,30,18,0.18)' : 'rgba(225,206,168,0.12)';
     ctx.fillRect(x, y, 2, 2);
   }
 
-  // Carved astrolabe geometry
-  ctx.strokeStyle = '#533f28';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(14, 14, size - 28, size - 28);
-  ctx.beginPath();
-  ctx.arc(size / 2, size / 2, 74, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(size / 2, size / 2, 46, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.lineWidth = 2;
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2;
+  ctx.strokeStyle = '#3d2d1b';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(24, 24, size - 48, size - 48);
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(38, 38, size - 76, size - 76);
+
+  // Nested celestial rings & degree tick marks
+  const cx = size / 2;
+  const cy = size / 2;
+  for (const r of [158, 126, 84, 38]) {
     ctx.beginPath();
-    ctx.moveTo(size / 2 + Math.cos(a) * 46, size / 2 + Math.sin(a) * 46);
-    ctx.lineTo(size / 2 + Math.cos(a) * 74, size / 2 + Math.sin(a) * 74);
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.stroke();
   }
-  // Golden center sun glyph
-  ctx.fillStyle = '#9a7335';
+  for (let i = 0; i < 36; i++) {
+    const a = (i / 36) * Math.PI * 2;
+    const inner = i % 3 === 0 ? 126 : 144;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
+    ctx.lineTo(cx + Math.cos(a) * 158, cy + Math.sin(a) * 158);
+    ctx.stroke();
+  }
+  // Golden inlaid astrolabe star
+  ctx.fillStyle = '#b98b3e';
   ctx.beginPath();
-  ctx.arc(size / 2, size / 2, 14, 0, Math.PI * 2);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const rad = i % 2 === 0 ? 34 : 13;
+    if (i === 0) ctx.moveTo(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad);
+    else ctx.lineTo(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad);
+  }
+  ctx.closePath();
   ctx.fill();
 
   return configureTexture(canvas, true, 1, 1, maxAniso);
 }
 
-function buildContactShadowTexture(): THREE.CanvasTexture {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const grad = ctx.createRadialGradient(size / 2, size / 2, 4, size / 2, size / 2, size / 2);
-  grad.addColorStop(0, 'rgba(6, 7, 10, 0.72)');
-  grad.addColorStop(0.55, 'rgba(6, 7, 10, 0.30)');
-  grad.addColorStop(1, 'rgba(6, 7, 10, 0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-function buildSparkSprite(): THREE.CanvasTexture {
+function buildSoftSprite(inner: string, mid: string): THREE.CanvasTexture {
   const size = 64;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
   const grad = ctx.createRadialGradient(size / 2, size / 2, 1, size / 2, size / 2, size / 2);
-  grad.addColorStop(0, 'rgba(255, 250, 232, 1)');
-  grad.addColorStop(0.35, 'rgba(245, 198, 120, 0.78)');
-  grad.addColorStop(1, 'rgba(245, 198, 120, 0)');
+  grad.addColorStop(0, inner);
+  grad.addColorStop(0.45, mid);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(canvas);
@@ -423,88 +673,38 @@ function buildSparkSprite(): THREE.CanvasTexture {
 }
 
 export function createProceduralTextureSet(renderer: THREE.WebGLRenderer, isSoftwareGl: boolean): ProceduralTextureSet {
-  const size = isSoftwareGl ? 128 : 256;
+  const size = isSoftwareGl ? 256 : 512;
   const maxAniso = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
-  const basalt = buildRockSet(
-    size,
-    11,
-    [54, 52, 54],
-    [78, 72, 68],
-    [18, 16, 17],
-    0.3,
-    0.88,
-    3.4,
-    2,
-    maxAniso,
-    false
-  );
-
-  const sandstone = buildRockSet(
-    size,
-    29,
-    [128, 92, 60],
-    [164, 122, 82],
-    [56, 36, 22],
-    0.45,
-    0.9,
-    3.0,
-    3,
-    maxAniso,
-    false
-  );
-
-  const travertine = buildRockSet(
-    size,
-    53,
-    [152, 134, 108],
-    [184, 166, 138],
-    [68, 56, 42],
-    0.22,
-    0.78,
-    2.8,
-    2,
-    maxAniso,
-    true
-  );
-
-  const mossyStone = buildRockSet(
-    size,
-    77,
-    [48, 62, 56],
-    [70, 96, 76],
-    [16, 22, 20],
-    0.25,
-    0.72,
-    3.6,
-    2,
-    maxAniso,
-    false
-  );
-
+  const basalt = buildBasaltSet(size, maxAniso);
+  const sandstone = buildSandstoneSet(size, maxAniso);
+  const travertine = buildAshlarTravertineSet(size, maxAniso, false);
+  const flutedStone = buildAshlarTravertineSet(size, maxAniso, true);
+  const mossyStone = buildMossyStoneSet(size, maxAniso);
   const verdigrisBronze = buildBronzeSet(size, 101, 0.72, maxAniso);
   const polishedBrass = buildBronzeSet(size, 131, 0.14, maxAniso);
-  const timber = buildTimberSet(size, 149, maxAniso);
-  const fabric = buildRockSet(
-    size,
-    181,
-    [110, 104, 86],
-    [138, 130, 108],
-    [54, 50, 42],
-    0.15,
-    0.94,
-    1.8,
-    2,
-    maxAniso
-  );
-
+  const timber = buildTimberSet(size, maxAniso);
+  const fabric = buildWeaveSet(size, [82, 86, 72], 0.92, maxAniso);
+  const leather = buildWeaveSet(size, [86, 56, 36], 0.54, maxAniso);
   const inscriptions = buildInscriptionTexture(maxAniso);
   const waterNormal = buildWaterNormal(size, maxAniso);
-  const contactShadow = buildContactShadowTexture();
-  const sparkSprite = buildSparkSprite();
+  const contactShadow = buildSoftSprite('rgba(6,7,10,0.72)', 'rgba(6,7,10,0.28)');
+  const sparkSprite = buildSoftSprite('rgba(255,250,232,1)', 'rgba(245,198,120,0.78)');
+  const smokeSprite = buildSoftSprite('rgba(165,152,138,0.42)', 'rgba(130,118,104,0.16)');
 
   const dispose = () => {
-    const sets = [basalt, sandstone, travertine, mossyStone, verdigrisBronze, polishedBrass, timber, fabric];
+    const sets = [
+      basalt,
+      sandstone,
+      travertine,
+      flutedStone,
+      mossyStone,
+      verdigrisBronze,
+      polishedBrass,
+      timber,
+      fabric,
+      leather,
+    ];
     for (const s of sets) {
       s.map.dispose();
       s.normalMap.dispose();
@@ -514,21 +714,25 @@ export function createProceduralTextureSet(renderer: THREE.WebGLRenderer, isSoft
     waterNormal.dispose();
     contactShadow.dispose();
     sparkSprite.dispose();
+    smokeSprite.dispose();
   };
 
   return {
     basalt,
     sandstone,
     travertine,
+    flutedStone,
     verdigrisBronze,
     polishedBrass,
     timber,
     mossyStone,
     fabric,
+    leather,
     inscriptions,
     waterNormal,
     contactShadow,
     sparkSprite,
+    smokeSprite,
     dispose,
   };
 }
