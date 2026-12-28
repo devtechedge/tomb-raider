@@ -1,0 +1,6 @@
+{
+  "name": "VESPERA: The Sunken Astrolabe",
+  "description": "A hyper-realistic 3D third-person action-adventure across sunlit basalt canyons, subterranean cisterns, and a colossal celestial astrolabe.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

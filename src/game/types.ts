@@ -1,0 +1,310 @@
+export type GameMode =
+  | 'title'
+  | 'playing'
+  | 'paused'
+  | 'campfire'
+  | 'settings'
+  | 'relics'
+  | 'photo'
+  | 'gameover';
+
+export type ZoneId = 'zone1' | 'zone2' | 'zone3';
+
+export type TraversalState =
+  | 'idle'
+  | 'walk'
+  | 'jog'
+  | 'sprint'
+  | 'crouch'
+  | 'jump'
+  | 'fall'
+  | 'dodge'
+  | 'backflip'
+  | 'ledge_hang'
+  | 'mantle'
+  | 'grapple_swing'
+  | 'swim'
+  | 'hurt'
+  | 'dead';
+
+export type WeaponId = 'pistols' | 'bow' | 'scattergun';
+
+export type SurfaceType = 'sandstone' | 'basalt' | 'water' | 'bronze' | 'wood';
+
+export type CombatDifficulty = 'explorer' | 'raider' | 'apex';
+export type PuzzleDifficulty = 'guided' | 'standard' | 'purist';
+export type GraphicsQuality = 'ultra' | 'balanced' | 'performance';
+
+export type MasteryMedal = 'none' | 'bronze' | 'silver' | 'gold' | 'obsidian';
+
+export interface NgPlusModifiers {
+  oneLife: boolean;
+  darknessDescent: boolean;
+  glassCannon: boolean;
+}
+
+export interface GameSettings {
+  combatDifficulty: CombatDifficulty;
+  puzzleDifficulty: PuzzleDifficulty;
+  graphicsQuality: GraphicsQuality;
+  showSpeedrunTimer: boolean;
+  muted: boolean;
+  masterVolume: number;
+  mouseSensitivity: number;
+  invertY: boolean;
+  ngPlus: NgPlusModifiers;
+}
+
+export type UpgradeId =
+  | 'grappleRange'
+  | 'recoilControl'
+  | 'focusDuration'
+  | 'scannerRadius'
+  | 'bowDrawSpeed';
+
+export interface UpgradeLevels {
+  grappleRange: number;
+  recoilControl: number;
+  focusDuration: number;
+  scannerRadius: number;
+  bowDrawSpeed: number;
+}
+
+export interface UpgradeDefinition {
+  id: UpgradeId;
+  name: string;
+  description: string;
+  maxLevel: number;
+  costs: number[];
+  statLabel: (level: number) => string;
+}
+
+export interface ChronicleRelicDef {
+  id: string;
+  name: string;
+  zone: ZoneId;
+  era: string;
+  inscription: string;
+  position: { x: number; y: number; z: number };
+}
+
+export interface OrreryShardDef {
+  id: string;
+  zone: ZoneId;
+  position: { x: number; y: number; z: number };
+}
+
+export interface SaveData {
+  version: number;
+  discoveredRelics: string[];
+  collectedShards: string[];
+  spentShards: number;
+  upgrades: UpgradeLevels;
+  bestClearTimeSec: number | null;
+  bestMedal: MasteryMedal;
+  hasCompletedOnce: boolean;
+  highestZone: ZoneId;
+  settings: GameSettings;
+}
+
+export interface Vec3Like {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface AABB {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+  surface: SurfaceType;
+  climbable?: boolean;
+  isGate?: boolean;
+  gateId?: string;
+}
+
+export interface WaterVolume {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  baseSurfaceY: number;
+  surfaceY: number;
+  minY: number;
+}
+
+export interface GrappleAnchor {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  radius: number;
+  label: string;
+  requiresWaterLow?: boolean;
+  bossPlateId?: string;
+  active: boolean;
+}
+
+export interface MirrorContraption {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  yaw: number;
+  targetYaw: number;
+  locked: boolean;
+  receivesBeam: boolean;
+  emitsToId: string | null;
+  label: string;
+}
+
+export interface PressurePlate {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  radius: number;
+  pressed: boolean;
+  weighted: boolean;
+}
+
+export interface LeverSwitch {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  activated: boolean;
+  label: string;
+  type: 'hydraulic_gate' | 'sluice_wheel' | 'astrolabe_ring' | 'puzzle_reset' | 'campfire';
+  targetId?: string;
+}
+
+export interface CampfireSpot {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  lit: boolean;
+}
+
+export interface WeaponDef {
+  id: WeaponId;
+  name: string;
+  role: string;
+  key: '1' | '2' | '3';
+  magSize: number;
+  damage: number;
+  fireRate: number;
+  reloadTime: number;
+  range: number;
+  spread: number;
+  pellets: number;
+  stagger: number;
+  silent: boolean;
+}
+
+export interface WeaponRuntime {
+  id: WeaponId;
+  ammo: number;
+  reserve: number;
+  reloading: boolean;
+  reloadTimer: number;
+  fireCooldown: number;
+  unlocked: boolean;
+}
+
+export type EnemyKind = 'wolf' | 'scout' | 'breacher' | 'sniper' | 'sentinel';
+export type EnemyAIState = 'patrol' | 'alert' | 'chase' | 'windup' | 'attack' | 'stagger' | 'dead';
+
+export interface EnemyHudState {
+  name: string;
+  hp: number;
+  maxHp: number;
+  staggered: boolean;
+  phase: number;
+  exposedVents: boolean;
+}
+
+export interface ScannerTarget {
+  id: string;
+  position: Vec3Like;
+  kind: 'grapple' | 'relic' | 'shard' | 'mirror' | 'plate' | 'lever' | 'weakpoint' | 'inscription';
+  label: string;
+}
+
+export interface InteractionPrompt {
+  key: string;
+  label: string;
+  sublabel?: string;
+  screenX: number;
+  screenY: number;
+  visible: boolean;
+}
+
+export interface WeakpointScreenMarker {
+  id: string;
+  x: number;
+  y: number;
+  visible: boolean;
+  critical: boolean;
+}
+
+export interface RunStats {
+  outcome: 'victory' | 'defeat';
+  clearTimeSec: number;
+  relicsFound: number;
+  totalRelics: number;
+  shardsFound: number;
+  damageTaken: number;
+  enemiesDefeated: number;
+  maxFocusCombo: number;
+  highestZone: ZoneId;
+  bossHpRemainingPct: number;
+  medal: MasteryMedal;
+  isNewBestTime: boolean;
+  combatDifficulty: CombatDifficulty;
+  puzzleDifficulty: PuzzleDifficulty;
+}
+
+export interface HudSnapshot {
+  mode: GameMode;
+  zone: ZoneId;
+  zoneTitle: string;
+  zoneSubtitle: string;
+  hp: number;
+  maxHp: number;
+  ghostHp: number;
+  focus: number;
+  maxFocus: number;
+  focusActive: boolean;
+  focusCombo: number;
+  stamina: number;
+  traversal: TraversalState;
+  activeWeapon: WeaponId;
+  weapons: Record<WeaponId, WeaponRuntime>;
+  aiming: boolean;
+  pointerLocked: boolean;
+  scannerActive: boolean;
+  scannerCooldownPct: number;
+  elapsedSec: number;
+  zoneSplits: { zone1: number | null; zone2: number | null; zone3: number | null };
+  relicsFound: number;
+  totalRelics: number;
+  shardsAvailable: number;
+  shardsTotal: number;
+  mirrorsAligned: number;
+  mirrorsTotal: number;
+  astrolabeProgress: number;
+  prompt: InteractionPrompt | null;
+  boss: EnemyHudState | null;
+  toast: { text: string; id: number; tone: 'neutral' | 'gold' | 'warning' } | null;
+  hitMarker: number;
+  critMarker: number;
+  damageFlash: number;
+  photoFilter: 'natural' | 'golden' | 'monochrome' | 'indigo';
+  weakpoints: WeakpointScreenMarker[];
+  zone1GateOpen: boolean;
+  zone2WaterLow: boolean;
+  zone2Solved: boolean;
+  zone3RingsAligned: number;
+  runStats: RunStats | null;
+  hasCompletedOnce: boolean;
+}

@@ -1,0 +1,1320 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { SoundEngine } from '../audio/SoundEngine';
+import { CharacterRig } from '../rendering/CharacterRig';
+import { createProceduralTextureSet, type ProceduralTextureSet } from '../rendering/TextureFactory';
+import { buildWorld, type WorldRefs } from '../rendering/WorldBuilder';
+import { loadSaveData, persistSaveData } from '../storage/Persistence';
+import { CombatSystem } from '../systems/CombatSystem';
+import { EnemyManager } from '../systems/EnemyAI';
+import { PuzzleSystem } from '../systems/PuzzleSystem';
+import { ScannerSystem } from '../systems/ScannerSystem';
+import { TraversalSystem } from '../systems/TraversalSystem';
+import type {
+  GameMode,
+  GameSettings,
+  HudSnapshot,
+  InteractionPrompt,
+  RunStats,
+  SaveData,
+  UpgradeId,
+  WeaponId,
+  WeakpointScreenMarker,
+  ZoneId,
+} from '../types';
+import { CameraRig } from './CameraRig';
+import { PhysicsWorld } from './Physics';
+import {
+  calculateMasteryMedal,
+  canAffordUpgrade,
+  CHRONICLE_RELICS,
+  FIXED_DT,
+  getCombatMultipliers,
+  getUpgradeCost,
+  getZoneFromZ,
+  medalRank,
+  ORRERY_SHARDS,
+  TOTAL_RELICS,
+  TOTAL_SHARDS,
+  ZONE_METADATA,
+} from './rules';
+
+// Zero-GC scratch objects outside render loop
+const _aimDir = new THREE.Vector3();
+const _shotOrigin = new THREE.Vector3();
+const _toEnemy = new THREE.Vector3();
+const _proj = new THREE.Vector3();
+const _wpPos = new THREE.Vector3();
+const _zone1Bg = new THREE.Color(0xc8a982);
+const _zone2Bg = new THREE.Color(0x13202e);
+const _zone3Bg = new THREE.Color(0x171411);
+const _zone1Fog = new THREE.Color(0xcba87d);
+const _zone2Fog = new THREE.Color(0x132230);
+const _zone3Fog = new THREE.Color(0x1c1712);
+const _targetBg = new THREE.Color();
+const _targetFog = new THREE.Color();
+const _dummyMat = new THREE.Matrix4();
+const _dummyScale = new THREE.Vector3();
+const _dummyQuat = new THREE.Quaternion();
+const _dummyPos = new THREE.Vector3();
+
+interface Particle {
+  active: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  scale: number;
+}
+
+export class GameEngine {
+  private readonly container: HTMLElement;
+  private readonly onHudUpdate: (snapshot: HudSnapshot) => void;
+  private readonly onSaveUpdate: (save: SaveData) => void;
+
+  public readonly isSoftwareGl: boolean;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly pmrem: THREE.PMREMGenerator;
+  private readonly textures: ProceduralTextureSet;
+  private readonly physics = new PhysicsWorld();
+  private readonly world: WorldRefs;
+  private readonly character: CharacterRig;
+  private readonly cameraRig = new CameraRig();
+  private readonly traversal: TraversalSystem;
+  private readonly puzzle = new PuzzleSystem();
+  private readonly scanner: ScannerSystem;
+  private readonly combat = new CombatSystem();
+  private readonly enemies: EnemyManager;
+  private readonly sound = new SoundEngine();
+
+  // Lighting rig
+  private readonly sunLight: THREE.DirectionalLight;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly rimLight: THREE.DirectionalLight;
+  private readonly fog: THREE.FogExp2;
+
+  // Pooled impact/spark particle system
+  private readonly particleCount = 72;
+  private readonly particleMesh: THREE.InstancedMesh;
+  private readonly particles: Particle[] = [];
+  private particleCursor = 0;
+
+  // Game state
+  public save: SaveData;
+  private mode: GameMode = 'title';
+  private zone: ZoneId = 'zone1';
+  private hp = 100;
+  private readonly maxHp = 100;
+  private ghostHp = 100;
+  private damageFlash = 0;
+  private damageTaken = 0;
+  private enemiesDefeated = 0;
+  private elapsedSec = 0;
+  private zoneSplits: { zone1: number | null; zone2: number | null; zone3: number | null } = {
+    zone1: null,
+    zone2: null,
+    zone3: null,
+  };
+  private toast: HudSnapshot['toast'] = null;
+  private toastTimer = 0;
+  private toastSeq = 1;
+  private runStats: RunStats | null = null;
+  private photoFilter: HudSnapshot['photoFilter'] = 'natural';
+  private photoYawOffset = 0;
+  private prompt: InteractionPrompt | null = null;
+  private currentInteractAction: (() => void) | null = null;
+
+  // Input state
+  private readonly keys = new Set<string>();
+  private jumpQueued = false;
+  private dodgeQueued = false;
+  private pointerLocked = false;
+  private mouseDownLeft = false;
+  private mouseDownRight = false;
+
+  // Loop lifecycle
+  private frameId = 0;
+  private isTimerId = false;
+  private lastTimestamp = 0;
+  private simAccum = 0;
+  private totalTime = 0;
+  private hudEmitAccum = 0;
+  private disposed = false;
+
+  // Bound event listeners
+  private readonly handleResizeBound: () => void;
+  private readonly handleKeyDownBound: (e: KeyboardEvent) => void;
+  private readonly handleKeyUpBound: (e: KeyboardEvent) => void;
+  private readonly handleMouseMoveBound: (e: MouseEvent) => void;
+  private readonly handleMouseDownBound: (e: MouseEvent) => void;
+  private readonly handleMouseUpBound: (e: MouseEvent) => void;
+  private readonly handleContextMenuBound: (e: MouseEvent) => void;
+  private readonly handlePointerLockChangeBound: () => void;
+  private readonly handleBlurBound: () => void;
+  private readonly handleVisibilityBound: () => void;
+
+  constructor(
+    container: HTMLElement,
+    onHudUpdate: (snapshot: HudSnapshot) => void,
+    onSaveUpdate: (save: SaveData) => void
+  ) {
+    this.container = container;
+    this.onHudUpdate = onHudUpdate;
+    this.onSaveUpdate = onSaveUpdate;
+    this.save = loadSaveData();
+    this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
+
+    // Detect software WebGL (SwiftShader/llvmpipe) strictly from renderer string
+    this.isSoftwareGl = (() => {
+      try {
+        const c = document.createElement('canvas');
+        const gl = c.getContext('webgl2') || c.getContext('webgl');
+        if (!gl) return true;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        const gpu = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+      } catch {
+        return true;
+      }
+    })();
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 0.94;
+    this.applyGraphicsQuality(this.save.settings.graphicsQuality);
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.save.settings.graphicsQuality !== 'performance';
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = _zone1Bg.clone();
+    this.fog = new THREE.FogExp2(0x9b7955, 0.0125);
+    this.scene.fog = this.fog;
+
+    // Studio RoomEnvironment reflection map on every device so bronze/brass gleam richly
+    this.pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = this.pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(58, aspect, 0.15, 320);
+
+    // 3-point warm/cool lighting rig (1 shadow caster with tight frustum following Nadia)
+    this.hemiLight = new THREE.HemisphereLight(0x88b8de, 0x5c3e26, 0.72);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xffd08f, 2.05);
+    this.sunLight.position.set(22, 34, 18);
+    this.sunLight.castShadow = !this.isSoftwareGl;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    const d = 26;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.camera.near = 2;
+    this.sunLight.shadow.camera.far = 90;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.025;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.rimLight = new THREE.DirectionalLight(0x88b4d8, 0.65);
+    this.rimLight.position.set(-18, 12, -26);
+    this.scene.add(this.rimLight);
+
+    // Build procedural PBR textures, world, character, and systems
+    this.textures = createProceduralTextureSet(this.renderer, this.isSoftwareGl);
+    this.world = buildWorld(this.physics, this.textures, this.isSoftwareGl);
+    this.scene.add(this.world.group);
+
+    this.character = new CharacterRig(this.textures);
+    this.scene.add(this.character.root);
+
+    this.traversal = new TraversalSystem(this.scene);
+    this.scanner = new ScannerSystem(this.scene);
+    this.enemies = new EnemyManager(this.scene);
+
+    // Pooled spark/dust particle instanced mesh
+    const pGeo = new THREE.OctahedronGeometry(0.08, 0);
+    const pMat = new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.9 });
+    this.particleMesh = new THREE.InstancedMesh(pGeo, pMat, this.particleCount);
+    this.particleMesh.frustumCulled = false;
+    this.scene.add(this.particleMesh);
+    for (let i = 0; i < this.particleCount; i++) {
+      this.particles.push({
+        active: false,
+        pos: new THREE.Vector3(0, -100, 0),
+        vel: new THREE.Vector3(),
+        life: 0,
+        maxLife: 1,
+        scale: 0,
+      });
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.particleMesh.setMatrixAt(i, _dummyMat);
+    }
+    this.particleMesh.instanceMatrix.needsUpdate = true;
+
+    this.wireSystemCallbacks();
+    this.resetRunState();
+
+    // Sync initial body dataset
+    if (typeof document !== 'undefined') {
+      document.body.dataset.state = this.mode;
+    }
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    // Bind events
+    this.handleResizeBound = this.onResize.bind(this);
+    this.handleKeyDownBound = this.onKeyDown.bind(this);
+    this.handleKeyUpBound = this.onKeyUp.bind(this);
+    this.handleMouseMoveBound = this.onMouseMove.bind(this);
+    this.handleMouseDownBound = this.onMouseDown.bind(this);
+    this.handleMouseUpBound = this.onMouseUp.bind(this);
+    this.handleContextMenuBound = (e: MouseEvent) => {
+      if (this.mode === 'playing') e.preventDefault();
+    };
+    this.handlePointerLockChangeBound = () => {
+      this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+      this.emitHud();
+    };
+    this.handleBlurBound = () => {
+      this.keys.clear();
+      this.mouseDownLeft = false;
+      this.mouseDownRight = false;
+    };
+    this.handleVisibilityBound = () => {
+      if (document.hidden) {
+        this.keys.clear();
+        this.mouseDownLeft = false;
+        this.mouseDownRight = false;
+      }
+    };
+
+    window.addEventListener('resize', this.handleResizeBound);
+    window.addEventListener('keydown', this.handleKeyDownBound);
+    window.addEventListener('keyup', this.handleKeyUpBound);
+    window.addEventListener('mousemove', this.handleMouseMoveBound);
+    this.renderer.domElement.addEventListener('mousedown', this.handleMouseDownBound);
+    window.addEventListener('mouseup', this.handleMouseUpBound);
+    this.renderer.domElement.addEventListener('contextmenu', this.handleContextMenuBound);
+    document.addEventListener('pointerlockchange', this.handlePointerLockChangeBound);
+    window.addEventListener('blur', this.handleBlurBound);
+    document.addEventListener('visibilitychange', this.handleVisibilityBound);
+
+    this.onSaveUpdate(this.save);
+    this.emitHud();
+
+    this.lastTimestamp = performance.now();
+    this.scheduleNextFrame();
+  }
+
+  private wireSystemCallbacks(): void {
+    this.traversal.onFootstep = (surface, intensity) => {
+      this.sound.playFootstep(surface, intensity);
+      if (surface === 'water') {
+        this.spawnBurst(this.traversal.position.x, this.traversal.position.y + 0.15, this.traversal.position.z, 5, 3.2);
+      }
+    };
+    this.traversal.onLand = (impactSpeed, surface) => {
+      this.sound.playFootstep(surface, Math.min(1.5, impactSpeed / 6));
+      this.cameraRig.triggerLandingDip(Math.min(0.4, impactSpeed * 0.032));
+      this.spawnBurst(this.traversal.position.x, this.traversal.position.y + 0.08, this.traversal.position.z, 6, 3.8);
+    };
+    this.traversal.onDodge = (isBackflip) => {
+      const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+      this.combat.addFocus('dodge', this.save.upgrades.focusDuration, mult.focusGain);
+      this.sound.playFootstep(this.traversal.surface, 1.1);
+      if (isBackflip) this.showToast('Acrobatic Flip · +Focus', 'gold');
+    };
+    this.traversal.onGrappleStart = () => {
+      this.sound.playGrappleFire();
+      this.cameraRig.addShake(0.18);
+      if (this.zone === 'zone3') {
+        this.enemies.staggerBossFromGrapple();
+        const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+        this.combat.addFocus('grapple_kick', this.save.upgrades.focusDuration, mult.focusGain);
+      }
+    };
+
+    this.puzzle.onMechanismTrigger = (text, tone) => this.showToast(text, tone);
+    this.puzzle.onPlayStone = () => {
+      this.sound.playMechanismStone();
+      this.cameraRig.addShake(0.28);
+    };
+    this.puzzle.onPlayChime = (pitch) => this.sound.playChime(pitch);
+
+    this.enemies.onPlayerHit = (dmg) => {
+      if (this.mode !== 'playing' || this.hp <= 0) return;
+      this.hp = Math.max(0, this.hp - dmg);
+      this.damageTaken += dmg;
+      this.damageFlash = 0.72;
+      this.cameraRig.addShake(0.45);
+      this.sound.playPlayerHurt();
+      if (this.hp <= 0) {
+        this.finishRun('defeat');
+      }
+    };
+    this.enemies.onBossTelegraph = () => {
+      this.sound.playBossTelegraph();
+    };
+    this.enemies.onEnemyDefeated = (enemy) => {
+      this.enemiesDefeated++;
+      const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+      this.combat.addFocus('kill', this.save.upgrades.focusDuration, mult.focusGain);
+      this.spawnBurst(enemy.position.x, enemy.position.y + 1.2, enemy.position.z, 18, 6.2);
+      if (enemy.kind === 'sentinel') {
+        this.sound.playChime(523.25);
+        this.showToast('The Bronze Sentinel falls — claim the Crown of Vespera!', 'gold');
+      }
+    };
+  }
+
+  public applyGraphicsQuality(quality: GameSettings['graphicsQuality']): void {
+    const dpr = this.isSoftwareGl
+      ? 1
+      : quality === 'ultra'
+      ? Math.min(window.devicePixelRatio || 1, 2)
+      : quality === 'balanced'
+      ? Math.min(window.devicePixelRatio || 1, 1.35)
+      : 1;
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && quality !== 'performance';
+    if (this.sunLight) {
+      this.sunLight.castShadow = !this.isSoftwareGl && quality !== 'performance';
+    }
+  }
+
+  private resetRunState(): void {
+    this.zone = 'zone1';
+    this.hp = this.maxHp;
+    this.ghostHp = this.maxHp;
+    this.damageFlash = 0;
+    this.damageTaken = 0;
+    this.enemiesDefeated = 0;
+    this.elapsedSec = 0;
+    this.zoneSplits = { zone1: null, zone2: null, zone3: null };
+    this.runStats = null;
+    this.photoYawOffset = 0;
+    this.prompt = null;
+    this.currentInteractAction = null;
+
+    this.traversal.reset();
+    this.cameraRig.resetBehindPlayer(0);
+    this.puzzle.reset(this.world, this.physics);
+    this.combat.reset(this.save.upgrades);
+
+    const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+    this.enemies.spawnAll(mult.enemyHp);
+
+    // Sync relic/shard visibility with save data
+    for (const r of CHRONICLE_RELICS) {
+      const m = this.world.relicMeshes.get(r.id);
+      if (m) m.visible = !this.save.discoveredRelics.includes(r.id);
+    }
+    for (const s of ORRERY_SHARDS) {
+      const m = this.world.shardMeshes.get(s.id);
+      if (m) m.visible = !this.save.collectedShards.includes(s.id);
+    }
+  }
+
+  public startNewGame(): void {
+    this.sound.unlock();
+    this.sound.setPaused(false);
+    this.resetRunState();
+    this.setMode('playing');
+    this.keys.clear();
+    this.mouseDownLeft = false;
+    this.mouseDownRight = false;
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    this.showToast('The Sun-Bleached Sluice · Reach the Sunken Astrolabe', 'neutral');
+  }
+
+  public setMode(next: GameMode): void {
+    this.mode = next;
+    if (typeof document !== 'undefined') {
+      document.body.dataset.state = next === 'gameover' ? 'gameover' : next === 'playing' ? 'playing' : next === 'title' ? 'title' : 'paused';
+    }
+    this.sound.setPaused(next === 'paused' || next === 'settings' || next === 'relics');
+    if (next !== 'playing') {
+      this.keys.clear();
+      this.mouseDownLeft = false;
+      this.mouseDownRight = false;
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+    this.emitHud();
+  }
+
+  public resumeGame(): void {
+    this.sound.unlock();
+    this.setMode('playing');
+  }
+
+  public requestPointerLock(): void {
+    try {
+      this.renderer.domElement.requestPointerLock?.();
+    } catch {
+      // Ignore in sandboxed iframes/headless browsers
+    }
+  }
+
+  public updateSettings(partial: Partial<GameSettings>): void {
+    this.save = {
+      ...this.save,
+      settings: {
+        ...this.save.settings,
+        ...partial,
+        ngPlus: partial.ngPlus ? { ...this.save.settings.ngPlus, ...partial.ngPlus } : this.save.settings.ngPlus,
+      },
+    };
+    this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
+    this.applyGraphicsQuality(this.save.settings.graphicsQuality);
+    persistSaveData(this.save);
+    this.onSaveUpdate(this.save);
+    this.emitHud();
+  }
+
+  public purchaseUpgrade(id: UpgradeId): void {
+    const avail = this.save.collectedShards.length - this.save.spentShards;
+    const currentLvl = this.save.upgrades[id];
+    const cost = getUpgradeCost(id, currentLvl);
+    if (cost === null || !canAffordUpgrade(avail, id, currentLvl)) return;
+
+    this.save = {
+      ...this.save,
+      spentShards: this.save.spentShards + cost,
+      upgrades: {
+        ...this.save.upgrades,
+        [id]: currentLvl + 1,
+      },
+    };
+    persistSaveData(this.save);
+    this.onSaveUpdate(this.save);
+    this.sound.playChime(659.25);
+    this.showToast('Field upgrade crafted.', 'gold');
+    this.emitHud();
+  }
+
+  public setPhotoFilter(filter: HudSnapshot['photoFilter']): void {
+    this.photoFilter = filter;
+    this.emitHud();
+  }
+
+  public triggerScanner(): void {
+    if (this.mode !== 'playing') return;
+    if (this.scanner.trigger(this.traversal.position, this.save.upgrades.scannerRadius, this.save.settings.puzzleDifficulty)) {
+      this.sound.playScannerPulse();
+      if (this.save.settings.puzzleDifficulty === 'purist') {
+        this.showToast('Purist Mode — scanner echoes suppressed.');
+      }
+      this.emitHud();
+    }
+  }
+
+  public toggleFocus(): void {
+    if (this.mode !== 'playing') return;
+    const active = this.combat.toggleFocus();
+    this.sound.playFocusToggle(active);
+    this.emitHud();
+  }
+
+  public switchWeapon(id: WeaponId): void {
+    this.combat.switchWeapon(id);
+    this.emitHud();
+  }
+
+  public triggerInteract(): void {
+    if (this.mode !== 'playing') return;
+    if (this.currentInteractAction) {
+      this.currentInteractAction();
+    }
+  }
+
+  public touchMove(dx: number, dz: number): void {
+    this.keys.delete('KeyW');
+    this.keys.delete('KeyS');
+    this.keys.delete('KeyA');
+    this.keys.delete('KeyD');
+    if (dz > 0.3) this.keys.add('KeyW');
+    if (dz < -0.3) this.keys.add('KeyS');
+    if (dx < -0.3) this.keys.add('KeyA');
+    if (dx > 0.3) this.keys.add('KeyD');
+  }
+
+  public touchAction(action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus'): void {
+    this.sound.unlock();
+    if (action === 'jump') this.jumpQueued = true;
+    if (action === 'dodge') this.dodgeQueued = true;
+    if (action === 'fire') this.fireActiveWeapon();
+    if (action === 'scan') this.triggerScanner();
+    if (action === 'interact') this.triggerInteract();
+    if (action === 'focus') this.toggleFocus();
+  }
+
+  private showToast(text: string, tone: 'neutral' | 'gold' | 'warning' = 'neutral'): void {
+    this.toast = { text, id: this.toastSeq++, tone };
+    this.toastTimer = 3.6;
+  }
+
+  private spawnBurst(x: number, y: number, z: number, count: number, speed: number): void {
+    for (let i = 0; i < count; i++) {
+      const p = this.particles[this.particleCursor];
+      this.particleCursor = (this.particleCursor + 1) % this.particleCount;
+      p.active = true;
+      p.pos.set(x, y, z);
+      p.vel.set(
+        (Math.random() - 0.5) * speed,
+        Math.random() * speed * 0.85 + 1.2,
+        (Math.random() - 0.5) * speed
+      );
+      p.life = 0.35 + Math.random() * 0.35;
+      p.maxLife = p.life;
+      p.scale = 0.65 + Math.random() * 0.85;
+    }
+  }
+
+  private fireActiveWeapon(): void {
+    if (this.mode !== 'playing') return;
+    const shot = this.combat.tryFire(this.save.upgrades);
+    if (!shot.fired) return;
+
+    this.character.triggerMuzzleFlash();
+    this.sound.playWeaponFire(shot.weapon, this.combat.focusActive);
+    this.cameraRig.addRecoil(shot.weapon === 'scattergun' ? 0.032 : 0.011, (Math.random() - 0.5) * 0.012);
+    this.cameraRig.addShake(shot.weapon === 'scattergun' ? 0.28 : 0.07);
+
+    this.cameraRig.getAimForward(_aimDir);
+    _shotOrigin.copy(this.camera.position);
+
+    let hitAny = false;
+    let critAny = false;
+    let killedAny = false;
+
+    for (let p = 0; p < shot.pellets; p++) {
+      const rx = (Math.random() - 0.5) * shot.spread;
+      const ry = (Math.random() - 0.5) * shot.spread;
+      const rz = (Math.random() - 0.5) * shot.spread;
+      const dirX = _aimDir.x + rx;
+      const dirY = _aimDir.y + ry;
+      const dirZ = _aimDir.z + rz;
+      const len = Math.hypot(dirX, dirY, dirZ) || 1;
+      const nx = dirX / len;
+      const ny = dirY / len;
+      const nz = dirZ / len;
+
+      let bestEnemy = null;
+      let bestDist = shot.range;
+      let isCrit = false;
+
+      for (const e of this.enemies.enemies) {
+        if (e.state === 'dead') continue;
+        // Check weakpoint sphere first
+        e.weakpointMesh.getWorldPosition(_wpPos);
+        _toEnemy.subVectors(_wpPos, _shotOrigin);
+        const projWp = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
+        if (projWp > 0 && projWp < bestDist) {
+          const perpSq = _toEnemy.lengthSq() - projWp * projWp;
+          if (perpSq <= (e.weakpointRadius * 1.4) ** 2) {
+            bestDist = projWp;
+            bestEnemy = e;
+            isCrit = true;
+            continue;
+          }
+        }
+        // Body cylinder approximation
+        _toEnemy.set(e.position.x - _shotOrigin.x, e.position.y + e.height * 0.52 - _shotOrigin.y, e.position.z - _shotOrigin.z);
+        const projBody = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
+        if (projBody > 0 && projBody < bestDist) {
+          const perpSq = _toEnemy.lengthSq() - projBody * projBody;
+          if (perpSq <= (e.radius * 1.45) ** 2) {
+            bestDist = projBody;
+            bestEnemy = e;
+            isCrit = false;
+          }
+        }
+      }
+
+      if (bestEnemy) {
+        hitAny = true;
+        if (isCrit) critAny = true;
+        const dmg = this.combat.computeShotDamage(shot.weapon, isCrit, this.save.upgrades);
+        const killed = this.enemies.applyDamage(bestEnemy, dmg, shot.stagger * (isCrit ? 1.5 : 1));
+        if (killed) killedAny = true;
+        if (isCrit) {
+          const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+          this.combat.addFocus('crit', this.save.upgrades.focusDuration, mult.focusGain);
+        }
+        this.spawnBurst(
+          _shotOrigin.x + nx * bestDist,
+          _shotOrigin.y + ny * bestDist,
+          _shotOrigin.z + nz * bestDist,
+          isCrit ? 10 : 5,
+          isCrit ? 5.5 : 3.2
+        );
+      }
+    }
+
+    if (hitAny) {
+      this.combat.triggerHitFeedback(critAny, killedAny);
+      this.sound.playImpact(critAny, hitAny && !critAny);
+    }
+  }
+
+  private finishRun(outcome: 'victory' | 'defeat'): void {
+    const relicsCount = this.save.discoveredRelics.length;
+    const medal = calculateMasteryMedal({
+      clearTimeSec: this.elapsedSec,
+      relicsFound: relicsCount,
+      damageTaken: this.damageTaken,
+      maxFocusCombo: this.combat.maxFocusCombo,
+      outcome,
+    });
+
+    let isNewBestTime = false;
+    if (outcome === 'victory') {
+      if (this.save.bestClearTimeSec === null || this.elapsedSec < this.save.bestClearTimeSec) {
+        this.save.bestClearTimeSec = this.elapsedSec;
+        isNewBestTime = true;
+      }
+      if (medalRank(medal) > medalRank(this.save.bestMedal)) {
+        this.save.bestMedal = medal;
+      }
+      this.save.hasCompletedOnce = true;
+      this.sound.playChime(783.99);
+    }
+    persistSaveData(this.save);
+    this.onSaveUpdate(this.save);
+
+    this.runStats = {
+      outcome,
+      clearTimeSec: this.elapsedSec,
+      relicsFound: relicsCount,
+      totalRelics: TOTAL_RELICS,
+      shardsFound: this.save.collectedShards.length,
+      damageTaken: this.damageTaken,
+      enemiesDefeated: this.enemiesDefeated,
+      maxFocusCombo: this.combat.maxFocusCombo,
+      highestZone: this.zone,
+      bossHpRemainingPct: this.enemies.getBossHpPct(),
+      medal,
+      isNewBestTime,
+      combatDifficulty: this.save.settings.combatDifficulty,
+      puzzleDifficulty: this.save.settings.puzzleDifficulty,
+    };
+
+    this.setMode('gameover');
+  }
+
+  private updateCollectiblesAndInteractions(dt: number): void {
+    const p = this.traversal.position;
+
+    // Spin & collect Chronicle Relics
+    for (const r of CHRONICLE_RELICS) {
+      const m = this.world.relicMeshes.get(r.id);
+      if (!m || !m.visible) continue;
+      m.rotation.y += dt * 1.4;
+      m.position.y = r.position.y + Math.sin(this.totalTime * 2.2 + r.position.x) * 0.14;
+      const dist = Math.hypot(p.x - r.position.x, p.z - r.position.z);
+      if (dist < 1.9 && Math.abs(p.y - r.position.y) < 2.2) {
+        m.visible = false;
+        if (!this.save.discoveredRelics.includes(r.id)) {
+          this.save = {
+            ...this.save,
+            discoveredRelics: [...this.save.discoveredRelics, r.id],
+          };
+          persistSaveData(this.save);
+          this.onSaveUpdate(this.save);
+        }
+        this.sound.playChime(659.25);
+        this.spawnBurst(r.position.x, r.position.y, r.position.z, 12, 4.2);
+        this.showToast(`Relic Found: ${r.name}`, 'gold');
+      }
+    }
+
+    // Spin & collect Orrery Shards
+    for (const s of ORRERY_SHARDS) {
+      const m = this.world.shardMeshes.get(s.id);
+      if (!m || !m.visible) continue;
+      m.rotation.y += dt * 2.0;
+      m.position.y = s.position.y + Math.sin(this.totalTime * 2.8 + s.position.z) * 0.12;
+      const dist = Math.hypot(p.x - s.position.x, p.z - s.position.z);
+      if (dist < 1.9 && Math.abs(p.y - s.position.y) < 2.2) {
+        m.visible = false;
+        if (!this.save.collectedShards.includes(s.id)) {
+          this.save = {
+            ...this.save,
+            collectedShards: [...this.save.collectedShards, s.id],
+          };
+          persistSaveData(this.save);
+          this.onSaveUpdate(this.save);
+        }
+        this.sound.playChime(880);
+        this.spawnBurst(s.position.x, s.position.y, s.position.z, 10, 4.0);
+        this.showToast('Orrery Shard collected — spend at Campfire', 'gold');
+      }
+    }
+
+    // Resolve highest-priority contextual [E] prompt
+    this.prompt = null;
+    this.currentInteractAction = null;
+
+    const projectToScreen = (x: number, y: number, z: number): { sx: number; sy: number; visible: boolean } => {
+      _proj.set(x, y, z).project(this.camera);
+      if (_proj.z < -1 || _proj.z > 1) return { sx: 0.5, sy: 0.5, visible: false };
+      return {
+        sx: (_proj.x + 1) * 0.5,
+        sy: (1 - _proj.y) * 0.5,
+        visible: true,
+      };
+    };
+
+    // 1. Check Campfires
+    for (const cf of this.world.campfires) {
+      const d = Math.hypot(p.x - cf.position.x, p.z - cf.position.z);
+      if (d < 3.4) {
+        const sc = projectToScreen(cf.position.x, cf.position.y + 1.8, cf.position.z);
+        this.prompt = { key: 'E', label: 'Rest at Campfire', sublabel: 'Upgrades', screenX: sc.sx, screenY: sc.sy, visible: true };
+        this.currentInteractAction = () => this.setMode('campfire');
+        return;
+      }
+    }
+
+    // 2. Check Final Crown Altar (unlocked after Boss defeated)
+    const bossAlive = this.enemies.enemies.some((e) => e.kind === 'sentinel' && e.state !== 'dead');
+    const altarDist = Math.hypot(p.x - 0, p.z - -156);
+    if (altarDist < 4.5 && !bossAlive) {
+      const sc = projectToScreen(0, 0.5, -156);
+      this.prompt = { key: 'E', label: 'Claim Crown of Vespera', screenX: sc.sx, screenY: sc.sy, visible: true };
+      this.currentInteractAction = () => this.finishRun('victory');
+      return;
+    }
+
+    // 3. Check Mirrors
+    for (const m of this.world.mirrors) {
+      const d = Math.hypot(p.x - m.position.x, p.z - m.position.z);
+      if (d < 3.8 && Math.abs(p.y - m.position.y) < 2.5) {
+        const sc = projectToScreen(m.position.x, m.position.y + 2.4, m.position.z);
+        this.prompt = {
+          key: 'E',
+          label: m.label,
+          sublabel: m.locked ? 'Aligned' : 'Rotate',
+          screenX: sc.sx,
+          screenY: sc.sy,
+          visible: true,
+        };
+        this.currentInteractAction = () => this.puzzle.rotateMirror(this.world, m.id, this.save.settings.puzzleDifficulty);
+        return;
+      }
+    }
+
+    // 4. Check Levers
+    for (const l of this.world.levers) {
+      if (l.activated && l.type !== 'sluice_wheel' && l.type !== 'puzzle_reset') continue;
+      const d = Math.hypot(p.x - l.position.x, p.z - l.position.z);
+      if (d < 3.2 && Math.abs(p.y - l.position.y) < 2.5) {
+        const sc = projectToScreen(l.position.x, l.position.y + 1.5, l.position.z);
+        this.prompt = { key: 'E', label: l.label, screenX: sc.sx, screenY: sc.sy, visible: true };
+        this.currentInteractAction = () =>
+          this.puzzle.activateLever(this.world, this.physics, l.id, this.save.settings.puzzleDifficulty);
+        return;
+      }
+    }
+
+    // 5. Check Grapple Anchor
+    const maxGrappleRange = 20 + this.save.upgrades.grappleRange * 4;
+    const anchor = this.traversal.findBestAnchor(this.world.grappleAnchors, maxGrappleRange);
+    if (anchor) {
+      const sc = projectToScreen(anchor.position.x, anchor.position.y, anchor.position.z);
+      this.prompt = { key: 'E', label: anchor.label, sublabel: 'Kinetix-IV', screenX: sc.sx, screenY: sc.sy, visible: true };
+      this.currentInteractAction = () => this.traversal.startGrapple(anchor);
+    }
+  }
+
+  private updateAtmosphere(dt: number): void {
+    const newZone = getZoneFromZ(this.traversal.position.z);
+    if (newZone !== this.zone) {
+      this.zone = newZone;
+      if (this.zone === 'zone2' && this.zoneSplits.zone1 === null) {
+        this.zoneSplits.zone1 = this.elapsedSec;
+        this.save.highestZone = this.save.highestZone === 'zone3' ? 'zone3' : 'zone2';
+        this.showToast('Hall of Mirrors & Cistern', 'neutral');
+      } else if (this.zone === 'zone3' && this.zoneSplits.zone2 === null) {
+        this.zoneSplits.zone2 = this.elapsedSec;
+        this.save.highestZone = 'zone3';
+        this.showToast('The Sunken Astrolabe — Defeat The Bronze Sentinel', 'warning');
+      }
+    }
+
+    const darkness = this.save.settings.ngPlus.darknessDescent;
+    if (this.zone === 'zone1') {
+      _targetBg.copy(darkness ? _zone3Bg : _zone1Bg);
+      _targetFog.copy(darkness ? _zone3Fog : _zone1Fog);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.032 : 0.011, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.25 : 2.35, 2.0, dt);
+      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.18 : 0.95, 2.0, dt);
+    } else if (this.zone === 'zone2') {
+      _targetBg.copy(_zone2Bg);
+      _targetFog.copy(_zone2Fog);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.036 : 0.019, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.18 : 0.95, 2.0, dt);
+      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.16 : 0.72, 2.0, dt);
+    } else {
+      _targetBg.copy(_zone3Bg);
+      _targetFog.copy(_zone3Fog);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.034 : 0.015, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.22 : 1.15, 2.0, dt);
+      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.2 : 0.65, 2.0, dt);
+    }
+
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.lerp(_targetBg, Math.min(1, dt * 1.8));
+    }
+    this.fog.color.lerp(_targetFog, Math.min(1, dt * 1.8));
+
+    // Keep shadow frustum anchored tightly on Nadia
+    this.sunLight.position.set(
+      this.traversal.position.x + 18,
+      this.traversal.position.y + 32,
+      this.traversal.position.z + 14
+    );
+    this.sunLight.target.position.copy(this.traversal.position);
+
+    // Animate ambient world motion (pennants, birds, water normal scroll, dust motes, fires)
+    for (let i = 0; i < this.world.pennants.length; i++) {
+      this.world.pennants[i].rotation.x = 0.14 + Math.sin(this.totalTime * 2.6 + i) * 0.12;
+      this.world.pennants[i].rotation.z = Math.cos(this.totalTime * 1.8 + i) * 0.05;
+    }
+    for (const b of this.world.birds) {
+      const ud = b.userData as { angle: number; radius: number; height: number; centerZ: number };
+      ud.angle += dt * 0.35;
+      b.position.set(Math.cos(ud.angle) * ud.radius, ud.height + Math.sin(ud.angle * 2) * 0.8, ud.centerZ + Math.sin(ud.angle) * ud.radius);
+      b.rotation.y = -ud.angle;
+    }
+    this.textures.waterNormal.offset.x += dt * 0.03;
+    this.textures.waterNormal.offset.y += dt * 0.02;
+    this.world.dustPoints.position.y = Math.sin(this.totalTime * 0.35) * 0.4;
+    for (let i = 0; i < this.world.campfireLights.length; i++) {
+      this.world.campfireLights[i].intensity = 22 + Math.sin(this.totalTime * 11 + i * 3) * 4;
+    }
+    const core = this.world.crownAltar.getObjectByName('crownCore');
+    if (core) {
+      core.rotation.y += dt * 1.2;
+      core.position.y = 2.0 + Math.sin(this.totalTime * 2.5) * 0.14;
+    }
+  }
+
+  private updateParticles(dt: number): void {
+    let anyChange = false;
+    for (let i = 0; i < this.particleCount; i++) {
+      const p = this.particles[i];
+      if (!p.active) continue;
+      anyChange = true;
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.active = false;
+        _dummyMat.makeTranslation(0, -100, 0);
+        this.particleMesh.setMatrixAt(i, _dummyMat);
+        continue;
+      }
+      p.vel.y -= 11.5 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      const s = p.scale * (p.life / p.maxLife);
+      _dummyPos.copy(p.pos);
+      _dummyScale.set(s, s, s);
+      _dummyMat.compose(_dummyPos, _dummyQuat, _dummyScale);
+      this.particleMesh.setMatrixAt(i, _dummyMat);
+    }
+    if (anyChange) {
+      this.particleMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  private stepSimulation(realDt: number): void {
+    this.totalTime += realDt;
+    this.ghostHp = THREE.MathUtils.damp(this.ghostHp, this.hp, 4.5, realDt);
+    this.damageFlash = Math.max(0, this.damageFlash - realDt * 2.2);
+    if (this.toastTimer > 0) {
+      this.toastTimer -= realDt;
+      if (this.toastTimer <= 0) this.toast = null;
+    }
+
+    if (this.mode === 'title') {
+      this.cameraRig.updateTitleOrbit(this.camera, this.totalTime, this.traversal.position);
+      this.character.root.position.copy(this.traversal.position);
+      this.character.root.rotation.y = this.traversal.yaw;
+      this.character.update(realDt, this.totalTime, 'idle', 0, false, 0, false, false, 'pistols');
+      this.updateAtmosphere(realDt);
+      return;
+    }
+
+    if (this.mode === 'photo') {
+      this.cameraRig.updateGameplay(this.camera, this.traversal.position, this.physics, realDt, {
+        aiming: false,
+        sprinting: false,
+        focusActive: false,
+        grappling: false,
+        crouching: false,
+        photoMode: true,
+        photoYawOffset: this.photoYawOffset,
+      });
+      return;
+    }
+
+    if (this.mode !== 'playing') {
+      return;
+    }
+
+    this.elapsedSec += realDt;
+    this.combat.update(realDt, this.save.upgrades);
+
+    // Hitstop freezes physics briefly while camera shake & hit markers still update
+    if (this.combat.hitstopTimer > 0) {
+      this.updateParticles(realDt * 0.25);
+      return;
+    }
+
+    const timeScale = this.combat.focusActive ? 0.3 : 1.0;
+    const simDt = realDt * timeScale;
+
+    const moveX = (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) - (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+    const moveZ = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) - (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+    const aiming = this.mouseDownRight || this.keys.has('KeyZ');
+    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const crouch = this.keys.has('KeyC');
+
+    this.traversal.update(
+      simDt,
+      {
+        moveX,
+        moveZ,
+        sprint,
+        crouch,
+        jumpPressed: this.jumpQueued,
+        jumpHeld: this.keys.has('Space'),
+        dodgePressed: this.dodgeQueued,
+        aiming,
+        cameraYaw: this.cameraRig.yaw,
+      },
+      this.physics,
+      this.save.upgrades.grappleRange * 0.14
+    );
+    this.jumpQueued = false;
+    this.dodgeQueued = false;
+
+    if (this.mouseDownLeft) {
+      this.fireActiveWeapon();
+    }
+
+    this.puzzle.update(simDt, this.traversal.position, this.world, this.physics);
+    this.scanner.update(realDt, this.world, this.save.settings.puzzleDifficulty);
+
+    const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+    const combatLevel = this.enemies.update(
+      simDt,
+      this.traversal.position,
+      this.traversal.invulnTimer > 0,
+      mult.enemyDmg,
+      this.zone
+    );
+    this.sound.updateAtmosphere(this.zone, combatLevel);
+
+    this.updateCollectiblesAndInteractions(simDt);
+    this.updateParticles(simDt);
+    this.updateAtmosphere(realDt);
+
+    // Sync character rig
+    const hSpeed = Math.hypot(this.traversal.velocity.x, this.traversal.velocity.z);
+    this.character.root.position.copy(this.traversal.position);
+    this.character.root.rotation.y = this.traversal.yaw;
+    this.character.update(
+      simDt,
+      this.totalTime,
+      this.traversal.state,
+      hSpeed,
+      aiming,
+      this.cameraRig.pitch,
+      this.traversal.inWater,
+      this.scanner.active,
+      this.combat.activeWeapon
+    );
+
+    this.cameraRig.updateGameplay(this.camera, this.traversal.position, this.physics, realDt, {
+      aiming,
+      sprinting: this.traversal.state === 'sprint',
+      focusActive: this.combat.focusActive,
+      grappling: this.traversal.state === 'grapple_swing',
+      crouching: crouch,
+      photoMode: false,
+      photoYawOffset: 0,
+    });
+  }
+
+  private emitHud(): void {
+    const weakpoints: WeakpointScreenMarker[] = [];
+    if (this.mode === 'playing' && (this.combat.focusActive || this.mouseDownRight)) {
+      for (const e of this.enemies.enemies) {
+        if (e.state === 'dead' || e.zone !== this.zone) continue;
+        e.weakpointMesh.getWorldPosition(_wpPos);
+        _proj.copy(_wpPos).project(this.camera);
+        if (_proj.z >= -1 && _proj.z <= 1) {
+          weakpoints.push({
+            id: e.id,
+            x: (_proj.x + 1) * 0.5,
+            y: (1 - _proj.y) * 0.5,
+            visible: true,
+            critical: e.kind === 'sentinel' ? e.exposedVents : true,
+          });
+        }
+      }
+    }
+
+    const meta = ZONE_METADATA[this.zone];
+    const snapshot: HudSnapshot = {
+      mode: this.mode,
+      zone: this.zone,
+      zoneTitle: meta.title,
+      zoneSubtitle: meta.subtitle,
+      hp: Math.round(this.hp),
+      maxHp: this.maxHp,
+      ghostHp: Math.round(this.ghostHp),
+      focus: Math.round(this.combat.focus),
+      maxFocus: Math.round(this.combat.maxFocus),
+      focusActive: this.combat.focusActive,
+      focusCombo: this.combat.focusCombo,
+      stamina: Math.round(this.traversal.stamina),
+      traversal: this.traversal.state,
+      activeWeapon: this.combat.activeWeapon,
+      weapons: {
+        pistols: { ...this.combat.weapons.pistols },
+        bow: { ...this.combat.weapons.bow },
+        scattergun: { ...this.combat.weapons.scattergun },
+      },
+      aiming: this.mouseDownRight || this.keys.has('KeyZ'),
+      pointerLocked: this.pointerLocked,
+      scannerActive: this.scanner.active,
+      scannerCooldownPct: this.scanner.getCooldownPct(),
+      elapsedSec: this.elapsedSec,
+      zoneSplits: { ...this.zoneSplits },
+      relicsFound: this.save.discoveredRelics.length,
+      totalRelics: TOTAL_RELICS,
+      shardsAvailable: Math.max(0, this.save.collectedShards.length - this.save.spentShards),
+      shardsTotal: TOTAL_SHARDS,
+      mirrorsAligned: this.puzzle.mirrorsAlignedCount,
+      mirrorsTotal: 3,
+      astrolabeProgress: this.puzzle.zone3RingsAligned.filter(Boolean).length,
+      prompt: this.prompt,
+      boss: this.zone === 'zone3' ? this.enemies.getBossHud() : null,
+      toast: this.toast,
+      hitMarker: this.combat.hitMarkerTimer,
+      critMarker: this.combat.critMarkerTimer,
+      damageFlash: this.damageFlash,
+      photoFilter: this.photoFilter,
+      weakpoints,
+      zone1GateOpen: this.puzzle.zone1GateOpen,
+      zone2WaterLow: this.puzzle.zone2WaterLow,
+      zone2Solved: this.puzzle.zone2Solved,
+      zone3RingsAligned: this.puzzle.zone3RingsAligned.filter(Boolean).length,
+      runStats: this.runStats,
+      hasCompletedOnce: this.save.hasCompletedOnce,
+    };
+
+    this.onHudUpdate(snapshot);
+  }
+
+  private scheduleNextFrame(): void {
+    if (this.disposed) return;
+    if (this.isSoftwareGl) {
+      this.isTimerId = true;
+      const gl = this.renderer.getContext() as WebGL2RenderingContext;
+      const sync = typeof gl.fenceSync === 'function' ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+      if (sync) gl.flush();
+      const poll = () => {
+        if (this.disposed) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (sync && state === gl.UNSIGNALED) {
+          this.frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          this.frameId = window.setTimeout(() => this.tick(), 80);
+        }
+      };
+      this.frameId = window.setTimeout(poll, 5);
+    } else {
+      this.isTimerId = false;
+      this.frameId = requestAnimationFrame(() => this.tick());
+    }
+  }
+
+  private tick(): void {
+    if (this.disposed) return;
+    const now = performance.now();
+    const rawDt = Math.min((now - this.lastTimestamp) / 1000, 0.05);
+    this.lastTimestamp = now;
+
+    this.simAccum += rawDt;
+    while (this.simAccum >= FIXED_DT) {
+      this.stepSimulation(FIXED_DT);
+      this.simAccum -= FIXED_DT;
+    }
+
+    this.renderer.render(this.scene, this.camera);
+
+    this.hudEmitAccum += rawDt;
+    if (this.hudEmitAccum >= 0.095) {
+      this.hudEmitAccum = 0;
+      this.emitHud();
+    }
+
+    this.scheduleNextFrame();
+  }
+
+  private onResize(): void {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  }
+
+  private onKeyDown(e: KeyboardEvent): void {
+    if (e.code === 'Tab' || e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+      e.preventDefault();
+    }
+
+    if (this.mode === 'title') {
+      if (e.code === 'Enter' || e.code === 'Space') {
+        this.startNewGame();
+      }
+      return;
+    }
+
+    if (e.code === 'Escape') {
+      if (this.mode === 'playing') this.setMode('paused');
+      else if (this.mode === 'paused' || this.mode === 'campfire' || this.mode === 'settings' || this.mode === 'relics' || this.mode === 'photo') {
+        this.setMode('playing');
+      }
+      return;
+    }
+
+    if (e.code === 'KeyP' && !e.repeat) {
+      if (this.mode === 'playing') this.setMode('photo');
+      else if (this.mode === 'photo') this.setMode('playing');
+      return;
+    }
+
+    if (this.mode === 'photo') {
+      if (e.code === 'KeyA' || e.code === 'ArrowLeft') this.photoYawOffset -= 0.1;
+      if (e.code === 'KeyD' || e.code === 'ArrowRight') this.photoYawOffset += 0.1;
+      return;
+    }
+
+    if (this.mode !== 'playing') return;
+
+    this.sound.unlock();
+    const isFresh = !this.keys.has(e.code);
+    this.keys.add(e.code);
+
+    if (isFresh) {
+      if (e.code === 'Space') this.jumpQueued = true;
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') this.dodgeQueued = true;
+      if (e.code === 'KeyE') this.triggerInteract();
+      if (e.code === 'KeyQ') this.cameraRig.toggleShoulder();
+      if (e.code === 'KeyR') this.combat.startReload();
+      if (e.code === 'KeyF') this.toggleFocus();
+      if (e.code === 'Tab' || e.code === 'KeyV') this.triggerScanner();
+      if (e.code === 'Digit1') this.switchWeapon('pistols');
+      if (e.code === 'Digit2') this.switchWeapon('bow');
+      if (e.code === 'Digit3') this.switchWeapon('scattergun');
+    }
+  }
+
+  private onKeyUp(e: KeyboardEvent): void {
+    this.keys.delete(e.code);
+  }
+
+  private onMouseMove(e: MouseEvent): void {
+    if (this.mode !== 'playing' && this.mode !== 'photo') return;
+    if (!this.pointerLocked && !this.mouseDownRight && !this.mouseDownLeft) return;
+    const sens = 0.0024 * this.save.settings.mouseSensitivity;
+    const inv = this.save.settings.invertY ? -1 : 1;
+    if (this.mode === 'photo') {
+      this.photoYawOffset -= e.movementX * sens;
+      return;
+    }
+    this.cameraRig.yaw -= e.movementX * sens;
+    this.cameraRig.pitch = THREE.MathUtils.clamp(this.cameraRig.pitch - e.movementY * sens * inv, -1.05, 0.72);
+  }
+
+  private onMouseDown(e: MouseEvent): void {
+    if (this.mode !== 'playing') return;
+    this.sound.unlock();
+    if (!this.pointerLocked) {
+      this.requestPointerLock();
+    }
+    if (e.button === 0) {
+      this.mouseDownLeft = true;
+      this.fireActiveWeapon();
+    } else if (e.button === 2) {
+      this.mouseDownRight = true;
+    } else if (e.button === 1) {
+      e.preventDefault();
+      this.toggleFocus();
+    }
+  }
+
+  private onMouseUp(e: MouseEvent): void {
+    if (e.button === 0) this.mouseDownLeft = false;
+    if (e.button === 2) this.mouseDownRight = false;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (this.isTimerId) clearTimeout(this.frameId);
+    else cancelAnimationFrame(this.frameId);
+
+    window.removeEventListener('resize', this.handleResizeBound);
+    window.removeEventListener('keydown', this.handleKeyDownBound);
+    window.removeEventListener('keyup', this.handleKeyUpBound);
+    window.removeEventListener('mousemove', this.handleMouseMoveBound);
+    this.renderer.domElement.removeEventListener('mousedown', this.handleMouseDownBound);
+    window.removeEventListener('mouseup', this.handleMouseUpBound);
+    this.renderer.domElement.removeEventListener('contextmenu', this.handleContextMenuBound);
+    document.removeEventListener('pointerlockchange', this.handlePointerLockChangeBound);
+    window.removeEventListener('blur', this.handleBlurBound);
+    document.removeEventListener('visibilitychange', this.handleVisibilityBound);
+
+    this.traversal.dispose();
+    this.scanner.dispose();
+    this.enemies.dispose();
+    this.world.dispose();
+    this.textures.dispose();
+    this.particleMesh.geometry.dispose();
+    (this.particleMesh.material as THREE.Material).dispose();
+    this.pmrem.dispose();
+    this.sound.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
