@@ -1221,9 +1221,16 @@ export class EnemyManager {
       const baseSc = e.rig.baseScale ?? 1.0;
       if (e.flashTimer > 0) {
         e.flashTimer -= dt;
-        e.mesh.scale.setScalar(baseSc * 1.04);
+        e.mesh.scale.setScalar(baseSc * 1.05);
+        // Subtle directional hit-react recoil tilt for crisp combat impact feel
+        e.mesh.rotation.x = THREE.MathUtils.damp(e.mesh.rotation.x, -0.14, 18, dt);
+        e.mesh.rotation.z = THREE.MathUtils.damp(e.mesh.rotation.z, (e.flankSide || 1) * 0.1, 18, dt);
       } else {
         e.mesh.scale.setScalar(baseSc);
+        if (e.state !== 'stagger') {
+          e.mesh.rotation.x = THREE.MathUtils.damp(e.mesh.rotation.x, 0, 12, dt);
+          e.mesh.rotation.z = THREE.MathUtils.damp(e.mesh.rotation.z, 0, 12, dt);
+        }
       }
 
       if (e.zone !== currentZone) continue;
@@ -1494,6 +1501,13 @@ export class EnemyManager {
         if (e.sniperLaser) {
           e.sniperLaser.visible = true;
           e.sniperLaser.scale.z = Math.max(1, dist);
+          const lMat = e.sniperLaser.material as THREE.MeshBasicMaterial;
+          lMat.opacity = 0.42 + Math.sin(e.stateTimer * 28) * 0.35;
+        }
+        // Wolf crouch-pounce telegraph before lunging
+        if (e.kind === 'wolf' && e.rig.torso) {
+          e.rig.torso.position.y = THREE.MathUtils.damp(e.rig.torso.position.y, 0.4, 12, dt);
+          e.rig.torso.rotation.x = THREE.MathUtils.damp(e.rig.torso.rotation.x, -0.22, 12, dt);
         }
         if (e.rig.rightArm) e.rig.rightArm.rotation.x = THREE.MathUtils.damp(e.rig.rightArm.rotation.x, -1.25, 10, dt);
         if (e.rig.leftArm && e.kind === 'sentinel') {

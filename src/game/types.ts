@@ -33,7 +33,8 @@ export type SurfaceType = 'sandstone' | 'basalt' | 'water' | 'bronze' | 'wood';
 
 export type CombatDifficulty = 'explorer' | 'raider' | 'apex';
 export type PuzzleDifficulty = 'guided' | 'standard' | 'purist';
-export type GraphicsQuality = 'ultra' | 'balanced' | 'performance';
+export type GraphicsQuality = 'auto' | 'low' | 'medium' | 'high';
+export type InputTriggerMode = 'hold' | 'toggle';
 
 export type MasteryMedal = 'none' | 'bronze' | 'silver' | 'gold' | 'obsidian';
 
@@ -52,7 +53,27 @@ export interface GameSettings {
   masterVolume: number;
   mouseSensitivity: number;
   invertY: boolean;
+  aimMode: InputTriggerMode;
+  crouchMode: InputTriggerMode;
+  sprintMode: InputTriggerMode;
+  baseFov: number;
+  reducedMotion: boolean;
+  audioCaptions: boolean;
+  highContrastScanner: boolean;
   ngPlus: NgPlusModifiers;
+}
+
+export interface CheckpointState {
+  zone: ZoneId;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  zone1GateOpen: boolean;
+  zone2WaterLow: boolean;
+  zone2Solved: boolean;
+  zone3RingsAligned: [boolean, boolean, boolean];
+  savedAt: number;
 }
 
 export type UpgradeId =
@@ -104,6 +125,7 @@ export interface SaveData {
   bestMedal: MasteryMedal;
   hasCompletedOnce: boolean;
   highestZone: ZoneId;
+  checkpoint?: CheckpointState | null;
   settings: GameSettings;
 }
 
@@ -389,6 +411,12 @@ export interface HudSnapshot {
   zone3RingsAligned: number;
   runStats: RunStats | null;
   hasCompletedOnce: boolean;
+  modalOrigin?: 'title' | 'paused' | 'playing';
+  zoneBanner?: { title: string; subtitle: string; id: number } | null;
+  audioCaption?: { text: string; id: number; tone?: 'neutral' | 'alert' | 'puzzle' } | null;
+  savePulseId?: number;
+  checkpointActive?: boolean;
+  contextPrompt?: { text: string; key?: string; id: number } | null;
   bandages?: number;
   maxBandages?: number;
   bandageProgress?: number;

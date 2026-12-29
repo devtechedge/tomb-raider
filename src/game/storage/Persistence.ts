@@ -1,14 +1,20 @@
 import { createDefaultSaveData, sanitizeSaveData } from '../core/rules';
-import type { SaveData } from '../types';
+import type { CheckpointState, SaveData } from '../types';
 
-const STORAGE_KEY = 'vespera_sunken_astrolabe_save_v1';
+const STORAGE_KEY = 'vespera_sunken_astrolabe_save_v2';
+const LEGACY_STORAGE_KEY = 'vespera_sunken_astrolabe_save_v1';
 
 export function loadSaveData(): SaveData {
   if (typeof window === 'undefined') return createDefaultSaveData();
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(STORAGE_KEY) ?? window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return createDefaultSaveData();
-    return sanitizeSaveData(JSON.parse(raw));
+    const migrated = sanitizeSaveData(JSON.parse(raw));
+    if (!window.localStorage.getItem(STORAGE_KEY)) {
+      persistSaveData(migrated);
+    }
+    return migrated;
   } catch {
     return createDefaultSaveData();
   }
@@ -21,6 +27,12 @@ export function persistSaveData(data: SaveData): void {
   } catch {
     // Ignore storage quota or private mode failures
   }
+}
+
+export function persistCheckpoint(data: SaveData, checkpoint: CheckpointState | null): SaveData {
+  const next: SaveData = { ...data, checkpoint };
+  persistSaveData(next);
+  return next;
 }
 
 export function resetSaveData(): SaveData {

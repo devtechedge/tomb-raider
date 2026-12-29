@@ -20,6 +20,8 @@ export class SoundEngine {
   private enclosure = 0;
   private combatIntensity = 0;
   private dripCooldown = 2.0;
+  private pulseCooldown = 1.4;
+  public onCaption?: (text: string, tone?: 'neutral' | 'alert' | 'puzzle') => void;
 
   public unlock(): void {
     if (this.unlocked) {
@@ -136,6 +138,17 @@ export class SoundEngine {
         this.dripCooldown = 1.6 + Math.random() * 2.8;
         this.playWaterDrip();
       }
+    }
+
+    // Dynamic bronze percussion tension pulse during combat/boss encounters
+    if (this.combatIntensity > 0.35 && !this.muted) {
+      this.pulseCooldown -= dt;
+      if (this.pulseCooldown <= 0) {
+        this.pulseCooldown = zone === 'zone3' ? 0.92 : 1.35;
+        this.playBronzeTensionPulse(this.combatIntensity);
+      }
+    } else {
+      this.pulseCooldown = Math.min(this.pulseCooldown, 0.45);
     }
   }
 
@@ -727,6 +740,109 @@ export class SoundEngine {
     this.autoDisconnect(osc, [filter, gain, ...routed]);
     osc.start(now);
     osc.stop(now + 0.55);
+    this.onCaption?.('Bronze Sentinel charging attack', 'alert');
+  }
+
+  public playBronzeTensionPulse(intensity: number): void {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(64, now);
+    osc.frequency.exponentialRampToValueAtTime(38, now + 0.34);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.055 * Math.min(1, intensity), now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    osc.connect(gain);
+    const routed = this.routeOutput(gain, 0.35);
+    this.autoDisconnect(osc, [gain, ...routed]);
+    osc.start(now);
+    osc.stop(now + 0.42);
+  }
+
+  public playExhaustionBreath(): void {
+    if (!this.ctx || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(520, now);
+    filter.frequency.exponentialRampToValueAtTime(320, now + 0.42);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.08, now + 0.08);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    src.connect(filter);
+    filter.connect(gain);
+    const routed = this.routeOutput(gain, 0.1);
+    this.autoDisconnect(src, [filter, gain, ...routed]);
+    src.start(now);
+    src.stop(now + 0.5);
+    this.onCaption?.('Stamina depleted', 'neutral');
+  }
+
+  public playMirrorHum(): void {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(294, now);
+    osc.frequency.exponentialRampToValueAtTime(330, now + 0.28);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.045, now + 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    osc.connect(gain);
+    const routed = this.routeOutput(gain, 0.55);
+    this.autoDisconnect(osc, [gain, ...routed]);
+    osc.start(now);
+    osc.stop(now + 0.36);
+    this.onCaption?.('Optical mirror resonating', 'puzzle');
+  }
+
+  public playWaterDrainRumble(): void {
+    if (!this.ctx || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(140, now);
+    filter.frequency.exponentialRampToValueAtTime(65, now + 1.5);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.18, now + 0.25);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.7);
+    src.connect(filter);
+    filter.connect(gain);
+    const routed = this.routeOutput(gain, 0.7);
+    this.autoDisconnect(src, [filter, gain, ...routed]);
+    src.start(now);
+    src.stop(now + 1.8);
+    this.onCaption?.('Aquifer sluice roaring', 'puzzle');
+  }
+
+  public playWolfGrowl(pos?: { x: number; y: number; z: number }): void {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(112, now);
+    osc.frequency.exponentialRampToValueAtTime(68, now + 0.38);
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 320;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.085, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+    osc.connect(filter);
+    filter.connect(gain);
+    const routed = this.routeOutput(gain, 0.35, pos);
+    this.autoDisconnect(osc, [filter, gain, ...routed]);
+    osc.start(now);
+    osc.stop(now + 0.42);
+    this.onCaption?.('Canyon wolf growling', 'alert');
   }
 
   public dispose(): void {

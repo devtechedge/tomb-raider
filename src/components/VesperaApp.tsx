@@ -76,7 +76,6 @@ const INITIAL_HUD: HudSnapshot = {
 export default function VesperaApp() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
-  const previousModalOriginRef = useRef<'title' | 'paused'>('title');
   const projectionHandlerRef = useRef<((frame: ProjectionFrame) => void) | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
@@ -109,17 +108,15 @@ export default function VesperaApp() {
   }, []);
 
   const openSettingsFrom = (origin: 'title' | 'paused') => {
-    previousModalOriginRef.current = origin;
-    engineRef.current?.setMode('settings');
+    engineRef.current?.openSettings(origin);
   };
 
   const openRelicsFrom = (origin: 'title' | 'paused') => {
-    previousModalOriginRef.current = origin;
-    engineRef.current?.setMode('relics');
+    engineRef.current?.openRelics(origin);
   };
 
   const closeOverlay = () => {
-    engineRef.current?.setMode(previousModalOriginRef.current);
+    engineRef.current?.closeModal();
   };
 
   const handleUpdateSettings = (partial: Partial<GameSettings>) => {

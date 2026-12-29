@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PhysicsWorld } from './Physics';
 import {
   calculateFocusGain,
   calculateMasteryMedal,
@@ -9,16 +10,23 @@ import {
   createDefaultSaveData,
   formatTime,
   getBossPhase,
+  getBowDrawMultiplier,
+  getBowReloadSpeedMultiplier,
   getCombatMultipliers,
+  getScannerEchoDuration,
+  getScannerRange,
   getZoneFromZ,
   isBossFinisherReady,
   isCrumblingLedgeSolid,
   isMirrorAligned,
   isSteamVentActive,
+  normalizeGraphicsQuality,
   raySphereIntersect,
   reflectDirection,
   resolveCylinderAABB,
+  sanitizeCheckpoint,
   sanitizeSaveData,
+  UPGRADE_DEFS,
 } from './rules';
 
 test('mirror alignment respects difficulty tolerance', () => {
@@ -187,4 +195,96 @@ test('boss phases, finisher readiness, steam vent cycle, and crumbling ledges ob
   assert.equal(isCrumblingLedgeSolid('solid'), true);
   assert.equal(isCrumblingLedgeSolid('shaking'), true);
   assert.equal(isCrumblingLedgeSolid('fallen'), false);
+});
+
+test('ceiling collision clamps player head beneath low arches and overhangs without snapping on top', () => {
+  const lowArch = { minX: -4, maxX: 4, minY: 2.0, maxY: 4.5, minZ: -2, maxZ: 2, surface: 'basalt' as const };
+  const bonk = resolveCylinderAABB({ x: 0, y: 0.45, z: 0 }, 0.36, 1.72, lowArch);
+  assert.equal(bonk.hitCeiling, true);
+  assert.equal(bonk.grounded, false);
+  assert.equal(bonk.hitWall, false);
+  assert.ok(Math.abs(bonk.y - (2.0 - 1.72)) < 1e-6);
+
+  // Under a tight overhang edge where vertical penetration is smaller than horizontal
+  const overhang = { minX: 0, maxX: 5, minY: 1.9, maxY: 3.5, minZ: -2, maxZ: 2, surface: 'sandstone' as const };
+  const edgeBonk = resolveCylinderAABB({ x: -0.05, y: 0.25, z: 0 }, 0.36, 1.72, overhang);
+  assert.equal(edgeBonk.hitCeiling, true);
+  assert.ok(Math.abs(edgeBonk.y - (1.9 - 1.72)) < 1e-6);
+});
+
+test('orthogonal axis-parallel raycasts and spatial grid rebuild after collider edits behave accurately', () => {
+  const world = new PhysicsWorld();
+  world.colliders.push({
+    minX: -2,
+    maxX: 2,
+    minY: 0,
+    maxY: 4,
+    minZ: -12,
+    maxZ: -10,
+    surface: 'bronze',
+  });
+  // First query builds the spatial grid
+  const hitZ = world.raycastWallHit(0, 1.5, 0, 0, 0, -1, 20);
+  assert.equal(hitZ.hit, true);
+  assert.equal(hitZ.surface, 'bronze');
+  assert.ok(Math.abs(hitZ.dist - 10) < 1e-5);
+  assert.equal(hitZ.nz, 1);
+
+  // Parallel ray missing X slab must not produce false positive
+  const missX = world.raycastWallHit(3, 1.5, 0, 0, 0, -1, 20);
+  assert.equal(missX.hit, false);
+
+  // Adding a collider AFTER grid build must trigger rebuild automatically even without markDirty()
+  world.colliders.push({
+    minX: -2,
+    maxX: 2,
+    minY: 0,
+    maxY: 4,
+    minZ: -5,
+    maxZ: -4,
+    surface: 'sandstone',
+  });
+  const hitNear = world.raycastWallHit(0, 1.5, 0, 0, 0, -1, 20);
+  assert.equal(hitNear.hit, true);
+  assert.equal(hitNear.surface, 'sandstone');
+  assert.ok(Math.abs(hitNear.dist - 4) < 1e-5);
+});
+
+test('upgrade tooltips match shared runtime math helpers exactly', () => {
+  const scannerDef = UPGRADE_DEFS.find((d) => d.id === 'scannerRadius')!;
+  const bowDef = UPGRADE_DEFS.find((d) => d.id === 'bowDrawSpeed')!;
+  assert.equal(scannerDef.statLabel(2), `${getScannerRange(2)}m wave · ${getScannerEchoDuration(2)}s echo`);
+  assert.ok(bowDef.statLabel(2).includes(`-${Math.round((1 - getBowDrawMultiplier(2)) * 100)}% draw`));
+  assert.ok(bowDef.statLabel(2).includes(`+${Math.round((getBowReloadSpeedMultiplier(2) - 1) * 100)}% reload`));
+});
+
+test('graphics quality migrates legacy values and checkpoints sanitize cleanly', () => {
+  assert.equal(normalizeGraphicsQuality('ultra'), 'high');
+  assert.equal(normalizeGraphicsQuality('balanced'), 'medium');
+  assert.equal(normalizeGraphicsQuality('performance'), 'low');
+  assert.equal(normalizeGraphicsQuality('auto'), 'auto');
+  assert.equal(normalizeGraphicsQuality('bogus'), 'auto');
+
+  const migrated = sanitizeSaveData({
+    settings: { graphicsQuality: 'balanced', baseFov: 120, audioCaptions: true, highContrastScanner: true },
+    checkpoint: {
+      zone: 'zone2',
+      x: 1,
+      y: 0,
+      z: -62,
+      zone1GateOpen: true,
+      zone2WaterLow: true,
+      zone2Solved: false,
+      zone3RingsAligned: [true, false, true],
+      savedAt: 12345,
+    },
+  });
+  assert.equal(migrated.settings.graphicsQuality, 'medium');
+  assert.equal(migrated.settings.baseFov, 78);
+  assert.equal(migrated.settings.audioCaptions, true);
+  assert.equal(migrated.settings.highContrastScanner, true);
+  assert.equal(migrated.checkpoint?.zone, 'zone2');
+  assert.equal(migrated.checkpoint?.zone1GateOpen, true);
+  assert.deepEqual(migrated.checkpoint?.zone3RingsAligned, [true, false, true]);
+  assert.equal(sanitizeCheckpoint({ zone: 'zone1', x: Number.NaN, y: 0, z: 0 }), null);
 });

@@ -59,6 +59,17 @@ export default function GameHUD({
     y: 0,
     sprint: false,
   });
+  const [showSavePulse, setShowSavePulse] = useState(false);
+  const lastSavePulseRef = useRef<number>(hud.savePulseId ?? 0);
+
+  useEffect(() => {
+    const pulse = hud.savePulseId ?? 0;
+    if (pulse <= lastSavePulseRef.current) return;
+    lastSavePulseRef.current = pulse;
+    setShowSavePulse(true);
+    const id = window.setTimeout(() => setShowSavePulse(false), 1800);
+    return () => window.clearTimeout(id);
+  }, [hud.savePulseId]);
 
   // Imperative 60 FPS DOM refs driven directly by requestAnimationFrame projection callback
   const promptElRef = useRef<HTMLDivElement | null>(null);
@@ -181,11 +192,15 @@ export default function GameHUD({
             </>
           )}
           {hud.hitMarker > 0 && (
-            <svg viewBox="0 0 28 28" className="w-7 h-7 absolute">
+            <svg viewBox="0 0 32 32" className="w-8 h-8 absolute">
               <path
-                d="M5 5 L10 10 M23 5 L18 10 M5 23 L10 18 M23 23 L18 18"
+                d={
+                  hud.critMarker > 0
+                    ? 'M4 4 L11 11 M28 4 L21 11 M4 28 L11 21 M28 28 L21 21 M16 2 L16 6 M16 26 L16 30 M2 16 L6 16 M26 16 L30 16'
+                    : 'M6 6 L11 11 M26 6 L21 11 M6 26 L11 21 M26 26 L21 21'
+                }
                 stroke={hud.critMarker > 0 ? '#f4c052' : '#f4ede0'}
-                strokeWidth={hud.critMarker > 0 ? '2.2' : '1.6'}
+                strokeWidth={hud.critMarker > 0 ? '2.2' : '1.5'}
               />
             </svg>
           )}
@@ -261,9 +276,9 @@ export default function GameHUD({
       </div>
 
       {/* Cluster 1 (Top-Left): Zone heading + optional Split Timer + Objective progress */}
-      <div className="fixed top-4 sm:top-5 left-3.5 sm:left-6 max-w-[175px] sm:max-w-none flex flex-col gap-0.5 sm:gap-1">
+      <div className="fixed top-4 sm:top-5 left-3.5 sm:left-6 max-w-[205px] sm:max-w-none flex flex-col gap-0.5 sm:gap-1">
         <div
-          className="text-[10px] sm:text-xs font-semibold tracking-[0.16em] sm:tracking-[0.22em] text-[#f4ede0] uppercase leading-tight truncate sm:overflow-visible"
+          className="text-[9.5px] sm:text-xs font-semibold tracking-[0.11em] sm:tracking-[0.22em] text-[#f4ede0] uppercase leading-tight truncate sm:overflow-visible"
           style={{ fontFamily: 'var(--font-display), serif', textShadow: '0 1px 4px rgba(0,0,0,0.85)' }}
         >
           {hud.zoneTitle}
@@ -371,6 +386,28 @@ export default function GameHUD({
         </div>
       )}
 
+      {/* Zone Transition Title Banner */}
+      {hud.zoneBanner && (
+        <div
+          key={hud.zoneBanner.id}
+          className="fixed top-[20%] inset-x-0 flex flex-col items-center pointer-events-none px-4"
+        >
+          <div
+            className="text-[10px] sm:text-xs font-mono tracking-[0.18em] sm:tracking-[0.28em] uppercase text-[#d6b272]"
+            style={{ textShadow: '0 1px 6px rgba(0,0,0,0.9)' }}
+          >
+            {hud.zoneBanner.subtitle}
+          </div>
+          <div
+            className="mt-1 text-base sm:text-2xl tracking-[0.12em] sm:tracking-[0.24em] uppercase text-[#f4ede0] text-center"
+            style={{ fontFamily: 'var(--font-display), serif', textShadow: '0 2px 10px rgba(0,0,0,0.95)' }}
+          >
+            {hud.zoneBanner.title}
+          </div>
+          <div className="mt-2 h-px w-36 bg-gradient-to-r from-transparent via-[#d6b272]/80 to-transparent" />
+        </div>
+      )}
+
       {/* Subtle Diegetic Toast Notification */}
       {hud.toast && (
         <div className="fixed top-24 inset-x-0 flex justify-center px-3 pointer-events-none">
@@ -384,6 +421,69 @@ export default function GameHUD({
           >
             {hud.toast.text}
           </div>
+        </div>
+      )}
+
+      {/* Contextual Hint Strip (e.g. Mantle / Grapple release) */}
+      {hud.contextPrompt && (
+        <div className="fixed bottom-24 sm:bottom-16 inset-x-0 flex justify-center px-3 pointer-events-none">
+          <div
+            className="flex items-center gap-2 px-3 py-1 text-[10px] sm:text-[11px] tracking-[0.14em] uppercase text-[#e6d7be]"
+            style={{
+              backgroundColor: 'rgba(11, 14, 18, 0.78)',
+              borderLeft: '2px solid #d6b272',
+            }}
+          >
+            {hud.contextPrompt.key && (
+              <span className="px-1.5 py-0.5 bg-[#d6b272] text-[#0b0e11] font-mono font-bold text-[10px]">
+                {hud.contextPrompt.key}
+              </span>
+            )}
+            <span>{hud.contextPrompt.text}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Accessibility Audio Cue Captions */}
+      {hud.audioCaption && (
+        <div
+          key={hud.audioCaption.id}
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-12 sm:bottom-8 left-1/2 -translate-x-1/2 px-3 py-1 text-[11px] font-mono tracking-wide pointer-events-none max-w-[82vw] text-center"
+          style={{
+            backgroundColor: 'rgba(9, 12, 15, 0.86)',
+            borderBottom: `1px solid ${
+              hud.audioCaption.tone === 'alert'
+                ? '#e86a4c'
+                : hud.audioCaption.tone === 'puzzle'
+                ? '#52c7c2'
+                : '#d6b272'
+            }`,
+            color:
+              hud.audioCaption.tone === 'alert'
+                ? '#f6b19f'
+                : hud.audioCaption.tone === 'puzzle'
+                ? '#9debe6'
+                : '#f4ede0',
+          }}
+        >
+          [{hud.audioCaption.text}]
+        </div>
+      )}
+
+      {/* Transient Save / Checkpoint Confirmation */}
+      {showSavePulse && (
+        <div
+          aria-live="polite"
+          className="fixed top-14 sm:top-16 right-3 sm:right-6 flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-mono tracking-[0.16em] uppercase text-[#d6b272] pointer-events-none"
+          style={{
+            backgroundColor: 'rgba(11, 14, 18, 0.82)',
+            border: '1px solid rgba(214, 178, 114, 0.35)',
+          }}
+        >
+          <span className="w-1.5 h-1.5 bg-[#52c7c2]" />
+          <span>{hud.checkpointActive ? 'Checkpoint Saved' : 'Saved'}</span>
         </div>
       )}
 

@@ -32,6 +32,8 @@ export class PuzzleSystem {
   public onMechanismTrigger?: (message: string, tone?: 'neutral' | 'gold' | 'warning') => void;
   public onPlayStone?: () => void;
   public onPlayChime?: (pitch?: number) => void;
+  public onMirrorHum?: () => void;
+  public onWaterDrain?: () => void;
   public onRingAlignmentPulse?: (ringIndex: number) => void;
 
   public reset(world: WorldRefs, physics: PhysicsWorld): void {
@@ -409,6 +411,56 @@ export class PuzzleSystem {
         this.onPlayStone?.();
         this.onMechanismTrigger?.('Vault receptor energized — Astrolabe passage open!', 'gold');
       }
+    } else if (!silent && aligned === prev) {
+      // Gentle harmonic hum cue while adjusting optical mirrors
+      this.onMirrorHum?.();
+    }
+  }
+
+  public applyCheckpoint(
+    world: WorldRefs,
+    physics: PhysicsWorld,
+    cp: {
+      zone1GateOpen: boolean;
+      zone2WaterLow: boolean;
+      zone2Solved: boolean;
+      zone3RingsAligned: [boolean, boolean, boolean];
+    }
+  ): void {
+    if (cp.zone1GateOpen) {
+      this.zone1GateOpen = true;
+      this.gate1Progress = 1;
+      this.gate1CollisionCleared = true;
+      world.gate1Mesh.position.y = 5.8;
+      physics.setGateOpen('gate_1', true);
+      for (const p of world.plates) {
+        if (p.zone === 'zone1') {
+          p.pressed = true;
+          p.weighted = true;
+        }
+      }
+    }
+    if (cp.zone2WaterLow) {
+      this.zone2WaterLow = true;
+      this.targetWaterY = -3.55;
+      world.waterMesh.position.y = -3.55;
+      if (physics.waterVolumes[0]) physics.waterVolumes[0].surfaceY = -3.55;
+      this.syncRaftHeight(world, physics);
+    }
+    if (cp.zone2Solved) {
+      this.zone2Solved = true;
+      this.gate2Progress = 1;
+      this.gate2CollisionCleared = true;
+      world.gate2Mesh.position.y = 6.0;
+      physics.setGateOpen('gate_2', true);
+      this.mirrorsAlignedCount = 3;
+    }
+    this.zone3RingsAligned = [...cp.zone3RingsAligned];
+    for (const l of world.levers) {
+      if (l.type === 'hydraulic_gate' && cp.zone1GateOpen) l.activated = true;
+      if (l.type === 'astrolabe_ring' && cp.zone3RingsAligned[Number(l.targetId ?? '0')]) {
+        l.activated = true;
+      }
     }
   }
 
@@ -433,6 +485,7 @@ export class PuzzleSystem {
       const arm = world.leverMeshes.get(lever.id)?.getObjectByName('leverArm');
       if (arm) arm.rotation.x = this.zone2WaterLow ? 0.45 : -0.45;
       this.onPlayStone?.();
+      this.onWaterDrain?.();
       this.onMechanismTrigger?.(
         this.zone2WaterLow
           ? 'Cistern sluice opened — submerged basin draining.'
@@ -572,6 +625,16 @@ export class PuzzleSystem {
         ring.rotation.z += speed * 0.35 * dt;
       }
     });
+
+    // Update Zone 1 glowing floor circuit channels (plates -> lever -> gate)
+    if (world.zone1CircuitMats) {
+      const weightedCount = world.plates.filter((p) => p.zone === 'zone1' && p.weighted).length;
+      const targetIntensity = this.zone1GateOpen ? 1.8 : weightedCount >= 2 ? 1.25 : weightedCount === 1 ? 0.55 : 0.08;
+      for (let i = 0; i < world.zone1CircuitMats.length; i++) {
+        const cm = world.zone1CircuitMats[i];
+        cm.emissiveIntensity = THREE.MathUtils.damp(cm.emissiveIntensity, targetIntensity, 4.0, dt);
+      }
+    }
 
     // Illuminate Crown Altar vertical beam proportionally to aligned rings
     if (world.crownBeam) {

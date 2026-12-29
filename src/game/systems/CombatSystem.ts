@@ -2,6 +2,8 @@ import {
   BANDAGE_DURATION_SEC,
   calculateFocusGain,
   computeDamage,
+  getBowDrawMultiplier,
+  getBowReloadSpeedMultiplier,
   MAX_BANDAGES,
   WEAPON_DEFS,
 } from '../core/rules';
@@ -242,7 +244,7 @@ export class CombatSystem {
     }
 
     w.ammo -= 1;
-    const drawFactor = this.activeWeapon === 'bow' ? 1 - upgrades.bowDrawSpeed * 0.16 : 1;
+    const drawFactor = this.activeWeapon === 'bow' ? getBowDrawMultiplier(upgrades.bowDrawSpeed) : 1;
     w.fireCooldown = def.fireRate * drawFactor;
 
     const barrelIndex = this.alternatingBarrel;
@@ -336,7 +338,7 @@ export class CombatSystem {
     const active = this.weapons[this.activeWeapon];
     if (active.reloading) {
       const def = WEAPON_DEFS[this.activeWeapon];
-      const speedMult = this.activeWeapon === 'bow' ? 1 + upgrades.bowDrawSpeed * 0.18 : 1;
+      const speedMult = this.activeWeapon === 'bow' ? getBowReloadSpeedMultiplier(upgrades.bowDrawSpeed) : 1;
       active.reloadTimer -= realDt * speedMult;
       if (active.reloadTimer <= 0) {
         active.reloading = false;

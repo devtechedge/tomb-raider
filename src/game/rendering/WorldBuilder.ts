@@ -72,6 +72,10 @@ export interface WorldRefs {
   heatShimmers: THREE.Mesh[];
   lizards: THREE.Group[];
   sunBeamCore: THREE.Mesh;
+  zone1CircuitMats: THREE.MeshStandardMaterial[];
+  ambientLanterns: THREE.Group[];
+  underfloorGears: THREE.Mesh[];
+  sentinelTethers: THREE.Mesh[];
   scannableMeshes: { id: string; obj: THREE.Object3D; baseEmissive: number }[];
   dispose: () => void;
 }
@@ -2394,6 +2398,133 @@ export function buildWorld(
     heatShimmers.push(sh);
   }
 
+  // Phase 3/4 Micro-detail & Environmental Storytelling
+  const zone1CircuitMats: THREE.MeshStandardMaterial[] = [];
+  const ambientLanterns: THREE.Group[] = [];
+  const underfloorGears: THREE.Mesh[] = [];
+  const sentinelTethers: THREE.Mesh[] = [];
+
+  // Zone 1 glowing floor circuit channels leading from both pressure plates toward the gate lever & hydraulic gate
+  const z1Plates = plates.filter((p) => p.zone === 'zone1');
+  const z1Lever = levers.find((l) => l.type === 'hydraulic_gate');
+  if (z1Lever) {
+    const gateTargetX = 0;
+    const gateTargetZ = -44.2;
+    const makeChannel = (x1: number, z1: number, x2: number, z2: number, mat: THREE.MeshStandardMaterial) => {
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      const len = Math.max(0.2, Math.hypot(dx, dz));
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.04, len), mat);
+      mesh.position.set((x1 + x2) * 0.5, 0.035, (z1 + z2) * 0.5);
+      mesh.rotation.y = Math.atan2(dx, dz);
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    };
+    z1Plates.forEach((pl) => {
+      const cMat = new THREE.MeshStandardMaterial({
+        color: 0x3b3022,
+        emissive: 0xe6aa42,
+        emissiveIntensity: 0.08,
+        roughness: 0.35,
+        metalness: 0.72,
+      });
+      zone1CircuitMats.push(cMat);
+      makeChannel(pl.position.x, pl.position.z, z1Lever.position.x, z1Lever.position.z, cMat);
+    });
+    const gateMat = new THREE.MeshStandardMaterial({
+      color: 0x3b3022,
+      emissive: 0xffc65a,
+      emissiveIntensity: 0.08,
+      roughness: 0.3,
+      metalness: 0.78,
+    });
+    zone1CircuitMats.push(gateMat);
+    makeChannel(z1Lever.position.x, z1Lever.position.z, gateTargetX, gateTargetZ, gateMat);
+  }
+
+  // Zone 2 wet mineral tide line bands along cistern side walls (above low water level)
+  const tideMat = new THREE.MeshStandardMaterial({
+    color: 0x2a4547,
+    roughness: 0.24,
+    metalness: 0.15,
+    transparent: true,
+    opacity: 0.62,
+  });
+  for (const side of [-1, 1]) {
+    const tideStrip = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.65, 34), tideMat);
+    tideStrip.position.set(side * 16.4, -2.55, -78);
+    group.add(tideStrip);
+  }
+
+  // Hanging expedition survey lanterns swaying subtly in canyon & cistern drafts
+  const lanternCoords = [
+    { x: -3.6, y: 4.8, z: -20 },
+    { x: 3.6, y: 4.8, z: -36 },
+    { x: -8.5, y: 2.2, z: -66 },
+    { x: 8.5, y: 2.2, z: -86 },
+  ];
+  const lanternGlassMat = new THREE.MeshStandardMaterial({
+    color: 0xffe4b2,
+    emissive: 0xffb347,
+    emissiveIntensity: 1.25,
+    roughness: 0.2,
+    metalness: 0.05,
+  });
+  for (const lc of lanternCoords) {
+    const lg = new THREE.Group();
+    lg.position.set(lc.x, lc.y, lc.z);
+    const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 1.4, 5), verdigrisMat);
+    chain.position.y = -0.7;
+    const cap = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.18, 6), verdigrisMat);
+    cap.position.y = -1.42;
+    const globe = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.12, 0.28, 6), lanternGlassMat);
+    globe.position.y = -1.62;
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.19, 0.08, 6), brassMat);
+    base.position.y = -1.8;
+    lg.add(chain, cap, globe, base);
+    group.add(lg);
+    ambientLanterns.push(lg);
+  }
+
+  // Zone 3 rotating bronze under-floor secondary gearwork visible inside vault floor ring
+  const gearGeo = new THREE.TorusGeometry(6.2, 0.28, 8, 28);
+  gearGeo.rotateX(Math.PI / 2);
+  for (let i = 0; i < 3; i++) {
+    const g = new THREE.Mesh(gearGeo, i % 2 === 0 ? verdigrisMat : brassMat);
+    g.position.set(0, -2.55 - i * 0.45, -134);
+    g.scale.setScalar(0.65 + i * 0.42);
+    group.add(g);
+    underfloorGears.push(g);
+  }
+
+  // Zone 3 subtle energy tethers connecting concentric astrolabe rings down to the Sentinel arena center
+  const tetherMat = new THREE.MeshBasicMaterial({
+    color: 0xffb84d,
+    transparent: true,
+    opacity: 0.22,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const tetherGeo = new THREE.CylinderGeometry(0.06, 0.06, 1, 6, 1, true);
+  const tetherAnchors: [number, number, number][] = [
+    [-12.5, 5.5, -134],
+    [12.5, 5.5, -134],
+    [0, 10.5, -144],
+  ];
+  for (const [tx, ty, tz] of tetherAnchors) {
+    const tm = new THREE.Mesh(tetherGeo, tetherMat.clone());
+    const dx = 0 - tx;
+    const dy = 1.6 - ty;
+    const dz = -134 - tz;
+    const len = Math.max(0.5, Math.hypot(dx, dy, dz));
+    tm.position.set(tx * 0.5, (ty + 1.6) * 0.5, (tz - 134) * 0.5);
+    tm.scale.set(1, len, 1);
+    const dir = new THREE.Vector3(dx, dy, dz).normalize();
+    tm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    group.add(tm);
+    sentinelTethers.push(tm);
+  }
+
   // =========================================================================
   // COLLECTIBLES: 9 Chronicle Relics & 6 Orrery Shards (SHARED materials!)
   // =========================================================================
@@ -2521,6 +2652,10 @@ export function buildWorld(
     heatShimmers,
     lizards,
     sunBeamCore,
+    zone1CircuitMats,
+    ambientLanterns,
+    underfloorGears,
+    sentinelTethers,
     scannableMeshes,
     dispose,
   };

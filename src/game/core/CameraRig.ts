@@ -95,6 +95,8 @@ export class CameraRig {
       crouching: boolean;
       photoMode: boolean;
       photoYawOffset: number;
+      baseFov?: number;
+      reducedMotion?: boolean;
     }
   ): void {
     const clampedDt = Math.min(dt, 0.05);
@@ -187,8 +189,9 @@ export class CameraRig {
       this.smoothedLook.z = THREE.MathUtils.damp(this.smoothedLook.z, _lookAt.z, lookLambda, clampedDt);
     }
 
-    // Smooth coherent harmonic trauma shake (zero jittery Math.random per frame)
-    const shake = this.trauma * this.trauma;
+    // Smooth coherent harmonic trauma shake (scaled down when reducedMotion is enabled)
+    const shakeMult = options.reducedMotion ? 0.12 : 1.0;
+    const shake = this.trauma * this.trauma * shakeMult;
     const t = this.shakeTime;
     const shakeX = (Math.sin(t * 37.3) * 0.6 + Math.sin(t * 61.7 + 1.4) * 0.4) * 0.22 * shake;
     const shakeY = (Math.cos(t * 43.1 + 0.8) * 0.6 + Math.sin(t * 53.9 + 2.1) * 0.4) * 0.22 * shake;
@@ -201,18 +204,19 @@ export class CameraRig {
     );
     camera.lookAt(this.smoothedLook);
     if (Math.abs(this.recoilRoll) > 0.0005 || shake > 0.001) {
-      camera.rotateZ(this.recoilRoll + shakeRoll);
+      camera.rotateZ(this.recoilRoll * (options.reducedMotion ? 0.35 : 1.0) + shakeRoll);
     }
 
+    const base = options.baseFov ?? 58;
     const targetFov = options.focusActive
-      ? 46
+      ? Math.max(38, base - 12)
       : options.aiming
-      ? 42
+      ? Math.max(34, base - 16)
       : options.grappling
-      ? 68
+      ? Math.min(86, base + (options.reducedMotion ? 4 : 10))
       : options.sprinting
-      ? 64
-      : 58;
+      ? Math.min(84, base + (options.reducedMotion ? 2 : 6))
+      : base;
     if (Math.abs(this.currentFov - targetFov) > 0.05) {
       this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 10, clampedDt);
     }

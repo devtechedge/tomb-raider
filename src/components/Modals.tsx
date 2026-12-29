@@ -16,6 +16,7 @@ import type {
   GameSettings,
   GraphicsQuality,
   HudSnapshot,
+  InputTriggerMode,
   PuzzleDifficulty,
   RunStats,
   SaveData,
@@ -274,10 +275,10 @@ export function SettingsModal({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <div className="text-sm font-medium text-[#f4ede0]">Graphics Quality</div>
-              <div className="text-xs text-[#9c907d]">Controls resolution scaling and soft shadow maps.</div>
+              <div className="text-xs text-[#9c907d]">Auto detects hardware tier; adjust resolution scaling and shadows.</div>
             </div>
             <div className="flex items-center gap-1">
-              {(['ultra', 'balanced', 'performance'] as GraphicsQuality[]).map((lvl) => (
+              {(['auto', 'low', 'medium', 'high'] as GraphicsQuality[]).map((lvl) => (
                 <button
                   key={lvl}
                   type="button"
@@ -352,6 +353,84 @@ export function SettingsModal({
               />
               <span>Mute Audio</span>
             </label>
+          </div>
+
+          <div className="pt-4 border-t border-[#f4ede0]/10 flex flex-col gap-4">
+            <div className="text-xs tracking-[0.18em] uppercase text-[#d6b272]">
+              Accessibility &amp; Input Modes
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {(
+                [
+                  { key: 'aimMode', label: 'Aim (RMB)' },
+                  { key: 'crouchMode', label: 'Crouch (C)' },
+                  { key: 'sprintMode', label: 'Sprint (Shift)' },
+                ] as const
+              ).map(({ key, label }) => (
+                <div key={key} className="flex flex-col gap-1.5">
+                  <span className="text-[11px] text-[#cbbda4]">{label}</span>
+                  <div className="flex items-center gap-1">
+                    {(['hold', 'toggle'] as InputTriggerMode[]).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => onUpdate({ [key]: mode })}
+                        className={segBtn(s[key] === mode)}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <label className="flex flex-col gap-2 max-w-sm">
+              <div className="flex justify-between text-xs text-[#cbbda4]">
+                <span>Base Field of View</span>
+                <span className="font-mono tabular-nums">{Math.round(s.baseFov)}°</span>
+              </div>
+              <input
+                type="range"
+                min={48}
+                max={78}
+                step={1}
+                value={s.baseFov}
+                onChange={(e) => onUpdate({ baseFov: Number(e.target.value) })}
+                className="vespera-range w-full"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center gap-5">
+              <label className="flex items-center gap-2.5 text-xs text-[#dfd5c5] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={s.reducedMotion}
+                  onChange={(e) => onUpdate({ reducedMotion: e.target.checked })}
+                  className="accent-[#d6b272]"
+                />
+                <span>Reduced Motion &amp; Shake</span>
+              </label>
+              <label className="flex items-center gap-2.5 text-xs text-[#dfd5c5] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={s.audioCaptions}
+                  onChange={(e) => onUpdate({ audioCaptions: e.target.checked })}
+                  className="accent-[#d6b272]"
+                />
+                <span>Audio Cue Captions</span>
+              </label>
+              <label className="flex items-center gap-2.5 text-xs text-[#dfd5c5] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={s.highContrastScanner}
+                  onChange={(e) => onUpdate({ highContrastScanner: e.target.checked })}
+                  className="accent-[#d6b272]"
+                />
+                <span>High-Contrast Scanner</span>
+              </label>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-[#f4ede0]/10">

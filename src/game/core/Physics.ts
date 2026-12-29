@@ -7,6 +7,7 @@ export interface PhysicsStepResult {
   inWater: boolean;
   waterDepth: number;
   hitWall: boolean;
+  hitCeiling: boolean;
   fatalFall: boolean;
   ledgeCandidate: {
     x: number;
@@ -40,6 +41,7 @@ export class PhysicsWorld {
 
   private grid = new Map<number, number[]>();
   private gridDirty = true;
+  private indexedColliderCount = 0;
   private queryScratch: number[] = [];
   private seenStamp = 1;
   private seen = new Int32Array(256);
@@ -67,6 +69,7 @@ export class PhysicsWorld {
         }
       }
     }
+    this.indexedColliderCount = this.colliders.length;
     this.gridDirty = false;
   }
 
@@ -86,7 +89,11 @@ export class PhysicsWorld {
   }
 
   private collectNearby(minX: number, maxX: number, minZ: number, maxZ: number): number[] {
-    if (this.gridDirty || this.colliders.length !== this.seen.length && this.grid.size === 0) {
+    if (
+      this.gridDirty ||
+      this.colliders.length !== this.indexedColliderCount ||
+      (this.colliders.length > 0 && this.grid.size === 0)
+    ) {
       this.rebuildSpatialGrid();
     }
     if (this.seen.length < this.colliders.length + 4) {
@@ -197,6 +204,7 @@ export class PhysicsWorld {
       inWater: false,
       waterDepth: 0,
       hitWall: false,
+      hitCeiling: false,
       fatalFall: false,
       ledgeCandidate: null,
     };
@@ -217,7 +225,7 @@ export class PhysicsWorld {
         pos.z = curZ;
       }
       result = this.resolveActor(pos, radius, height, forwardX, forwardZ, isAirborne);
-      if (result.hitWall || result.grounded || result.fatalFall) {
+      if (result.hitWall || result.grounded || result.hitCeiling || result.fatalFall) {
         if (s < steps && result.hitWall) break;
       }
     }
@@ -235,6 +243,7 @@ export class PhysicsWorld {
     let grounded = false;
     let surface: SurfaceType = 'sandstone';
     let hitWall = false;
+    let hitCeiling = false;
     let ledgeCandidate: PhysicsStepResult['ledgeCandidate'] = null;
 
     const candidates = this.collectNearby(pos.x - radius - 0.5, pos.x + radius + 0.5, pos.z - radius - 0.5, pos.z + radius + 0.5);
@@ -253,6 +262,9 @@ export class PhysicsWorld {
         if (res.grounded) {
           grounded = true;
           surface = box.surface;
+        }
+        if (res.hitCeiling) {
+          hitCeiling = true;
         }
         if (res.hitWall) {
           hitWall = true;
@@ -293,6 +305,7 @@ export class PhysicsWorld {
       inWater: water.inWater,
       waterDepth: water.depth,
       hitWall,
+      hitCeiling,
       fatalFall,
       ledgeCandidate,
     };
@@ -323,39 +336,85 @@ export class PhysicsWorld {
     let ny = 1;
     let nz = 0;
 
-    const invX = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
-    const invY = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
-    const invZ = Math.abs(dz) > 1e-6 ? 1 / dz : 1e9;
-
     for (let c = 0; c < candidates.length; c++) {
       const b = this.colliders[candidates[c]];
       if (!this.isColliderActive(b)) continue;
       // Ignore thin ground slabs when ray travels above them
       if (b.maxY - b.minY < 0.35 && oy > b.maxY && dy >= -0.05) continue;
 
-      const t1 = (b.minX - ox) * invX;
-      const t2 = (b.maxX - ox) * invX;
-      const t3 = (b.minY - oy) * invY;
-      const t4 = (b.maxY - oy) * invY;
-      const t5 = (b.minZ - oz) * invZ;
-      const t6 = (b.maxZ - oz) * invZ;
+      let tmin = -Infinity;
+      let tmax = Infinity;
+      let hitAxis = -1; // 0 = X, 1 = Y, 2 = Z
 
-      const tminX = Math.min(t1, t2);
-      const tminY = Math.min(t3, t4);
-      const tminZ = Math.min(t5, t6);
+      // X slab
+      if (Math.abs(dx) < 1e-8) {
+        if (ox < b.minX || ox > b.maxX) continue;
+      } else {
+        const inv = 1 / dx;
+        let t1 = (b.minX - ox) * inv;
+        let t2 = (b.maxX - ox) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        if (t1 > tmin) {
+          tmin = t1;
+          hitAxis = 0;
+        }
+        if (t2 < tmax) tmax = t2;
+        if (tmin > tmax) continue;
+      }
 
-      const tmin = Math.max(tminX, tminY, tminZ);
-      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+      // Y slab
+      if (Math.abs(dy) < 1e-8) {
+        if (oy < b.minY || oy > b.maxY) continue;
+      } else {
+        const inv = 1 / dy;
+        let t1 = (b.minY - oy) * inv;
+        let t2 = (b.maxY - oy) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        if (t1 > tmin) {
+          tmin = t1;
+          hitAxis = 1;
+        }
+        if (t2 < tmax) tmax = t2;
+        if (tmin > tmax) continue;
+      }
 
-      if (tmax >= 0 && tmin <= tmax && tmin > 0.12 && tmin < closest) {
+      // Z slab
+      if (Math.abs(dz) < 1e-8) {
+        if (oz < b.minZ || oz > b.maxZ) continue;
+      } else {
+        const inv = 1 / dz;
+        let t1 = (b.minZ - oz) * inv;
+        let t2 = (b.maxZ - oz) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        if (t1 > tmin) {
+          tmin = t1;
+          hitAxis = 2;
+        }
+        if (t2 < tmax) tmax = t2;
+        if (tmin > tmax) continue;
+      }
+
+      if (tmax >= 0 && tmin > 0.12 && tmin < closest && hitAxis !== -1) {
         closest = tmin;
         hit = true;
         surface = b.surface;
-        if (tmin === tminX) {
+        if (hitAxis === 0) {
           nx = dx > 0 ? -1 : 1;
           ny = 0;
           nz = 0;
-        } else if (tmin === tminY) {
+        } else if (hitAxis === 1) {
           nx = 0;
           ny = dy > 0 ? -1 : 1;
           nz = 0;

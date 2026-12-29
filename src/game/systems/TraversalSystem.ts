@@ -32,6 +32,7 @@ const _segDir = new THREE.Vector3();
 const _segMid = new THREE.Vector3();
 const _ropeStart = new THREE.Vector3();
 const _ropeEnd = new THREE.Vector3();
+const _anchorPos = new THREE.Vector3();
 
 export class TraversalSystem {
   public readonly position = new THREE.Vector3(0, 0, 2.2);
@@ -87,7 +88,10 @@ export class TraversalSystem {
   public onGrappleStart?: () => void;
   public onGrappleRelease?: () => void;
   public onWaterSplash?: (intensity: number) => void;
+  public onSwimWake?: (intensity: number) => void;
+  public onExhausted?: () => void;
   public onFatalFall?: () => void;
+  private swimWakeAccum = 0;
 
   constructor(scene: THREE.Scene) {
     this.ropeSegGeo = new THREE.CylinderGeometry(0.017, 0.017, 1, 6);
@@ -229,8 +233,10 @@ export class TraversalSystem {
         const cz = a.position.z - camOrigin.z;
         const cLen = Math.max(0.001, Math.hypot(cx, cy, cz));
         const dot = (cx * camDir.x + cy * camDir.y + cz * camDir.z) / cLen;
-        if (dot < 0.25) continue; // ignore anchors behind camera
-        score += (1 - dot) * 1.45;
+        if (dot < 0.18) continue; // generous forward magnetism while ignoring behind-camera anchors
+        // Extra grapple-aim magnetism bonus when anchor is close to crosshair center
+        const magBonus = dot > 0.88 ? -0.35 : 0;
+        score += (1 - dot) * 1.35 + magBonus;
       }
 
       if (score < bestScore) {
@@ -406,28 +412,36 @@ export class TraversalSystem {
         this.wristWorldFallback.set(this.position.x, this.position.y + 1.35, this.position.z);
       }
       const tensionSlack = rDist >= this.ropeLength * 0.96 ? 0.06 : 0.28;
-      this.updateRopeVisual(
-        this.wristWorldFallback,
-        new THREE.Vector3(ax, ay, az),
-        tensionSlack
-      );
+      _anchorPos.set(ax, ay, az);
+      this.updateRopeVisual(this.wristWorldFallback, _anchorPos, tensionSlack);
 
-      // Release conditions: jump vault, close to anchor, timer expired, or landed cleanly
+      // Apex release boost when vaulting out of swing near the top of the arc
+      const jumpRelease = this.jumpBufferTimer > 0 && this.grappleMinReleaseTimer <= 0;
       if (
-        (this.jumpBufferTimer > 0 && this.grappleMinReleaseTimer <= 0) ||
+        jumpRelease ||
         this.grappleTimer <= 0 ||
         curDist < 2.65 ||
         (swingRes.grounded && this.grappleMinReleaseTimer <= 0 && this.velocity.y < 0)
       ) {
+        const apexBoost = jumpRelease && this.velocity.y > -2.5;
         this.jumpBufferTimer = 0;
         this.releaseGrapple(curDist >= 2.65 || !swingRes.grounded);
+        if (apexBoost) {
+          this.velocity.y = Math.max(this.velocity.y, 8.6);
+          this.velocity.x *= 1.12;
+          this.velocity.z *= 1.12;
+        }
+      }
+      if (swingRes.hitCeiling && this.velocity.y > 0) {
+        this.velocity.y = 0;
       }
       return;
     }
 
     // Stamina exhaustion hysteresis (recovers above 20% before sprinting again)
-    if (this.stamina <= 0) {
+    if (this.stamina <= 0 && !this.staminaExhausted) {
       this.staminaExhausted = true;
+      this.onExhausted?.();
     } else if (this.staminaExhausted && this.stamina >= 20) {
       this.staminaExhausted = false;
     }
@@ -584,9 +598,28 @@ export class TraversalSystem {
     this.waterDepth = res.waterDepth;
     this.inWater = res.inWater && res.waterDepth > 0.38;
 
-    // Water splash audio cue
+    // Ceiling collision velocity clamp prevents sticking under low arches/overhangs
+    if (res.hitCeiling && this.velocity.y > 0) {
+      this.velocity.y = 0;
+    }
+
+    // Controlled wall-slide damping when brushing vertical stone while falling
+    if (res.hitWall && !this.grounded && !this.inWater && this.velocity.y < -3.0) {
+      this.velocity.y = Math.max(-7.5, this.velocity.y * Math.pow(0.65, dt * 8));
+    }
+
+    // Water splash & periodic swim wake ripples
     if (this.inWater && !this.wasInWater) {
       this.onWaterSplash?.(Math.min(1.5, Math.abs(prevVy) * 0.14 + 0.45));
+    }
+    if (this.inWater && Math.hypot(this.velocity.x, this.velocity.z) > 0.8) {
+      this.swimWakeAccum += dt;
+      if (this.swimWakeAccum >= 0.42) {
+        this.swimWakeAccum = 0;
+        this.onSwimWake?.(Math.min(1.0, Math.hypot(this.velocity.x, this.velocity.z) / 4.2));
+      }
+    } else {
+      this.swimWakeAccum = 0;
     }
     this.wasInWater = this.inWater;
 
@@ -602,13 +635,13 @@ export class TraversalSystem {
       this.onFatalFall?.();
     }
 
-    // Ledge grab check (only if overhead clearance is unobstructed)
+    // Ledge grab check with micro-ledge snap correction when overhead clearance is unobstructed
     if (
       res.ledgeCandidate &&
       res.ledgeCandidate.clearanceOk &&
-      this.velocity.y <= 1.2 &&
+      this.velocity.y <= 1.6 &&
       !this.grounded &&
-      input.jumpHeld
+      (input.jumpHeld || res.ledgeCandidate.y - (this.position.y + PLAYER_HEIGHT * 0.65) < 0.28)
     ) {
       this.position.y = res.ledgeCandidate.y - PLAYER_HEIGHT * 0.72;
       this.velocity.y = 0;

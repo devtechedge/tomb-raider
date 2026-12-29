@@ -1,6 +1,9 @@
 import * as THREE from 'three';
+import { getScannerEchoDuration, getScannerRange } from '../core/rules';
 import type { WorldRefs } from '../rendering/WorldBuilder';
 import type { PuzzleDifficulty } from '../types';
+
+export type ScanCategory = 'grapple' | 'puzzle' | 'enemy' | 'relic';
 
 interface ClonedTargetEntry {
   mesh: THREE.Mesh;
@@ -8,10 +11,34 @@ interface ClonedTargetEntry {
   origEmissive: THREE.Color;
   origIntensity: number;
   baseEmissive: number;
+  category: ScanCategory;
 }
 
 const _worldPos = new THREE.Vector3();
-const _scanGold = new THREE.Color(0xe5ad4c);
+const _scanGold = new THREE.Color(0xf0b84e); // Grapple & climbable
+const _scanTeal = new THREE.Color(0x4fd1c5); // Puzzle / mirror / lever / plate
+const _scanCrimson = new THREE.Color(0xe85a3a); // Enemy / shield / weakpoint
+const _scanIvory = new THREE.Color(0xf4ead2); // Relics / shards / inscriptions
+const _hiGold = new THREE.Color(0xffdf33);
+const _hiTeal = new THREE.Color(0x28fff2);
+const _hiCrimson = new THREE.Color(0xff3b2f);
+const _hiIvory = new THREE.Color(0xffffff);
+
+function inferCategory(obj: THREE.Object3D): ScanCategory {
+  const n = (obj.name || '').toLowerCase();
+  const cat = obj.userData?.scanCategory as ScanCategory | undefined;
+  if (cat === 'grapple' || cat === 'puzzle' || cat === 'enemy' || cat === 'relic') return cat;
+  if (n.includes('anchor') || n.includes('grapple') || n.includes('climb') || n.includes('ledge')) {
+    return 'grapple';
+  }
+  if (n.includes('relic') || n.includes('shard') || n.includes('crown') || n.includes('inscription')) {
+    return 'relic';
+  }
+  if (n.includes('enemy') || n.includes('sentinel') || n.includes('shield') || n.includes('weak')) {
+    return 'enemy';
+  }
+  return 'puzzle';
+}
 
 export class ScannerSystem {
   public active = false;
@@ -22,7 +49,7 @@ export class ScannerSystem {
   private pulseMat: THREE.MeshBasicMaterial;
   private innerRing: THREE.Mesh;
   private innerMat: THREE.MeshBasicMaterial;
-  private maxRadius = 34;
+  private maxRadius = getScannerRange(0);
   private currentRadius = 0;
   private registered = false;
   private clonedTargets: ClonedTargetEntry[] = [];
@@ -66,7 +93,12 @@ export class ScannerSystem {
     this.registered = true;
     const seen = new Set<THREE.Mesh>();
 
+    const relicSet = new Set<THREE.Object3D>();
+    world.relicMeshes.forEach((m) => relicSet.add(m));
+    world.shardMeshes.forEach((m) => relicSet.add(m));
+
     for (const item of world.scannableMeshes) {
+      const cat: ScanCategory = relicSet.has(item.obj) ? 'relic' : inferCategory(item.obj);
       item.obj.traverse((child) => {
         if (
           child instanceof THREE.Mesh &&
@@ -84,6 +116,7 @@ export class ScannerSystem {
             origEmissive,
             origIntensity,
             baseEmissive: item.baseEmissive,
+            category: cat,
           });
         }
       });
@@ -96,8 +129,8 @@ export class ScannerSystem {
     puzzleDifficulty: PuzzleDifficulty
   ): boolean {
     if (this.cooldown > 0) return false;
-    this.maxRadius = 34 + upgradeLevel * 12;
-    this.duration = puzzleDifficulty === 'purist' ? 1.5 : 4.2 + upgradeLevel * 1.5;
+    this.maxRadius = getScannerRange(upgradeLevel);
+    this.duration = puzzleDifficulty === 'purist' ? 1.5 : getScannerEchoDuration(upgradeLevel);
     this.cooldown = 5.0;
     this.active = true;
     this.currentRadius = 1.0;
@@ -126,7 +159,25 @@ export class ScannerSystem {
     }
   }
 
-  public update(dt: number, world: WorldRefs, puzzleDifficulty: PuzzleDifficulty): void {
+  private getCategoryColor(category: ScanCategory, highContrast: boolean): THREE.Color {
+    if (highContrast) {
+      if (category === 'grapple') return _hiGold;
+      if (category === 'puzzle') return _hiTeal;
+      if (category === 'enemy') return _hiCrimson;
+      return _hiIvory;
+    }
+    if (category === 'grapple') return _scanGold;
+    if (category === 'puzzle') return _scanTeal;
+    if (category === 'enemy') return _scanCrimson;
+    return _scanIvory;
+  }
+
+  public update(
+    dt: number,
+    world: WorldRefs,
+    puzzleDifficulty: PuzzleDifficulty,
+    highContrast = false
+  ): void {
     this.cooldown = Math.max(0, this.cooldown - dt);
 
     if (!this.registered) {
@@ -146,20 +197,21 @@ export class ScannerSystem {
 
     const globalFade = Math.max(0, Math.min(1, this.duration / 1.1));
 
-    // Distance-gated wave highlight on cloned materials only (suppressed in Purist mode)
+    // Distance-gated category-coded highlight on cloned materials only (suppressed in Purist mode)
     if (puzzleDifficulty !== 'purist') {
+      const peakIntensity = highContrast ? 2.15 : 1.4;
       for (const entry of this.clonedTargets) {
         entry.mesh.getWorldPosition(_worldPos);
         const dist = _worldPos.distanceTo(this.pulseOrigin);
         if (dist <= this.currentRadius && dist <= this.maxRadius) {
-          // Crest flare right as wave crosses target, settling to gentle gold ping
           const behindWave = this.currentRadius - dist;
           const crest = behindWave < 4.5 ? 1 - behindWave / 4.5 : 0;
-          const strength = Math.min(1, (0.48 + crest * 0.52) * globalFade);
-          entry.clonedMat.emissive.copy(entry.origEmissive).lerp(_scanGold, strength * 0.85);
+          const strength = Math.min(1, (0.5 + crest * 0.5) * globalFade);
+          const color = this.getCategoryColor(entry.category, highContrast);
+          entry.clonedMat.emissive.copy(entry.origEmissive).lerp(color, strength * (highContrast ? 1.0 : 0.88));
           entry.clonedMat.emissiveIntensity = Math.max(
             entry.origIntensity,
-            THREE.MathUtils.lerp(entry.origIntensity, 1.35 + crest * 0.75, strength)
+            THREE.MathUtils.lerp(entry.origIntensity, peakIntensity + crest * 0.8, strength)
           );
         } else {
           entry.clonedMat.emissive.copy(entry.origEmissive);

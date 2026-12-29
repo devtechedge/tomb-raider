@@ -1,8 +1,10 @@
 import type {
   AABB,
+  CheckpointState,
   ChronicleRelicDef,
   CombatDifficulty,
   GameSettings,
+  GraphicsQuality,
   MasteryMedal,
   OrreryShardDef,
   PuzzleDifficulty,
@@ -88,6 +90,34 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
   },
 };
 
+/** Shared upgrade math helpers so tooltips and runtime physics never diverge. */
+export function getScannerRange(level: number): number {
+  return 34 + Math.max(0, level) * 12;
+}
+
+export function getScannerEchoDuration(level: number): number {
+  return 4 + Math.max(0, level) * 1.5;
+}
+
+export function getBowDrawMultiplier(level: number): number {
+  return Math.max(0.4, 1 - Math.max(0, level) * 0.16);
+}
+
+export function getBowReloadSpeedMultiplier(level: number): number {
+  return 1 + Math.max(0, level) * 0.18;
+}
+
+export function normalizeGraphicsQuality(raw: unknown): GraphicsQuality {
+  if (raw === 'auto' || raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  // Backwards-compatible migration from legacy save values
+  if (raw === 'ultra') return 'high';
+  if (raw === 'balanced') return 'medium';
+  if (raw === 'performance') return 'low';
+  return 'auto';
+}
+
 export const UPGRADE_DEFS: UpgradeDefinition[] = [
   {
     id: 'grappleRange',
@@ -119,15 +149,18 @@ export const UPGRADE_DEFS: UpgradeDefinition[] = [
     description: 'Widens the archaeological pulse radius and echo duration.',
     maxLevel: 3,
     costs: [1, 1, 1],
-    statLabel: (lvl) => `${34 + lvl * 12}m wave · ${4 + lvl * 1.5}s echo`,
+    statLabel: (lvl) => `${getScannerRange(lvl)}m wave · ${getScannerEchoDuration(lvl)}s echo`,
   },
   {
     id: 'bowDrawSpeed',
     name: 'Composite Limbs',
-    description: 'Shortens recurve reload time and sharpens armor-pierce bonus.',
+    description: 'Shortens recurve draw/reload time and sharpens armor-pierce bonus.',
     maxLevel: 3,
     costs: [1, 1, 2],
-    statLabel: (lvl) => `-${lvl * 18}% draw · +${lvl * 15}% crit`,
+    statLabel: (lvl) =>
+      `-${Math.round((1 - getBowDrawMultiplier(lvl)) * 100)}% draw · +${Math.round(
+        (getBowReloadSpeedMultiplier(lvl) - 1) * 100
+      )}% reload · +${lvl * 15}% crit`,
   },
 ];
 
@@ -226,12 +259,19 @@ export const DEFAULT_UPGRADES: UpgradeLevels = {
 export const DEFAULT_SETTINGS: GameSettings = {
   combatDifficulty: 'raider',
   puzzleDifficulty: 'standard',
-  graphicsQuality: 'ultra',
+  graphicsQuality: 'auto',
   showSpeedrunTimer: true,
   muted: false,
   masterVolume: 0.75,
   mouseSensitivity: 1.0,
   invertY: false,
+  aimMode: 'hold',
+  crouchMode: 'hold',
+  sprintMode: 'hold',
+  baseFov: 58,
+  reducedMotion: false,
+  audioCaptions: false,
+  highContrastScanner: false,
   ngPlus: {
     oneLife: false,
     darknessDescent: false,
@@ -241,7 +281,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
 
 export function createDefaultSaveData(): SaveData {
   return {
-    version: 1,
+    version: 2,
     discoveredRelics: [],
     collectedShards: [],
     spentShards: 0,
@@ -250,10 +290,46 @@ export function createDefaultSaveData(): SaveData {
     bestMedal: 'none',
     hasCompletedOnce: false,
     highestZone: 'zone1',
+    checkpoint: null,
     settings: {
       ...DEFAULT_SETTINGS,
       ngPlus: { ...DEFAULT_SETTINGS.ngPlus },
     },
+  };
+}
+
+export function sanitizeCheckpoint(raw: unknown): CheckpointState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const c = raw as Partial<CheckpointState>;
+  const zone: ZoneId = c.zone === 'zone2' || c.zone === 'zone3' ? c.zone : 'zone1';
+  if (
+    typeof c.x !== 'number' ||
+    !Number.isFinite(c.x) ||
+    typeof c.y !== 'number' ||
+    !Number.isFinite(c.y) ||
+    typeof c.z !== 'number' ||
+    !Number.isFinite(c.z)
+  ) {
+    return null;
+  }
+  const rings = Array.isArray(c.zone3RingsAligned) && c.zone3RingsAligned.length === 3
+    ? ([Boolean(c.zone3RingsAligned[0]), Boolean(c.zone3RingsAligned[1]), Boolean(c.zone3RingsAligned[2])] as [
+        boolean,
+        boolean,
+        boolean,
+      ])
+    : ([false, false, false] as [boolean, boolean, boolean]);
+  return {
+    zone,
+    x: Math.max(-45, Math.min(45, c.x)),
+    y: Math.max(-10, Math.min(20, c.y)),
+    z: Math.max(-170, Math.min(20, c.z)),
+    yaw: typeof c.yaw === 'number' && Number.isFinite(c.yaw) ? c.yaw : 0,
+    zone1GateOpen: Boolean(c.zone1GateOpen),
+    zone2WaterLow: Boolean(c.zone2WaterLow),
+    zone2Solved: Boolean(c.zone2Solved),
+    zone3RingsAligned: rings,
+    savedAt: typeof c.savedAt === 'number' && Number.isFinite(c.savedAt) ? c.savedAt : Date.now(),
   };
 }
 
@@ -295,18 +371,17 @@ export function sanitizeSaveData(raw: unknown): SaveData {
   base.bestMedal = medals.includes(r.bestMedal as MasteryMedal) ? (r.bestMedal as MasteryMedal) : 'none';
   base.hasCompletedOnce = Boolean(r.hasCompletedOnce);
   base.highestZone = r.highestZone === 'zone2' || r.highestZone === 'zone3' ? r.highestZone : 'zone1';
+  base.checkpoint = sanitizeCheckpoint(r.checkpoint);
 
   if (r.settings && typeof r.settings === 'object') {
-    const s = r.settings;
+    const s = r.settings as Partial<GameSettings> & { graphicsQuality?: unknown };
     if (s.combatDifficulty === 'explorer' || s.combatDifficulty === 'raider' || s.combatDifficulty === 'apex') {
       base.settings.combatDifficulty = s.combatDifficulty;
     }
     if (s.puzzleDifficulty === 'guided' || s.puzzleDifficulty === 'standard' || s.puzzleDifficulty === 'purist') {
       base.settings.puzzleDifficulty = s.puzzleDifficulty;
     }
-    if (s.graphicsQuality === 'ultra' || s.graphicsQuality === 'balanced' || s.graphicsQuality === 'performance') {
-      base.settings.graphicsQuality = s.graphicsQuality;
-    }
+    base.settings.graphicsQuality = normalizeGraphicsQuality(s.graphicsQuality);
     if (typeof s.showSpeedrunTimer === 'boolean') base.settings.showSpeedrunTimer = s.showSpeedrunTimer;
     if (typeof s.muted === 'boolean') base.settings.muted = s.muted;
     if (typeof s.masterVolume === 'number' && Number.isFinite(s.masterVolume)) {
@@ -316,6 +391,15 @@ export function sanitizeSaveData(raw: unknown): SaveData {
       base.settings.mouseSensitivity = Math.max(0.25, Math.min(2.5, s.mouseSensitivity));
     }
     if (typeof s.invertY === 'boolean') base.settings.invertY = s.invertY;
+    if (s.aimMode === 'hold' || s.aimMode === 'toggle') base.settings.aimMode = s.aimMode;
+    if (s.crouchMode === 'hold' || s.crouchMode === 'toggle') base.settings.crouchMode = s.crouchMode;
+    if (s.sprintMode === 'hold' || s.sprintMode === 'toggle') base.settings.sprintMode = s.sprintMode;
+    if (typeof s.baseFov === 'number' && Number.isFinite(s.baseFov)) {
+      base.settings.baseFov = Math.max(48, Math.min(78, Math.round(s.baseFov)));
+    }
+    if (typeof s.reducedMotion === 'boolean') base.settings.reducedMotion = s.reducedMotion;
+    if (typeof s.audioCaptions === 'boolean') base.settings.audioCaptions = s.audioCaptions;
+    if (typeof s.highContrastScanner === 'boolean') base.settings.highContrastScanner = s.highContrastScanner;
     if (s.ngPlus && typeof s.ngPlus === 'object') {
       base.settings.ngPlus.oneLife = Boolean(s.ngPlus.oneLife) && base.hasCompletedOnce;
       base.settings.ngPlus.darknessDescent = Boolean(s.ngPlus.darknessDescent) && base.hasCompletedOnce;
@@ -472,17 +556,27 @@ export function resolveCylinderAABB(
   radius: number,
   height: number,
   box: AABB
-): { x: number; y: number; z: number; grounded: boolean; hitWall: boolean; normalX: number; normalZ: number } {
+): {
+  x: number;
+  y: number;
+  z: number;
+  grounded: boolean;
+  hitWall: boolean;
+  hitCeiling: boolean;
+  normalX: number;
+  normalZ: number;
+} {
   let x = pos.x;
   let y = pos.y;
   let z = pos.z;
   let grounded = false;
   let hitWall = false;
+  let hitCeiling = false;
   let normalX = 0;
   let normalZ = 0;
 
   if (y + height <= box.minY || y >= box.maxY) {
-    return { x, y, z, grounded, hitWall, normalX, normalZ };
+    return { x, y, z, grounded, hitWall, hitCeiling, normalX, normalZ };
   }
 
   const closestX = Math.max(box.minX, Math.min(x, box.maxX));
@@ -492,7 +586,7 @@ export function resolveCylinderAABB(
   const distSq = dx * dx + dz * dz;
 
   if (distSq >= radius * radius) {
-    return { x, y, z, grounded, hitWall, normalX, normalZ };
+    return { x, y, z, grounded, hitWall, hitCeiling, normalX, normalZ };
   }
 
   // Step/stand on top if feet are near the upper surface
@@ -500,7 +594,16 @@ export function resolveCylinderAABB(
   if (feetAboveTop >= -0.48 && feetAboveTop <= 0.12) {
     y = box.maxY;
     grounded = true;
-    return { x, y, z, grounded, hitWall, normalX, normalZ };
+    return { x, y, z, grounded, hitWall, hitCeiling, normalX, normalZ };
+  }
+
+  // Ceiling collision when actor's head rises into the underside of an arch or overhang
+  const headPenetration = y + height - box.minY;
+  const horizPenetration = distSq > 1e-8 ? radius - Math.sqrt(distSq) : radius;
+  if (y < box.minY && headPenetration > 0 && headPenetration <= 0.52 && (distSq <= 1e-8 || headPenetration < horizPenetration * 1.15)) {
+    y = box.minY - height;
+    hitCeiling = true;
+    return { x, y, z, grounded, hitWall, hitCeiling, normalX, normalZ };
   }
 
   // Push out horizontally
@@ -535,7 +638,7 @@ export function resolveCylinderAABB(
     hitWall = true;
   }
 
-  return { x, y, z, grounded, hitWall, normalX, normalZ };
+  return { x, y, z, grounded, hitWall, hitCeiling, normalX, normalZ };
 }
 
 export function formatTime(sec: number): string {
