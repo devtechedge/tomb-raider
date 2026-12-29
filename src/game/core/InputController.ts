@@ -20,6 +20,8 @@ export interface InputActions {
   onSwitchWeapon: (id: WeaponId) => void;
   onRequestPointerLock: () => void;
   onUnlockAudio: () => void;
+  onUserGesture?: () => void;
+  onOpenMap?: () => void;
   onPointerLockChange: (locked: boolean) => void;
 }
 
@@ -129,6 +131,10 @@ export class InputController {
     this.dodgeQueued = true;
   }
 
+  public toggleTouchCrouch(): void {
+    this.crouchToggled = !this.crouchToggled;
+  }
+
   public isAiming(): boolean {
     const mode = this.actions.getSettings().aimMode;
     if (mode === 'toggle') return this.aimToggled;
@@ -138,7 +144,7 @@ export class InputController {
   public isCrouching(): boolean {
     const mode = this.actions.getSettings().crouchMode;
     if (mode === 'toggle') return this.crouchToggled;
-    return this.keys.has('KeyC');
+    return this.keys.has('KeyC') || this.crouchToggled;
   }
 
   public touchMove(dx: number, dz: number): void {
@@ -294,8 +300,16 @@ export class InputController {
       return;
     }
 
+    if (e.code === 'KeyM' && !e.repeat) {
+      if (mode === 'playing' || mode === 'map') {
+        this.actions.onOpenMap?.();
+      }
+      return;
+    }
+
     if (mode !== 'playing') return;
 
+    this.actions.onUserGesture?.();
     this.actions.onUnlockAudio();
     const isFresh = !this.keys.has(e.code);
     this.keys.add(e.code);
@@ -360,6 +374,7 @@ export class InputController {
   }
 
   private onMouseDown(e: MouseEvent): void {
+    this.actions.onUserGesture?.();
     if (this.actions.getMode() !== 'playing') return;
     this.actions.onUnlockAudio();
     if (!this.pointerLocked) {

@@ -263,6 +263,9 @@ export const DEFAULT_SETTINGS: GameSettings = {
   showSpeedrunTimer: true,
   muted: false,
   masterVolume: 0.75,
+  musicVolume: 0.75,
+  sfxVolume: 0.85,
+  ambienceVolume: 0.7,
   mouseSensitivity: 1.0,
   invertY: false,
   aimMode: 'hold',
@@ -281,12 +284,13 @@ export const DEFAULT_SETTINGS: GameSettings = {
 
 export function createDefaultSaveData(): SaveData {
   return {
-    version: 2,
+    version: 3,
     discoveredRelics: [],
     collectedShards: [],
     spentShards: 0,
     upgrades: { ...DEFAULT_UPGRADES },
     bestClearTimeSec: null,
+    bestSplits: { zone1: null, zone2: null, zone3: null },
     bestMedal: 'none',
     hasCompletedOnce: false,
     highestZone: 'zone1',
@@ -367,6 +371,16 @@ export function sanitizeSaveData(raw: unknown): SaveData {
       ? r.bestClearTimeSec
       : null;
 
+  if (r.bestSplits && typeof r.bestSplits === 'object') {
+    const bs = r.bestSplits as Partial<SaveData['bestSplits']>;
+    const okSplit = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+    base.bestSplits = {
+      zone1: okSplit(bs.zone1),
+      zone2: okSplit(bs.zone2),
+      zone3: okSplit(bs.zone3),
+    };
+  }
+
   const medals: MasteryMedal[] = ['none', 'bronze', 'silver', 'gold', 'obsidian'];
   base.bestMedal = medals.includes(r.bestMedal as MasteryMedal) ? (r.bestMedal as MasteryMedal) : 'none';
   base.hasCompletedOnce = Boolean(r.hasCompletedOnce);
@@ -384,9 +398,12 @@ export function sanitizeSaveData(raw: unknown): SaveData {
     base.settings.graphicsQuality = normalizeGraphicsQuality(s.graphicsQuality);
     if (typeof s.showSpeedrunTimer === 'boolean') base.settings.showSpeedrunTimer = s.showSpeedrunTimer;
     if (typeof s.muted === 'boolean') base.settings.muted = s.muted;
-    if (typeof s.masterVolume === 'number' && Number.isFinite(s.masterVolume)) {
-      base.settings.masterVolume = Math.max(0, Math.min(1, s.masterVolume));
-    }
+    const clampUnit = (v: unknown, fallback: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
+    base.settings.masterVolume = clampUnit(s.masterVolume, base.settings.masterVolume);
+    base.settings.musicVolume = clampUnit(s.musicVolume, base.settings.musicVolume);
+    base.settings.sfxVolume = clampUnit(s.sfxVolume, base.settings.sfxVolume);
+    base.settings.ambienceVolume = clampUnit(s.ambienceVolume, base.settings.ambienceVolume);
     if (typeof s.mouseSensitivity === 'number' && Number.isFinite(s.mouseSensitivity)) {
       base.settings.mouseSensitivity = Math.max(0.25, Math.min(2.5, s.mouseSensitivity));
     }
@@ -768,4 +785,164 @@ export function isCrumblingLedgeSolid(state: 'solid' | 'shaking' | 'fallen'): bo
  */
 export function isBossFinisherReady(hp: number, maxHp: number, staggered: boolean): boolean {
   return staggered && maxHp > 0 && hp > 0 && hp / maxHp <= 0.1;
+}
+
+/**
+ * Deterministic Mulberry32 PRNG for reproducible prop scatter, dust motes, and stone wear.
+ */
+export function createSeededRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export interface ZoneEnvConfig {
+  zenith: number;
+  horizon: number;
+  ground: number;
+  accentColor: number;
+  accentIntensity: number;
+  environmentIntensity: number;
+}
+
+/**
+ * Per-zone procedural PMREM baking config so bronze, brass, and wet rock
+ * reflect golden canyon sky in Zone 1, damp cyan-indigo cavern in Zone 2,
+ * and dark obsidian vault with amber braziers in Zone 3.
+ */
+export function getZoneEnvConfig(zone: ZoneId): ZoneEnvConfig {
+  if (zone === 'zone1') {
+    return {
+      zenith: 0x5292c8,
+      horizon: 0xf2d1a0,
+      ground: 0x9a6d44,
+      accentColor: 0xffd59c,
+      accentIntensity: 2.2,
+      environmentIntensity: 0.92,
+    };
+  }
+  if (zone === 'zone2') {
+    return {
+      zenith: 0x102838,
+      horizon: 0x2c6c78,
+      ground: 0x0d2128,
+      accentColor: 0x4fd1c5,
+      accentIntensity: 1.5,
+      environmentIntensity: 0.72,
+    };
+  }
+  return {
+    zenith: 0x15100d,
+    horizon: 0x3b271a,
+    ground: 0x1d130b,
+    accentColor: 0xffaa4c,
+    accentIntensity: 1.9,
+    environmentIntensity: 0.8,
+  };
+}
+
+/**
+ * Pure Foot IK clamping math: lowers pelvis slightly to keep both boots grounded on
+ * stairs/curbs while capping maximum leg extension/compression to natural bounds.
+ */
+export function computeFootIkAdjustment(
+  baseY: number,
+  leftHitY: number | null,
+  rightHitY: number | null,
+  maxReach = 0.34
+): { leftOffset: number; rightOffset: number; pelvisDrop: number } {
+  const clampOff = (hitY: number | null): number => {
+    if (hitY === null || !Number.isFinite(hitY)) return 0;
+    const raw = hitY - baseY;
+    return Math.max(-maxReach, Math.min(maxReach, raw));
+  };
+  const l = clampOff(leftHitY);
+  const r = clampOff(rightHitY);
+  const lowest = Math.min(l, r);
+  const pelvisDrop = lowest < 0 ? Math.max(-maxReach * 0.65, lowest * 0.55) : 0;
+  return {
+    leftOffset: l - pelvisDrop,
+    rightOffset: r - pelvisDrop,
+    pelvisDrop,
+  };
+}
+
+/**
+ * Formats speedrun personal-best split delta (e.g. "-04.2s" ahead, "+01.8s" behind).
+ */
+export function formatSplitDelta(deltaSec: number | null): string {
+  if (deltaSec === null || !Number.isFinite(deltaSec)) return '';
+  const sign = deltaSec <= 0 ? '-' : '+';
+  const abs = Math.abs(deltaSec);
+  if (abs >= 60) {
+    const mins = Math.floor(abs / 60);
+    const secs = (abs % 60).toFixed(1).padStart(4, '0');
+    return `${sign}${mins}:${secs}`;
+  }
+  return `${sign}${abs.toFixed(1).padStart(4, '0')}s`;
+}
+
+/**
+ * Pure state machine step for crumbling canyon ledges.
+ */
+export function stepCrumblingLedgeState(
+  state: 'solid' | 'shaking' | 'fallen',
+  timer: number,
+  playerStanding: boolean,
+  dt: number
+): { state: 'solid' | 'shaking' | 'fallen'; timer: number; justShook: boolean; justFell: boolean } {
+  if (state === 'solid') {
+    if (playerStanding) {
+      return { state: 'shaking', timer: 1.15, justShook: true, justFell: false };
+    }
+    return { state: 'solid', timer: 0, justShook: false, justFell: false };
+  }
+  if (state === 'shaking') {
+    const next = timer - dt;
+    if (next <= 0) {
+      return { state: 'fallen', timer: 0, justShook: false, justFell: true };
+    }
+    return { state: 'shaking', timer: next, justShook: false, justFell: false };
+  }
+  return { state: 'fallen', timer: 0, justShook: false, justFell: false };
+}
+
+/**
+ * Pure state machine step for ancient bronze dart traps.
+ */
+export function stepDartTrapState(
+  state: 'armed' | 'telegraph' | 'firing' | 'cooldown',
+  timer: number,
+  playerInTripzone: boolean,
+  dt: number
+): { state: 'armed' | 'telegraph' | 'firing' | 'cooldown'; timer: number; didFire: boolean } {
+  if (state === 'armed') {
+    if (playerInTripzone) {
+      return { state: 'telegraph', timer: 0.65, didFire: false };
+    }
+    return { state: 'armed', timer: 0, didFire: false };
+  }
+  const next = timer - dt;
+  if (state === 'telegraph' && next <= 0) {
+    return { state: 'firing', timer: 0.25, didFire: true };
+  }
+  if (state === 'firing' && next <= 0) {
+    return { state: 'cooldown', timer: 2.8, didFire: false };
+  }
+  if (state === 'cooldown' && next <= 0) {
+    return { state: 'armed', timer: 0, didFire: false };
+  }
+  return { state, timer: Math.max(0, next), didFire: false };
+}
+
+/**
+ * Guard validating procedural canvas texture dimensions (power-of-two friendly bounds).
+ */
+export function isValidTextureSize(size: number): boolean {
+  return Number.isInteger(size) && size >= 64 && size <= 2048;
 }

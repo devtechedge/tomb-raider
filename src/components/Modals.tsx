@@ -1,7 +1,8 @@
 'use client';
 
 import { useState } from 'react';
-import { X, Flame, Award, RotateCcw, Camera, Trash2 } from 'lucide-react';
+import { X, Flame, Award, RotateCcw, Camera, Trash2, Map as MapIcon } from 'lucide-react';
+import type { ZoneMapSnapshot } from '../game/core/GameEngine';
 import {
   canAffordUpgrade,
   CHRONICLE_RELICS,
@@ -25,10 +26,13 @@ import type {
 
 const modalBackdrop = 'fixed inset-0 z-30 flex items-center justify-center p-4 sm:p-6 bg-[#080a0d]/80';
 const modalCard =
-  'w-full max-w-2xl bg-[#111519] border border-[#d6b272]/40 text-[#f2ece1] p-6 sm:p-8 max-h-[88vh] overflow-y-auto';
+  'w-full max-w-2xl bg-[#111519] border border-[#d6b272]/40 text-[#f2ece1] p-5 sm:p-6 max-h-[90vh] overflow-y-auto';
 
 export function PauseModal({
   onResume,
+  onReloadCheckpoint,
+  canReloadCheckpoint,
+  onMap,
   onSettings,
   onRelics,
   onPhoto,
@@ -36,6 +40,9 @@ export function PauseModal({
   onTitle,
 }: {
   onResume: () => void;
+  onReloadCheckpoint: () => void;
+  canReloadCheckpoint: boolean;
+  onMap: () => void;
   onSettings: () => void;
   onRelics: () => void;
   onPhoto: () => void;
@@ -58,6 +65,25 @@ export function PauseModal({
             className="w-full py-3 text-xs font-semibold tracking-[0.2em] uppercase bg-[#d6b272] text-[#0d1014] hover:bg-[#e5c589] cursor-pointer"
           >
             Resume
+          </button>
+          <button
+            type="button"
+            disabled={!canReloadCheckpoint}
+            onClick={onReloadCheckpoint}
+            className={`w-full py-2.5 text-xs tracking-[0.18em] uppercase border ${
+              canReloadCheckpoint
+                ? 'border-[#52c7c2]/45 text-[#9debe6] hover:border-[#52c7c2] cursor-pointer'
+                : 'border-[#f4ede0]/12 text-[#6e6559] cursor-not-allowed'
+            }`}
+          >
+            Reload Last Checkpoint
+          </button>
+          <button
+            type="button"
+            onClick={onMap}
+            className="w-full py-2.5 text-xs tracking-[0.18em] uppercase border border-[#d6b272]/35 text-[#f2ece1] hover:border-[#d6b272] cursor-pointer"
+          >
+            Zone Map &amp; Tracker (M)
           </button>
           <button
             type="button"
@@ -216,7 +242,7 @@ export function SettingsModal({
   return (
     <div className={modalBackdrop} role="dialog" aria-modal="true" aria-label="Settings and Difficulty">
       <div className={modalCard}>
-        <div className="flex items-center justify-between border-b border-[#d6b272]/25 pb-4 mb-6">
+        <div className="flex items-center justify-between border-b border-[#d6b272]/25 pb-3 mb-4">
           <h2
             className="text-xl tracking-[0.2em] text-[#f4ede0]"
             style={{ fontFamily: 'var(--font-display), serif' }}
@@ -227,13 +253,13 @@ export function SettingsModal({
             type="button"
             aria-label="Close settings"
             onClick={onClose}
-            className="p-2 text-[#cbbda4] hover:text-[#f4ede0] cursor-pointer"
+            className="p-1.5 text-[#cbbda4] hover:text-[#f4ede0] cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="flex flex-col gap-6">
+        <div className="flex flex-col gap-3.5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <div className="text-sm font-medium text-[#f4ede0]">Combat Intensity</div>
@@ -291,8 +317,8 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-2 border-t border-[#f4ede0]/10">
-            <label className="flex flex-col gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#f4ede0]/10">
+            <label className="flex flex-col gap-1.5">
               <div className="flex justify-between text-xs text-[#cbbda4]">
                 <span>Master Volume</span>
                 <span className="font-mono tabular-nums">{Math.round(s.masterVolume * 100)}%</span>
@@ -308,7 +334,55 @@ export function SettingsModal({
               />
             </label>
 
-            <label className="flex flex-col gap-2">
+            <label className="flex flex-col gap-1.5">
+              <div className="flex justify-between text-xs text-[#cbbda4]">
+                <span>Music Volume</span>
+                <span className="font-mono tabular-nums">{Math.round((s.musicVolume ?? 0.75) * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={s.musicVolume ?? 0.75}
+                onChange={(e) => onUpdate({ musicVolume: Number(e.target.value) })}
+                className="vespera-range w-full"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <div className="flex justify-between text-xs text-[#cbbda4]">
+                <span>SFX Volume</span>
+                <span className="font-mono tabular-nums">{Math.round((s.sfxVolume ?? 0.85) * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={s.sfxVolume ?? 0.85}
+                onChange={(e) => onUpdate({ sfxVolume: Number(e.target.value) })}
+                className="vespera-range w-full"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <div className="flex justify-between text-xs text-[#cbbda4]">
+                <span>Ambience Volume</span>
+                <span className="font-mono tabular-nums">{Math.round((s.ambienceVolume ?? 0.7) * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={s.ambienceVolume ?? 0.7}
+                onChange={(e) => onUpdate({ ambienceVolume: Number(e.target.value) })}
+                className="vespera-range w-full"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
               <div className="flex justify-between text-xs text-[#cbbda4]">
                 <span>Mouse Sensitivity</span>
                 <span className="font-mono tabular-nums">{s.mouseSensitivity.toFixed(2)}x</span>
@@ -320,6 +394,22 @@ export function SettingsModal({
                 step={0.05}
                 value={s.mouseSensitivity}
                 onChange={(e) => onUpdate({ mouseSensitivity: Number(e.target.value) })}
+                className="vespera-range w-full"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <div className="flex justify-between text-xs text-[#cbbda4]">
+                <span>Base Field of View</span>
+                <span className="font-mono tabular-nums">{Math.round(s.baseFov)}°</span>
+              </div>
+              <input
+                type="range"
+                min={48}
+                max={78}
+                step={1}
+                value={s.baseFov}
+                onChange={(e) => onUpdate({ baseFov: Number(e.target.value) })}
                 className="vespera-range w-full"
               />
             </label>
@@ -355,7 +445,7 @@ export function SettingsModal({
             </label>
           </div>
 
-          <div className="pt-4 border-t border-[#f4ede0]/10 flex flex-col gap-4">
+          <div className="pt-3 border-t border-[#f4ede0]/10 flex flex-col gap-3">
             <div className="text-xs tracking-[0.18em] uppercase text-[#d6b272]">
               Accessibility &amp; Input Modes
             </div>
@@ -368,7 +458,7 @@ export function SettingsModal({
                   { key: 'sprintMode', label: 'Sprint (Shift)' },
                 ] as const
               ).map(({ key, label }) => (
-                <div key={key} className="flex flex-col gap-1.5">
+                <div key={key} className="flex flex-col gap-1">
                   <span className="text-[11px] text-[#cbbda4]">{label}</span>
                   <div className="flex items-center gap-1">
                     {(['hold', 'toggle'] as InputTriggerMode[]).map((mode) => (
@@ -385,22 +475,6 @@ export function SettingsModal({
                 </div>
               ))}
             </div>
-
-            <label className="flex flex-col gap-2 max-w-sm">
-              <div className="flex justify-between text-xs text-[#cbbda4]">
-                <span>Base Field of View</span>
-                <span className="font-mono tabular-nums">{Math.round(s.baseFov)}°</span>
-              </div>
-              <input
-                type="range"
-                min={48}
-                max={78}
-                step={1}
-                value={s.baseFov}
-                onChange={(e) => onUpdate({ baseFov: Number(e.target.value) })}
-                className="vespera-range w-full"
-              />
-            </label>
 
             <div className="flex flex-wrap items-center gap-5">
               <label className="flex items-center gap-2.5 text-xs text-[#dfd5c5] cursor-pointer">
@@ -720,3 +794,179 @@ export function RunSummaryModal({
     </div>
   );
 }
+
+export function ZoneMapModal({
+  mapData,
+  onClose,
+}: {
+  mapData: ZoneMapSnapshot;
+  onClose: () => void;
+}) {
+  // World Z runs from +10 (start, south) to -162 (Astrolabe sanctum, north)
+  const mapX = (x: number) => 120 + x * 4.2;
+  const mapY = (z: number) => 420 + (z - 10) * 2.15;
+  const headingDeg = (-mapData.playerYaw * 180) / Math.PI;
+
+  const zoneCounts = (z: 'zone1' | 'zone2' | 'zone3') => {
+    const r = mapData.relics.filter((item) => item.zone === z);
+    const s = mapData.shards.filter((item) => item.zone === z);
+    return {
+      relicsFound: r.filter((item) => item.discovered).length,
+      relicsTotal: r.length,
+      shardsFound: s.filter((item) => item.collected).length,
+      shardsTotal: s.length,
+    };
+  };
+
+  const z1 = zoneCounts('zone1');
+  const z2 = zoneCounts('zone2');
+  const z3 = zoneCounts('zone3');
+
+  return (
+    <div className={modalBackdrop} role="dialog" aria-modal="true" aria-label="Zone Map and Relic Tracker">
+      <div className={modalCard}>
+        <div className="flex items-start justify-between border-b border-[#d6b272]/25 pb-4 mb-5">
+          <div>
+            <div className="flex items-center gap-2 text-[#d6b272] text-xs tracking-[0.2em] uppercase mb-1">
+              <MapIcon className="w-4 h-4" />
+              <span>Survey Chart</span>
+            </div>
+            <h2
+              className="text-xl tracking-[0.2em] text-[#f4ede0]"
+              style={{ fontFamily: 'var(--font-display), serif' }}
+            >
+              EXPEDITION MAP
+            </h2>
+          </div>
+          <button
+            type="button"
+            aria-label="Close map"
+            onClick={onClose}
+            className="p-2 text-[#cbbda4] hover:text-[#f4ede0] cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-6 items-center">
+          <div className="md:col-span-3 bg-[#0a0d11] border border-[#d6b272]/30 p-3 flex justify-center">
+            <svg viewBox="0 0 240 450" className="w-full max-w-[240px] h-auto">
+              {/* Zone III: Astrolabe Sanctum */}
+              <circle cx="120" cy={mapY(-136)} r="82" fill="#1e1610" stroke="#d6b272" strokeOpacity="0.45" strokeWidth="1.2" />
+              <text x="120" y={mapY(-178)} textAnchor="middle" fill="#a89c87" fontSize="9" letterSpacing="1.6">
+                ZONE III · ASTROLABE
+              </text>
+
+              {/* Corridor 2→3 */}
+              <rect x="106" y={mapY(-112)} width="28" height="36" fill="#161b21" stroke="#52c7c2" strokeOpacity="0.3" strokeWidth="1" />
+
+              {/* Zone II: Flooded Cistern */}
+              <rect x="36" y={mapY(-102)} width="168" height="106" rx="4" fill="#0f2128" stroke="#52c7c2" strokeOpacity="0.45" strokeWidth="1.2" />
+              <text x="120" y={mapY(-54)} textAnchor="middle" fill="#76c5c2" fontSize="8.5" letterSpacing="1.5">
+                ZONE II · CISTERN
+              </text>
+
+              {/* Corridor 1→2 */}
+              <rect x="108" y={mapY(-50)} width="24" height="30" fill="#1c1914" stroke="#d6b272" strokeOpacity="0.35" strokeWidth="1" />
+
+              {/* Zone I: Sun-Bleached Sluice */}
+              <path
+                d={`M64 ${mapY(12)} L176 ${mapY(12)} L186 ${mapY(-38)} L54 ${mapY(-38)} Z`}
+                fill="#261e14"
+                stroke="#e6b25c"
+                strokeOpacity="0.5"
+                strokeWidth="1.2"
+              />
+              <text x="120" y={mapY(-12)} textAnchor="middle" fill="#e6cf98" fontSize="8.5" letterSpacing="1.5">
+                ZONE I · SLUICE
+              </text>
+
+              {/* Campfires */}
+              {mapData.campfires.map((cf) => (
+                <circle key={cf.id} cx={mapX(cf.x)} cy={mapY(cf.z)} r="4" fill="#e69f4c" stroke="#0a0d11" strokeWidth="1" />
+              ))}
+
+              {/* Shards */}
+              {mapData.shards.map((sh) => (
+                <rect
+                  key={sh.id}
+                  x={mapX(sh.x) - 2.5}
+                  y={mapY(sh.z) - 2.5}
+                  width="5"
+                  height="5"
+                  transform={`rotate(45 ${mapX(sh.x)} ${mapY(sh.z)})`}
+                  fill={sh.collected ? '#365856' : '#52c7c2'}
+                  stroke="#0a0d11"
+                  strokeWidth="0.6"
+                />
+              ))}
+
+              {/* Relics */}
+              {mapData.relics.map((rel) => (
+                <circle
+                  key={rel.id}
+                  cx={mapX(rel.x)}
+                  cy={mapY(rel.z)}
+                  r="3.2"
+                  fill={rel.discovered ? '#5d4d32' : '#f4cf78'}
+                  stroke="#0a0d11"
+                  strokeWidth="0.7"
+                />
+              ))}
+
+              {/* Player Heading Arrow */}
+              <g transform={`translate(${mapX(mapData.playerX)}, ${mapY(mapData.playerZ)}) rotate(${headingDeg})`}>
+                <polygon points="0,-7 4.5,5 0,2.5 -4.5,5" fill="#f4ede0" stroke="#0a0d11" strokeWidth="0.9" />
+              </g>
+            </svg>
+          </div>
+
+          <div className="md:col-span-2 flex flex-col gap-4 text-xs">
+            <div className="flex flex-col gap-2.5 border-b border-[#f4ede0]/10 pb-4 font-mono tabular-nums">
+              <div className="flex justify-between items-center">
+                <span className="text-[#e6cf98]">Zone I · Sluice</span>
+                <span className="text-[#cbbda4]">R {z1.relicsFound}/{z1.relicsTotal} · S {z1.shardsFound}/{z1.shardsTotal}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-[#76c5c2]">Zone II · Cistern</span>
+                <span className="text-[#cbbda4]">R {z2.relicsFound}/{z2.relicsTotal} · S {z2.shardsFound}/{z2.shardsTotal}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-[#d6b272]">Zone III · Sanctum</span>
+                <span className="text-[#cbbda4]">R {z3.relicsFound}/{z3.relicsTotal} · S {z3.shardsFound}/{z3.shardsTotal}</span>
+              </div>
+              <div className="flex justify-between items-center pt-1 text-[11px] text-[#9c907d]">
+                <span>Pulley Shortcuts</span>
+                <span>{mapData.shortcutsCut}/{mapData.shortcutsTotal} Cut</span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 text-[11px] text-[#b8ab96]">
+              <div className="flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rotate-45 inline-block bg-[#52c7c2]" />
+                <span>Orrery Shard (dimmed = collected)</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rounded-full inline-block bg-[#f4cf78]" />
+                <span>Chronicle Relic (dimmed = recovered)</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rounded-full inline-block bg-[#e69f4c]" />
+                <span>Field Campfire / Gear Bench</span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="mt-2 py-2.5 text-xs font-semibold tracking-[0.2em] uppercase bg-[#d6b272] text-[#0d1014] hover:bg-[#e5c589] cursor-pointer"
+            >
+              Close Chart (M)
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+

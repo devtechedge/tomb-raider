@@ -5,6 +5,7 @@ export type GameMode =
   | 'campfire'
   | 'settings'
   | 'relics'
+  | 'map'
   | 'photo'
   | 'gameover';
 
@@ -51,6 +52,9 @@ export interface GameSettings {
   showSpeedrunTimer: boolean;
   muted: boolean;
   masterVolume: number;
+  musicVolume: number;
+  sfxVolume: number;
+  ambienceVolume: number;
   mouseSensitivity: number;
   invertY: boolean;
   aimMode: InputTriggerMode;
@@ -122,6 +126,7 @@ export interface SaveData {
   spentShards: number;
   upgrades: UpgradeLevels;
   bestClearTimeSec: number | null;
+  bestSplits: { zone1: number | null; zone2: number | null; zone3: number | null };
   bestMedal: MasteryMedal;
   hasCompletedOnce: boolean;
   highestZone: ZoneId;
@@ -309,6 +314,17 @@ export interface DestructiblePillarDef {
   broken: boolean;
 }
 
+export interface ShootableShortcutDef {
+  id: string;
+  zone: ZoneId;
+  ropeTarget: Vec3Like;
+  platformRestY: number;
+  platformDroppedY: number;
+  colliderIndex: number;
+  triggered: boolean;
+  label: string;
+}
+
 export interface EnemyHudState {
   name: string;
   hp: number;
@@ -417,6 +433,11 @@ export interface HudSnapshot {
   savePulseId?: number;
   checkpointActive?: boolean;
   contextPrompt?: { text: string; key?: string; id: number } | null;
+  breathPct?: number;
+  damageArc?: { angleRad: number; intensity: number; id: number } | null;
+  threatPips?: { id: string; angleRad: number; kind: 'enemy' | 'sniper' | 'boss' }[];
+  splitDeltaSec?: number | null;
+  shortcutsCut?: number;
   bandages?: number;
   maxBandages?: number;
   bandageProgress?: number;

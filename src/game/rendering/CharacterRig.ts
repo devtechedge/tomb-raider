@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { computeFootIkAdjustment } from '../core/rules';
 import type { TraversalState, WeaponId } from '../types';
 import type { ProceduralTextureSet } from './TextureFactory';
 
@@ -52,6 +53,9 @@ export class CharacterRig {
   private readonly muzzleFlashL: THREE.Mesh;
   private readonly muzzleFlashR: THREE.Mesh;
   private readonly muzzleFlashSG: THREE.Mesh;
+  private readonly stowedBow: THREE.Group;
+  private readonly stowedScattergun: THREE.Group;
+  private readonly stowedPistols: THREE.Mesh[] = [];
   private muzzleTimer = 0;
   private slideKickL = 0;
   private slideKickR = 0;
@@ -607,6 +611,36 @@ export class CharacterRig {
     this.scattergunGroup.visible = false;
     this.rightForearm.add(this.scattergunGroup);
 
+    // Stowed / holstered back mounts (visible when weapon is NOT currently drawn)
+    this.stowedBow = new THREE.Group();
+    const sBowArc = new THREE.Mesh(
+      new THREE.TorusGeometry(0.36, 0.015, 6, 20, Math.PI * 1.12),
+      leatherMat
+    );
+    sBowArc.rotation.set(0.08, 0, Math.PI * 0.44);
+    const sBowString = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.0025, 0.0025, 0.68, 6),
+      new THREE.MeshBasicMaterial({ color: 0xe6d8be })
+    );
+    sBowString.position.set(0, -0.02, 0);
+    const sBowRiser = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.16, 0.03), brassMat);
+    sBowRiser.position.set(0.35, 0, 0);
+    this.stowedBow.add(sBowArc, sBowString, sBowRiser);
+    this.stowedBow.position.set(-0.04, 0.25, 0.155);
+    this.stowedBow.rotation.set(0.06, 0.08, -0.45);
+    this.spine.add(this.stowedBow);
+
+    this.stowedScattergun = new THREE.Group();
+    const sSgBar = new THREE.Mesh(new THREE.CylinderGeometry(0.019, 0.019, 0.56, 8), gunmetalMat);
+    const sSgStk = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.22, 0.055), leatherMat);
+    sSgStk.position.y = -0.32;
+    const sSgBand = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.08, 8), brassMat);
+    sSgBand.position.y = 0.08;
+    this.stowedScattergun.add(sSgBar, sSgStk, sSgBand);
+    this.stowedScattergun.position.set(0.11, 0.26, 0.155);
+    this.stowedScattergun.rotation.set(0.08, 0, 0.54);
+    this.spine.add(this.stowedScattergun);
+
     // Barrel-accurate muzzle flashes (firearms only — never bow)
     const makeFlash = (scale: number) => {
       const mat = new THREE.MeshBasicMaterial({
@@ -660,7 +694,14 @@ export class CharacterRig {
         brassMat
       );
       holsterClip.position.set(side * 0.105, -0.15, -0.01);
-      legGroup.add(holsterStrap, holsterBox, holsterClip);
+      const stowedGrip = new THREE.Mesh(
+        new THREE.BoxGeometry(0.024, 0.075, 0.038),
+        gunmetalMat
+      );
+      stowedGrip.position.set(side * 0.09, -0.105, 0.02);
+      stowedGrip.rotation.x = 0.35;
+      this.stowedPistols.push(stowedGrip);
+      legGroup.add(holsterStrap, holsterBox, holsterClip, stowedGrip);
 
       shinGroup.position.set(0, -0.44, 0);
       legGroup.add(shinGroup);
@@ -698,6 +739,7 @@ export class CharacterRig {
 
     buildLeg(-1, this.leftLeg, this.leftShin);
     buildLeg(1, this.rightLeg, this.rightShin);
+    for (const gp of this.stowedPistols) gp.visible = false;
   }
 
   public getLeftWristWorldPosition(out: THREE.Vector3): THREE.Vector3 {
@@ -730,6 +772,10 @@ export class CharacterRig {
     }
   }
 
+  public getWetness(): number {
+    return this.wetness;
+  }
+
   public setWeaponVisible(weapon: WeaponId): void {
     if (weapon === this.lastWeapon) return;
     this.lastWeapon = weapon;
@@ -737,6 +783,11 @@ export class CharacterRig {
     this.rightPistol.visible = weapon === 'pistols';
     this.bowGroup.visible = weapon === 'bow';
     this.scattergunGroup.visible = weapon === 'scattergun';
+    this.stowedBow.visible = weapon !== 'bow';
+    this.stowedScattergun.visible = weapon !== 'scattergun';
+    for (const gp of this.stowedPistols) {
+      gp.visible = weapon !== 'pistols';
+    }
   }
 
   public update(
@@ -758,6 +809,9 @@ export class CharacterRig {
       windX?: number;
       windZ?: number;
       bandaging?: boolean;
+      leftFootHitY?: number | null;
+      rightFootHitY?: number | null;
+      baseGroundY?: number;
     }
   ): void {
     this.setWeaponVisible(weapon);
@@ -1014,10 +1068,14 @@ export class CharacterRig {
       lForeX = -1.15 + wrapPulse;
       rForeX = -1.12 - wrapPulse;
     } else if (options?.reloading && state !== 'dead') {
-      rArmX = -0.65;
-      rForeX = -0.85;
-      lArmX = -0.68;
-      lForeX = -0.75;
+      // Magazine-well dip & cross-body slide rack motion
+      const magDip = Math.sin(time * 12) * 0.14;
+      spineRotX = 0.08;
+      headRotX = 0.2;
+      rArmX = -0.68 + magDip * 0.4;
+      rForeX = -0.88;
+      lArmX = -0.78 - magDip;
+      lForeX = -0.95 + magDip * 0.7;
     } else if (aiming && state !== 'dead') {
       // aim_torso_twist: distribute aim pitch smoothly across spine -> head -> arms
       const pitchClamp = THREE.MathUtils.clamp(aimPitch, -0.78, 0.78);
@@ -1062,23 +1120,55 @@ export class CharacterRig {
       headRotY += THREE.MathUtils.clamp(lookDiff * 0.35, -0.45, 0.45);
     }
 
+    // Analytic Foot IK for stairs/curbs + subtle hip roll & chest breathing
+    let ikPelvisDrop = 0;
+    let ikLeftLeg = 0;
+    let ikRightLeg = 0;
+    let ikLeftShin = 0;
+    let ikRightShin = 0;
+    if (
+      state !== 'dead' &&
+      state !== 'jump' &&
+      state !== 'fall' &&
+      options?.baseGroundY !== undefined &&
+      (options.leftFootHitY !== undefined || options.rightFootHitY !== undefined)
+    ) {
+      const ik = computeFootIkAdjustment(
+        options.baseGroundY,
+        options.leftFootHitY ?? null,
+        options.rightFootHitY ?? null
+      );
+      ikPelvisDrop = ik.pelvisDrop;
+      if (ik.leftOffset > 0.02) {
+        ikLeftLeg = ik.leftOffset * 1.45;
+        ikLeftShin = ik.leftOffset * 1.85;
+      }
+      if (ik.rightOffset > 0.02) {
+        ikRightLeg = ik.rightOffset * 1.45;
+        ikRightShin = ik.rightOffset * 1.85;
+      }
+    }
+    const hipRoll = (state === 'walk' || state === 'jog' || state === 'sprint') ? Math.cos(this.gaitPhase) * 0.035 * blend : 0;
+    const breathScale = 1 + Math.sin(time * 1.95) * (state === 'sprint' ? 0.022 : 0.01);
+
     const dampK = 14;
-    this.pelvis.position.y = THREE.MathUtils.damp(this.pelvis.position.y, pelvisY, dampK, dt);
+    this.pelvis.position.y = THREE.MathUtils.damp(this.pelvis.position.y, pelvisY + ikPelvisDrop, dampK, dt);
     this.pelvis.rotation.y = THREE.MathUtils.damp(this.pelvis.rotation.y, pelvisRotY, dampK, dt);
-    this.pelvis.rotation.z = THREE.MathUtils.damp(this.pelvis.rotation.z, this.bankAngle * 0.6, dampK, dt);
+    this.pelvis.rotation.z = THREE.MathUtils.damp(this.pelvis.rotation.z, this.bankAngle * 0.6 + hipRoll, dampK, dt);
     this.pelvis.rotation.x =
       state === 'backflip'
         ? rootSpinX
         : THREE.MathUtils.damp(this.pelvis.rotation.x, rootSpinX, 12, dt);
+    this.spine.scale.set(breathScale, 1, breathScale);
     this.spine.rotation.x = THREE.MathUtils.damp(this.spine.rotation.x, spineRotX, dampK, dt);
     this.spine.rotation.y = THREE.MathUtils.damp(this.spine.rotation.y, spineRotY, dampK, dt);
-    this.spine.rotation.z = THREE.MathUtils.damp(this.spine.rotation.z, this.bankAngle, dampK, dt);
+    this.spine.rotation.z = THREE.MathUtils.damp(this.spine.rotation.z, this.bankAngle - hipRoll * 0.7, dampK, dt);
     this.head.rotation.x = THREE.MathUtils.damp(this.head.rotation.x, headRotX, dampK, dt);
     this.head.rotation.y = THREE.MathUtils.damp(this.head.rotation.y, headRotY, dampK, dt);
-    this.leftLeg.rotation.x = THREE.MathUtils.damp(this.leftLeg.rotation.x, lLegX, dampK, dt);
-    this.rightLeg.rotation.x = THREE.MathUtils.damp(this.rightLeg.rotation.x, rLegX, dampK, dt);
-    this.leftShin.rotation.x = THREE.MathUtils.damp(this.leftShin.rotation.x, lShinX, dampK, dt);
-    this.rightShin.rotation.x = THREE.MathUtils.damp(this.rightShin.rotation.x, rShinX, dampK, dt);
+    this.leftLeg.rotation.x = THREE.MathUtils.damp(this.leftLeg.rotation.x, lLegX + ikLeftLeg, dampK, dt);
+    this.rightLeg.rotation.x = THREE.MathUtils.damp(this.rightLeg.rotation.x, rLegX + ikRightLeg, dampK, dt);
+    this.leftShin.rotation.x = THREE.MathUtils.damp(this.leftShin.rotation.x, lShinX + ikLeftShin, dampK, dt);
+    this.rightShin.rotation.x = THREE.MathUtils.damp(this.rightShin.rotation.x, rShinX + ikRightShin, dampK, dt);
     this.leftArm.rotation.x = THREE.MathUtils.damp(this.leftArm.rotation.x, lArmX, 18, dt);
     this.rightArm.rotation.x = THREE.MathUtils.damp(this.rightArm.rotation.x, rArmX, 18, dt);
     this.leftForearm.rotation.x = THREE.MathUtils.damp(this.leftForearm.rotation.x, lForeX, 18, dt);

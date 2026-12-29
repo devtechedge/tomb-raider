@@ -6,8 +6,11 @@ import {
   calculateMasteryMedal,
   canAffordUpgrade,
   computeDamage,
+  computeFootIkAdjustment,
   computeStealthFillRate,
   createDefaultSaveData,
+  createSeededRng,
+  formatSplitDelta,
   formatTime,
   getBossPhase,
   getBowDrawMultiplier,
@@ -15,17 +18,21 @@ import {
   getCombatMultipliers,
   getScannerEchoDuration,
   getScannerRange,
+  getZoneEnvConfig,
   getZoneFromZ,
   isBossFinisherReady,
   isCrumblingLedgeSolid,
   isMirrorAligned,
   isSteamVentActive,
+  isValidTextureSize,
   normalizeGraphicsQuality,
   raySphereIntersect,
   reflectDirection,
   resolveCylinderAABB,
   sanitizeCheckpoint,
   sanitizeSaveData,
+  stepCrumblingLedgeState,
+  stepDartTrapState,
   UPGRADE_DEFS,
 } from './rules';
 
@@ -288,3 +295,106 @@ test('graphics quality migrates legacy values and checkpoints sanitize cleanly',
   assert.deepEqual(migrated.checkpoint?.zone3RingsAligned, [true, false, true]);
   assert.equal(sanitizeCheckpoint({ zone: 'zone1', x: Number.NaN, y: 0, z: 0 }), null);
 });
+
+test('seeded PRNG produces deterministic normalized values and PMREM configs differ per zone', () => {
+  const r1 = createSeededRng(20261229);
+  const r2 = createSeededRng(20261229);
+  for (let i = 0; i < 6; i++) {
+    const a = r1();
+    const b = r2();
+    assert.equal(a, b);
+    assert.ok(a >= 0 && a < 1);
+  }
+  const z1 = getZoneEnvConfig('zone1');
+  const z2 = getZoneEnvConfig('zone2');
+  const z3 = getZoneEnvConfig('zone3');
+  assert.notEqual(z1.zenith, z2.zenith);
+  assert.notEqual(z2.horizon, z3.horizon);
+  assert.ok(z1.environmentIntensity > z2.environmentIntensity);
+});
+
+test('Foot IK clamping, split delta formatting, and texture size guard behave safely', () => {
+  const ikFlat = computeFootIkAdjustment(0, 0, 0);
+  assert.equal(ikFlat.pelvisDrop, 0);
+  assert.equal(ikFlat.leftOffset, 0);
+  assert.equal(ikFlat.rightOffset, 0);
+
+  const ikStep = computeFootIkAdjustment(1.0, 1.24, 0.72, 0.34);
+  assert.ok(ikStep.pelvisDrop < 0 && ikStep.pelvisDrop >= -0.34);
+  assert.ok(ikStep.leftOffset > ikStep.rightOffset);
+
+  const ikExtreme = computeFootIkAdjustment(0, 5.0, -5.0, 0.34);
+  assert.ok(Math.abs(ikExtreme.pelvisDrop) <= 0.34);
+
+  assert.equal(formatSplitDelta(-4.2), '-04.2s');
+  assert.equal(formatSplitDelta(1.8), '+01.8s');
+  assert.equal(formatSplitDelta(-65.5), '-1:05.5');
+  assert.equal(formatSplitDelta(null), '');
+
+  assert.equal(isValidTextureSize(512), true);
+  assert.equal(isValidTextureSize(1024), true);
+  assert.equal(isValidTextureSize(32), false);
+  assert.equal(isValidTextureSize(4096), false);
+  assert.equal(isValidTextureSize(256.5), false);
+});
+
+test('HazardSystem crumbling ledge and dart trap state machines transition deterministically', () => {
+  const s1 = stepCrumblingLedgeState('solid', 0, false, 0.016);
+  assert.equal(s1.state, 'solid');
+  const s2 = stepCrumblingLedgeState('solid', 0, true, 0.016);
+  assert.equal(s2.state, 'shaking');
+  assert.equal(s2.justShook, true);
+  const s3 = stepCrumblingLedgeState('shaking', 0.1, false, 0.2);
+  assert.equal(s3.state, 'fallen');
+  assert.equal(s3.justFell, true);
+
+  const d1 = stepDartTrapState('armed', 0, false, 0.016);
+  assert.equal(d1.state, 'armed');
+  const d2 = stepDartTrapState('armed', 0, true, 0.016);
+  assert.equal(d2.state, 'telegraph');
+  const d3 = stepDartTrapState('telegraph', 0.05, false, 0.1);
+  assert.equal(d3.state, 'firing');
+  assert.equal(d3.didFire, true);
+  const d4 = stepDartTrapState('firing', 0.05, false, 0.1);
+  assert.equal(d4.state, 'cooldown');
+  const d5 = stepDartTrapState('cooldown', 0.05, false, 0.1);
+  assert.equal(d5.state, 'armed');
+});
+
+test('v2 to v3 save migration populates split audio sliders and personal-best splits while preserving relics', () => {
+  const legacyV2 = {
+    version: 2,
+    discoveredRelics: ['relic_sun_tablet', 'relic_cistern_urn'],
+    collectedShards: ['shard_1', 'shard_2'],
+    spentShards: 1,
+    hasCompletedOnce: true,
+    bestClearTimeSec: 280.4,
+    settings: {
+      masterVolume: 0.6,
+      combatDifficulty: 'raider',
+      puzzleDifficulty: 'guided',
+      graphicsQuality: 'high',
+    },
+  };
+  const v3 = sanitizeSaveData(legacyV2);
+  assert.equal(v3.version, 3);
+  assert.deepEqual(v3.discoveredRelics, ['relic_sun_tablet', 'relic_cistern_urn']);
+  assert.equal(v3.settings.masterVolume, 0.6);
+  assert.equal(v3.settings.musicVolume, 0.75);
+  assert.equal(v3.settings.sfxVolume, 0.85);
+  assert.equal(v3.settings.ambienceVolume, 0.7);
+  assert.deepEqual(v3.bestSplits, { zone1: null, zone2: null, zone3: null });
+
+  const withSplits = sanitizeSaveData({
+    version: 3,
+    bestSplits: { zone1: 42.5, zone2: -10, zone3: 185.2 },
+    settings: { musicVolume: 1.5, sfxVolume: -0.4, ambienceVolume: 0.35 },
+  });
+  assert.equal(withSplits.bestSplits.zone1, 42.5);
+  assert.equal(withSplits.bestSplits.zone2, null);
+  assert.equal(withSplits.bestSplits.zone3, 185.2);
+  assert.equal(withSplits.settings.musicVolume, 1);
+  assert.equal(withSplits.settings.sfxVolume, 0);
+  assert.equal(withSplits.settings.ambienceVolume, 0.35);
+});
+

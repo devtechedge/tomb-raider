@@ -133,8 +133,17 @@ export class PostFXPipeline {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly isSoftwareGl: boolean;
   private composer: EffectComposer | null = null;
+  private renderPass: RenderPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private gradePass: ShaderPass | null = null;
+  private outputPass: OutputPass | null = null;
+  private qualityMode: GraphicsQuality = 'auto';
+  private basePixelRatio = 1;
+  private activePixelRatio = 1;
+  private frameTimeSum = 0;
+  private frameCount = 0;
+  private lastWidth = 1;
+  private lastHeight = 1;
 
   constructor(
     renderer: THREE.WebGLRenderer,
@@ -148,22 +157,36 @@ export class PostFXPipeline {
     this.scene = scene;
     this.camera = camera;
     this.isSoftwareGl = isSoftwareGl;
+    this.lastWidth = Math.max(1, width);
+    this.lastHeight = Math.max(1, height);
 
     if (!isSoftwareGl) {
       this.composer = new EffectComposer(renderer);
-      const renderPass = new RenderPass(scene, camera);
+      this.renderPass = new RenderPass(scene, camera);
+      this.gradePass = new ShaderPass(PostGradeShader);
+      this.outputPass = new OutputPass();
+      this.composer.addPass(this.renderPass);
+      this.composer.addPass(this.gradePass);
+      this.composer.addPass(this.outputPass);
+    }
+  }
+
+  private rebuildComposerPasses(bloomEnabled: boolean, bloomStrength: number): void {
+    if (!this.composer || !this.renderPass || !this.gradePass || !this.outputPass) return;
+    if (bloomEnabled && !this.bloomPass) {
       this.bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(Math.max(1, width >> 1), Math.max(1, height >> 1)),
-        0.18,
+        new THREE.Vector2(Math.max(1, this.lastWidth >> 1), Math.max(1, this.lastHeight >> 1)),
+        bloomStrength,
         0.45,
         0.92
       );
-      this.gradePass = new ShaderPass(PostGradeShader);
-      const outputPass = new OutputPass();
-      this.composer.addPass(renderPass);
-      this.composer.addPass(this.bloomPass);
-      this.composer.addPass(this.gradePass);
-      this.composer.addPass(outputPass);
+      this.composer.passes = [this.renderPass, this.bloomPass, this.gradePass, this.outputPass];
+    } else if (!bloomEnabled && this.bloomPass) {
+      this.bloomPass.dispose();
+      this.bloomPass = null;
+      this.composer.passes = [this.renderPass, this.gradePass, this.outputPass];
+    } else if (this.bloomPass) {
+      this.bloomPass.strength = bloomStrength;
     }
   }
 
@@ -171,7 +194,12 @@ export class PostFXPipeline {
     quality: GraphicsQuality,
     sunLight?: THREE.DirectionalLight
   ): ResolvedQuality {
+    this.qualityMode = quality;
     const resolved = resolveGraphicsTier(quality, this.isSoftwareGl);
+    this.basePixelRatio = resolved.pixelRatio;
+    this.activePixelRatio = resolved.pixelRatio;
+    this.frameTimeSum = 0;
+    this.frameCount = 0;
     this.renderer.setPixelRatio(resolved.pixelRatio);
     this.renderer.shadowMap.enabled = resolved.shadows;
     if (sunLight) {
@@ -182,22 +210,47 @@ export class PostFXPipeline {
         sunLight.shadow.map = null;
       }
     }
-    if (this.bloomPass) {
-      this.bloomPass.enabled = resolved.bloomEnabled;
-      this.bloomPass.strength = resolved.tier === 'high' ? 0.18 : 0.12;
-    }
+    this.rebuildComposerPasses(resolved.bloomEnabled, resolved.tier === 'high' ? 0.18 : 0.12);
     if (this.composer) {
       this.composer.setPixelRatio(resolved.pixelRatio);
     }
     return resolved;
   }
 
+  /**
+   * Rolling 60-frame governor for auto quality: steps pixelRatio smoothly down when
+   * average frame exceeds 24ms and recovers below 15ms (never below 0.75).
+   */
+  public recordFrameMs(frameMs: number): void {
+    if (this.isSoftwareGl || this.qualityMode !== 'auto' || !Number.isFinite(frameMs)) return;
+    if (frameMs > 120) return; // Ignore tab-switch spikes
+    this.frameTimeSum += frameMs;
+    this.frameCount++;
+    if (this.frameCount < 60) return;
+    const avg = this.frameTimeSum / this.frameCount;
+    this.frameTimeSum = 0;
+    this.frameCount = 0;
+    let next = this.activePixelRatio;
+    if (avg > 24 && next > 0.75) {
+      next = Math.max(0.75, next - 0.15);
+    } else if (avg < 15 && next < this.basePixelRatio) {
+      next = Math.min(this.basePixelRatio, next + 0.1);
+    }
+    if (Math.abs(next - this.activePixelRatio) > 0.01) {
+      this.activePixelRatio = next;
+      this.renderer.setPixelRatio(next);
+      this.composer?.setPixelRatio(next);
+    }
+  }
+
   public resize(width: number, height: number): void {
+    this.lastWidth = Math.max(1, width);
+    this.lastHeight = Math.max(1, height);
     if (this.composer) {
-      this.composer.setSize(width, height);
+      this.composer.setSize(this.lastWidth, this.lastHeight);
     }
     if (this.bloomPass) {
-      this.bloomPass.resolution.set(Math.max(1, width >> 1), Math.max(1, height >> 1));
+      this.bloomPass.resolution.set(Math.max(1, this.lastWidth >> 1), Math.max(1, this.lastHeight >> 1));
     }
   }
 

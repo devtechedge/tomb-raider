@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { WorldRefs } from '../rendering/WorldBuilder';
 import type { ZoneId } from '../types';
-import { WIND_DIR } from './rules';
+import { getZoneEnvConfig, WIND_DIR } from './rules';
 
 const _zone1Bg = new THREE.Color(0xe4c39a);
 const _zone2Bg = new THREE.Color(0x162636);
@@ -87,12 +87,31 @@ export class AtmosphereDirector {
       cameraYaw: number;
       playerPos: THREE.Vector3;
       world: WorldRefs;
+      envMaps?: Record<ZoneId, THREE.WebGLRenderTarget> | null;
     }
   ): void {
-    const { zone, darkness, underwater, scene, renderer, camera, cameraYaw, playerPos, world } =
+    const { zone, darkness, underwater, scene, renderer, camera, cameraYaw, playerPos, world, envMaps } =
       params;
     const skyU = world.skyMat.uniforms;
     const lerpAmt = Math.min(1, dt * 1.8);
+
+    // Swap baked per-zone PMREM reflection map and blend intensity smoothly
+    if (envMaps && envMaps[zone]) {
+      const targetTex = envMaps[zone].texture;
+      if (scene.environment !== targetTex) {
+        scene.environment = targetTex;
+      }
+    }
+    const envCfg = getZoneEnvConfig(zone);
+    const targetEnvInt = darkness ? envCfg.environmentIntensity * 0.42 : underwater ? envCfg.environmentIntensity * 0.72 : envCfg.environmentIntensity;
+    if ('environmentIntensity' in scene) {
+      scene.environmentIntensity = THREE.MathUtils.damp(
+        scene.environmentIntensity ?? 1,
+        targetEnvInt,
+        2.2,
+        dt
+      );
+    }
 
     if (zone === 'zone1') {
       _targetBg.copy(darkness ? _zone3Bg : _zone1Bg);

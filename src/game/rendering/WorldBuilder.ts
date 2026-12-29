@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CHRONICLE_RELICS, ORRERY_SHARDS } from '../core/rules';
+import { CHRONICLE_RELICS, createSeededRng, ORRERY_SHARDS } from '../core/rules';
 import type { PhysicsWorld } from '../core/Physics';
 import type {
   AABB,
@@ -13,11 +13,13 @@ import type {
   MirrorContraption,
   PendulumTrapDef,
   PressurePlate,
+  ShootableShortcutDef,
   SteamVentDef,
   SurfaceType,
   ZoneId,
 } from '../types';
 import { scaleBoxUVs, type ProceduralTextureSet } from './TextureFactory';
+import { applyWorldMacroVariation } from './world/WorldMaterials';
 
 export interface WorldRefs {
   group: THREE.Group;
@@ -76,6 +78,8 @@ export interface WorldRefs {
   ambientLanterns: THREE.Group[];
   underfloorGears: THREE.Mesh[];
   sentinelTethers: THREE.Mesh[];
+  shortcuts: ShootableShortcutDef[];
+  shortcutMeshes: Map<string, { platform: THREE.Mesh; rope: THREE.Mesh; knot: THREE.Mesh }>;
   scannableMeshes: { id: string; obj: THREE.Object3D; baseEmissive: number }[];
   dispose: () => void;
 }
@@ -1105,57 +1109,84 @@ export function buildWorld(
   const sky = createSkyDome();
   group.add(sky.mesh);
 
-  // Core shared PBR materials
-  const basaltMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.basalt.map,
-    normalMap: textures.basalt.normalMap,
-    roughnessMap: textures.basalt.roughnessMap,
-    normalScale: new THREE.Vector2(1.25, 1.25),
-    roughness: 0.94,
-    metalness: 0.04,
-  });
-  const sandstoneMat = new THREE.MeshStandardMaterial({
-    color: 0xdab88f,
-    map: textures.sandstone.map,
-    normalMap: textures.sandstone.normalMap,
-    roughnessMap: textures.sandstone.roughnessMap,
-    normalScale: new THREE.Vector2(1.25, 1.25),
-    roughness: 0.94,
-    metalness: 0.01,
-  });
-  const travertineMat = new THREE.MeshStandardMaterial({
-    color: 0xddd0bc,
-    map: textures.travertine.map,
-    normalMap: textures.travertine.normalMap,
-    roughnessMap: textures.travertine.roughnessMap,
-    normalScale: new THREE.Vector2(1.25, 1.25),
-    roughness: 0.78,
-    metalness: 0.04,
-  });
-  const flutedMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.flutedStone.map,
-    normalMap: textures.flutedStone.normalMap,
-    roughnessMap: textures.flutedStone.roughnessMap,
-    normalScale: new THREE.Vector2(1.3, 1.3),
-    roughness: 0.76,
-    metalness: 0.04,
-  });
-  const mossyMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.mossyStone.map,
-    normalMap: textures.mossyStone.normalMap,
-    roughnessMap: textures.mossyStone.roughnessMap,
-    normalScale: new THREE.Vector2(1.2, 1.2),
-    roughness: 0.78,
-    metalness: 0.05,
-  });
+  // Core shared PBR materials (height-derived cavity AO + world-space macro-variation shader)
+  const basaltMat = applyWorldMacroVariation(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.basalt.map,
+      normalMap: textures.basalt.normalMap,
+      roughnessMap: textures.basalt.roughnessMap,
+      aoMap: textures.basalt.aoMap,
+      aoMapIntensity: 0.78,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughness: 0.94,
+      metalness: 0.04,
+    }),
+    { variantKey: 'basalt', driftStrength: 0.16, dustStrength: 0.08, wetZone2: true }
+  );
+  const sandstoneMat = applyWorldMacroVariation(
+    new THREE.MeshStandardMaterial({
+      color: 0xdab88f,
+      map: textures.sandstone.map,
+      normalMap: textures.sandstone.normalMap,
+      roughnessMap: textures.sandstone.roughnessMap,
+      aoMap: textures.sandstone.aoMap,
+      aoMapIntensity: 0.68,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughness: 0.94,
+      metalness: 0.01,
+    }),
+    { variantKey: 'sandstone', driftStrength: 0.18, dustStrength: 0.14 }
+  );
+  const travertineMat = applyWorldMacroVariation(
+    new THREE.MeshStandardMaterial({
+      color: 0xddd0bc,
+      map: textures.travertine.map,
+      normalMap: textures.travertine.normalMap,
+      roughnessMap: textures.travertine.roughnessMap,
+      aoMap: textures.travertine.aoMap,
+      aoMapIntensity: 0.76,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughness: 0.78,
+      metalness: 0.04,
+    }),
+    { variantKey: 'travertine', driftStrength: 0.16, dustStrength: 0.15, wetZone2: true }
+  );
+  const flutedMat = applyWorldMacroVariation(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.flutedStone.map,
+      normalMap: textures.flutedStone.normalMap,
+      roughnessMap: textures.flutedStone.roughnessMap,
+      aoMap: textures.flutedStone.aoMap,
+      aoMapIntensity: 0.82,
+      normalScale: new THREE.Vector2(1.3, 1.3),
+      roughness: 0.76,
+      metalness: 0.04,
+    }),
+    { variantKey: 'fluted', driftStrength: 0.14, dustStrength: 0.12, wetZone2: true }
+  );
+  const mossyMat = applyWorldMacroVariation(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.mossyStone.map,
+      normalMap: textures.mossyStone.normalMap,
+      roughnessMap: textures.mossyStone.roughnessMap,
+      aoMap: textures.mossyStone.aoMap,
+      aoMapIntensity: 0.78,
+      normalScale: new THREE.Vector2(1.2, 1.2),
+      roughness: 0.78,
+      metalness: 0.05,
+    }),
+    { variantKey: 'mossy', driftStrength: 0.16, dustStrength: 0.04, wetZone2: true }
+  );
   const verdigrisMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.verdigrisBronze.map,
     normalMap: textures.verdigrisBronze.normalMap,
     roughnessMap: textures.verdigrisBronze.roughnessMap,
+    aoMap: textures.verdigrisBronze.aoMap,
+    aoMapIntensity: 0.72,
     normalScale: new THREE.Vector2(1.25, 1.25),
     roughness: 0.62,
     metalness: 0.76,
@@ -1165,6 +1196,8 @@ export function buildWorld(
     map: textures.polishedBrass.map,
     normalMap: textures.polishedBrass.normalMap,
     roughnessMap: textures.polishedBrass.roughnessMap,
+    aoMap: textures.polishedBrass.aoMap,
+    aoMapIntensity: 0.58,
     normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: 0.24,
     metalness: 0.94,
@@ -1174,6 +1207,8 @@ export function buildWorld(
     map: textures.timber.map,
     normalMap: textures.timber.normalMap,
     roughnessMap: textures.timber.roughnessMap,
+    aoMap: textures.timber.aoMap,
+    aoMapIntensity: 0.72,
     normalScale: new THREE.Vector2(1.2, 1.2),
     roughness: 0.88,
     metalness: 0.02,
@@ -2205,6 +2240,21 @@ export function buildWorld(
   addBox(group, physics, 5, 28, 60, 25, 10, -134, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
   addBox(group, physics, 54, 28, 5, 0, 10, -163, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
 
+  // Bespoke high-contrast Celestial Astrolabe Dial floor mosaic beneath the Sentinel
+  const dialMat = new THREE.MeshStandardMaterial({
+    map: textures.astrolabeDial,
+    roughness: 0.42,
+    metalness: 0.68,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+  const dialDisc = new THREE.Mesh(new THREE.CircleGeometry(15.2, 48), dialMat);
+  dialDisc.rotation.x = -Math.PI / 2;
+  dialDisc.position.set(0, -1.97, -134);
+  dialDisc.receiveShadow = true;
+  group.add(dialDisc);
+
   // Four fluted stone cover pillars with bronze capitals (destructible by Sentinel shield-ram charge!)
   const pillarCoords = [
     [-9.5, -124],
@@ -2545,13 +2595,77 @@ export function buildWorld(
     scannableMeshes.push({ id: s.id, obj: sm, baseEmissive: 0.8 });
   }
 
-  // Drifting golden dust & pollen motes across all 3 zones
+  // Shootable rope/pulley shortcuts in Zone 1 & Zone 2 (hit with Bow/Kestrel-9 to drop stepping stones)
+  const shortcuts: ShootableShortcutDef[] = [];
+  const shortcutMeshes = new Map<string, { platform: THREE.Mesh; rope: THREE.Mesh; knot: THREE.Mesh }>();
+  const shortcutSpecs: {
+    id: string;
+    zone: ZoneId;
+    x: number;
+    z: number;
+    restY: number;
+    droppedY: number;
+    label: string;
+  }[] = [
+    {
+      id: 'shortcut_z1_ledge',
+      zone: 'zone1',
+      x: 9.8,
+      z: -21.5,
+      restY: 4.2,
+      droppedY: 0.75,
+      label: 'Zone 1 Ledge Counterweight',
+    },
+    {
+      id: 'shortcut_z2_gallery',
+      zone: 'zone2',
+      x: -11.8,
+      z: -70.5,
+      restY: 2.9,
+      droppedY: -1.15,
+      label: 'Cistern Alcove Shortcut',
+    },
+  ];
+  const knotMat = new THREE.MeshStandardMaterial({
+    color: 0xf4c052,
+    emissive: 0xd99b38,
+    emissiveIntensity: 0.55,
+    roughness: 0.55,
+    metalness: 0.1,
+  });
+  const ropeMat = new THREE.MeshStandardMaterial({ color: 0xb8935c, roughness: 0.92 });
+  for (const sc of shortcutSpecs) {
+    const colIdx = physics.colliders.length;
+    const plat = addBox(group, physics, 2.8, 0.45, 2.8, sc.x, sc.restY, sc.z, travertineMat, 'sandstone', {
+      tileMeters: 2.2,
+    });
+    const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 4.6, 8), ropeMat);
+    rope.position.set(sc.x, sc.restY + 2.4, sc.z);
+    group.add(rope);
+    const knot = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), knotMat);
+    knot.position.set(sc.x, sc.restY + 1.55, sc.z);
+    group.add(knot);
+    shortcuts.push({
+      id: sc.id,
+      zone: sc.zone,
+      ropeTarget: { x: sc.x, y: sc.restY + 1.55, z: sc.z },
+      platformRestY: sc.restY,
+      platformDroppedY: sc.droppedY,
+      colliderIndex: colIdx,
+      triggered: false,
+      label: sc.label,
+    });
+    shortcutMeshes.set(sc.id, { platform: plat, rope, knot });
+  }
+
+  // Drifting golden dust & pollen motes across all 3 zones (deterministic seeded PRNG)
+  const seededRng = createSeededRng(20261229);
   const moteCount = isSoftwareGl ? 130 : 320;
   const motePositions = new Float32Array(moteCount * 3);
   for (let i = 0; i < moteCount; i++) {
-    motePositions[i * 3] = (Math.random() - 0.5) * 34;
-    motePositions[i * 3 + 1] = Math.random() * 14 - 1.5;
-    motePositions[i * 3 + 2] = 6 - Math.random() * 164;
+    motePositions[i * 3] = (seededRng() - 0.5) * 34;
+    motePositions[i * 3 + 1] = seededRng() * 14 - 1.5;
+    motePositions[i * 3 + 2] = 6 - seededRng() * 164;
   }
   const moteGeo = new THREE.BufferGeometry();
   moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
@@ -2656,6 +2770,8 @@ export function buildWorld(
     ambientLanterns,
     underfloorGears,
     sentinelTethers,
+    shortcuts,
+    shortcutMeshes,
     scannableMeshes,
     dispose,
   };

@@ -4,6 +4,7 @@ export interface PBRMaterialMaps {
   map: THREE.CanvasTexture;
   normalMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
+  aoMap?: THREE.CanvasTexture;
 }
 
 export interface ProceduralTextureSet {
@@ -22,6 +23,7 @@ export interface ProceduralTextureSet {
   linen: PBRMaterialMaps;
   leather: PBRMaterialMaps;
   inscriptions: THREE.CanvasTexture;
+  astrolabeDial: THREE.CanvasTexture;
   waterNormal: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   sparkSprite: THREE.CanvasTexture;
@@ -156,6 +158,46 @@ function createNormalFromHeight(height: Float32Array, size: number, strength: nu
   return canvas;
 }
 
+/**
+ * Generates a tileable cavity Ambient Occlusion map from the height field by comparing
+ * each texel against a small neighborhood mean so crevices, mortar joints, and flutes darken.
+ */
+function createAoFromHeight(height: Float32Array, size: number, strength = 1.65): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const data = img.data;
+  const step = Math.max(1, Math.floor(size / 128));
+
+  for (let y = 0; y < size; y++) {
+    const ym = (y - step + size) % size;
+    const yp = (y + step) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - step + size) % size;
+      const xp = (x + step) % size;
+      const h = height[y * size + x];
+      const avg =
+        (height[y * size + xm] +
+          height[y * size + xp] +
+          height[ym * size + x] +
+          height[yp * size + x]) *
+        0.25;
+      const cavity = Math.max(0, avg - h);
+      const ao = Math.max(0.28, Math.min(1.0, 1.0 - cavity * strength));
+      const v = Math.round(ao * 255);
+      const idx = (y * size + x) * 4;
+      data[idx] = v;
+      data[idx + 1] = v;
+      data[idx + 2] = v;
+      data[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
 function configureTexture(
   canvas: HTMLCanvasElement,
   isColor: boolean,
@@ -228,10 +270,12 @@ function buildBasaltSet(size: number, maxAniso: number): PBRMaterialMaps {
   cCtx.putImageData(cImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
   const nCan = createNormalFromHeight(heights, size, 4.4);
+  const aoCan = createAoFromHeight(heights, size, 1.8);
   return {
     map: configureTexture(cCan, true, 1, 1, maxAniso),
     normalMap: configureTexture(nCan, false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+    aoMap: configureTexture(aoCan, false, 1, 1, maxAniso),
   };
 }
 
@@ -284,10 +328,12 @@ function buildSandstoneSet(size: number, maxAniso: number): PBRMaterialMaps {
   cCtx.putImageData(cImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
   const nCan = createNormalFromHeight(heights, size, 3.2);
+  const aoCan = createAoFromHeight(heights, size, 1.25);
   return {
     map: configureTexture(cCan, true, 1, 1, maxAniso),
     normalMap: configureTexture(nCan, false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+    aoMap: configureTexture(aoCan, false, 1, 1, maxAniso),
   };
 }
 
@@ -363,10 +409,12 @@ function buildAshlarTravertineSet(size: number, maxAniso: number, fluted = false
   cCtx.putImageData(cImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
   const nCan = createNormalFromHeight(heights, size, fluted ? 5.2 : 4.1);
+  const aoCan = createAoFromHeight(heights, size, fluted ? 2.1 : 1.75);
   return {
     map: configureTexture(cCan, true, 1, 1, maxAniso),
     normalMap: configureTexture(nCan, false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+    aoMap: configureTexture(aoCan, false, 1, 1, maxAniso),
   };
 }
 
@@ -422,6 +470,7 @@ function buildMossyStoneSet(size: number, maxAniso: number): PBRMaterialMaps {
     map: configureTexture(cCan, true, 1, 1, maxAniso),
     normalMap: configureTexture(createNormalFromHeight(heights, size, 4.0), false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+    aoMap: configureTexture(createAoFromHeight(heights, size, 1.7), false, 1, 1, maxAniso),
   };
 }
 
@@ -487,6 +536,7 @@ function buildBronzeSet(size: number, seed: number, verdigrisAmount: number, max
     map: configureTexture(cCan, true, 1, 1, maxAniso),
     normalMap: configureTexture(createNormalFromHeight(heights, size, 3.6), false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+    aoMap: configureTexture(createAoFromHeight(heights, size, 1.9), false, 1, 1, maxAniso),
   };
 }
 
@@ -535,6 +585,7 @@ function buildTimberSet(size: number, maxAniso: number): PBRMaterialMaps {
     map: configureTexture(cCan, true, 1, 1, maxAniso),
     normalMap: configureTexture(createNormalFromHeight(heights, size, 3.4), false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
+    aoMap: configureTexture(createAoFromHeight(heights, size, 1.6), false, 1, 1, maxAniso),
   };
 }
 
@@ -680,6 +731,77 @@ function buildInscriptionTexture(maxAniso: number): THREE.CanvasTexture {
   return configureTexture(canvas, true, 1, 1, maxAniso);
 }
 
+function buildAstrolabeDialTexture(maxAniso: number): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const cx = size / 2;
+  const cy = size / 2;
+
+  // Obsidian stone radial base
+  const bg = ctx.createRadialGradient(cx, cy, 12, cx, cy, size * 0.52);
+  bg.addColorStop(0, '#2a2018');
+  bg.addColorStop(0.55, '#191410');
+  bg.addColorStop(1, '#0e0b09');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle verdigris patina blotches
+  for (let i = 0; i < 42; i++) {
+    const a = hash2d(i, 3, 77) * Math.PI * 2;
+    const rad = 40 + hash2d(i, 7, 77) * 200;
+    const r = 8 + hash2d(i, 11, 77) * 28;
+    ctx.fillStyle = 'rgba(54, 120, 108, 0.08)';
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Concentric brass meridian & zodiac rings
+  const ringRadii = [238, 224, 192, 180, 140, 102, 58];
+  ringRadii.forEach((r, idx) => {
+    ctx.strokeStyle = idx % 2 === 0 ? '#d6b272' : '#7b623b';
+    ctx.lineWidth = idx === 0 || idx === 2 ? 3.5 : 1.8;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.stroke();
+  });
+
+  // 72 degree ticks + 12 zodiac radial spokes
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
+    const major = i % 6 === 0;
+    ctx.strokeStyle = major ? '#f0cf88' : 'rgba(214, 178, 114, 0.55)';
+    ctx.lineWidth = major ? 2.6 : 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * (major ? 180 : 210), cy + Math.sin(a) * (major ? 180 : 210));
+    ctx.lineTo(cx + Math.cos(a) * 238, cy + Math.sin(a) * 238);
+    ctx.stroke();
+    if (major) {
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * 58, cy + Math.sin(a) * 58);
+      ctx.lineTo(cx + Math.cos(a) * 140, cy + Math.sin(a) * 140);
+      ctx.stroke();
+    }
+  }
+
+  // Central inlaid 12-point solar compass star
+  ctx.fillStyle = '#d6b272';
+  ctx.beginPath();
+  for (let i = 0; i < 24; i++) {
+    const a = (i / 24) * Math.PI * 2;
+    const rad = i % 2 === 0 ? 52 : 20;
+    if (i === 0) ctx.moveTo(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad);
+    else ctx.lineTo(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  return configureTexture(canvas, true, 1, 1, maxAniso);
+}
+
 function buildSoftSprite(inner: string, mid: string): THREE.CanvasTexture {
   const size = 64;
   const canvas = document.createElement('canvas');
@@ -721,6 +843,7 @@ export function createProceduralTextureSet(
   const fabric = ripstop;
   const leather = buildWeaveSet(size, [96, 62, 38], 0.56, maxAniso, 'plain');
   const inscriptions = buildInscriptionTexture(maxAniso);
+  const astrolabeDial = buildAstrolabeDialTexture(maxAniso);
   const waterNormal = buildWaterNormal(size, maxAniso);
   const contactShadow = buildSoftSprite('rgba(6,7,10,0.72)', 'rgba(6,7,10,0.28)');
   const sparkSprite = buildSoftSprite('rgba(255,250,232,1)', 'rgba(245,198,120,0.78)');
@@ -728,8 +851,8 @@ export function createProceduralTextureSet(
 
   const dispose = () => {
     const seen = new Set<THREE.Texture>();
-    const safeDispose = (t: THREE.Texture) => {
-      if (!seen.has(t)) {
+    const safeDispose = (t?: THREE.Texture) => {
+      if (t && !seen.has(t)) {
         seen.add(t);
         t.dispose();
       }
@@ -754,8 +877,10 @@ export function createProceduralTextureSet(
       safeDispose(s.map);
       safeDispose(s.normalMap);
       safeDispose(s.roughnessMap);
+      safeDispose(s.aoMap);
     }
     safeDispose(inscriptions);
+    safeDispose(astrolabeDial);
     safeDispose(waterNormal);
     safeDispose(contactShadow);
     safeDispose(sparkSprite);
@@ -778,6 +903,7 @@ export function createProceduralTextureSet(
     linen,
     leather,
     inscriptions,
+    astrolabeDial,
     waterNormal,
     contactShadow,
     sparkSprite,

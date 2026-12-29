@@ -6,9 +6,11 @@ import { buildWorld, type WorldRefs } from '../rendering/WorldBuilder';
 import { loadSaveData, persistCheckpoint, persistSaveData } from '../storage/Persistence';
 import { CombatSystem } from '../systems/CombatSystem';
 import { EnemyManager } from '../systems/EnemyAI';
+import { HazardSystem } from '../systems/HazardSystem';
 import { PuzzleSystem } from '../systems/PuzzleSystem';
 import { ScannerSystem } from '../systems/ScannerSystem';
 import { TraversalSystem } from '../systems/TraversalSystem';
+import { VfxManager } from '../systems/VfxManager';
 import type {
   CheckpointState,
   GameMode,
@@ -38,10 +40,11 @@ import {
   FIXED_DT,
   getCombatMultipliers,
   getUpgradeCost,
+  getZoneEnvConfig,
   getZoneFromZ,
-  isSteamVentActive,
   medalRank,
   ORRERY_SHARDS,
+  raySphereIntersect,
   TOTAL_RELICS,
   TOTAL_SHARDS,
   WIND_DIR,
@@ -77,11 +80,16 @@ const TETHER_ORIGINS: [number, number, number][] = [
   [0, 10.5, -144],
 ];
 
-interface AmmoPickup {
-  mesh: THREE.Mesh;
-  weapon: WeaponId;
-  amount: number;
-  position: THREE.Vector3;
+export interface ZoneMapSnapshot {
+  zone: ZoneId;
+  playerX: number;
+  playerZ: number;
+  playerYaw: number;
+  campfires: { id: string; x: number; z: number; zone: ZoneId }[];
+  relics: { id: string; x: number; z: number; zone: ZoneId; discovered: boolean }[];
+  shards: { id: string; x: number; z: number; zone: ZoneId; collected: boolean }[];
+  shortcutsCut: number;
+  shortcutsTotal: number;
 }
 
 /**
@@ -114,8 +122,10 @@ export class GameEngine {
   private readonly atmosphere: AtmosphereDirector;
   private readonly postFx: PostFXPipeline;
   private readonly particles: ParticlePool;
+  private readonly vfx: VfxManager;
+  private readonly hazards = new HazardSystem();
   private readonly input: InputController;
-  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private envMaps: Record<ZoneId, THREE.WebGLRenderTarget> | null = null;
 
   // 60 FPS RAF projection callback (bypasses ~13 Hz React HUD throttle)
   private onProjectionFrame: ((frame: ProjectionFrame) => void) | null = null;
@@ -131,51 +141,6 @@ export class GameEngine {
   private campfireBearingAccum = 1;
   private cachedCampfireBearing: number | null = null;
 
-  // Active boss shockwaves & ceiling debris telegraphs
-  private readonly shockwaveGeo = new THREE.TorusGeometry(1, 0.14, 8, 36);
-  private readonly debrisRingGeo = new THREE.RingGeometry(0.45, 2.35, 24);
-  private readonly shockwaves: {
-    mesh: THREE.Mesh;
-    pos: THREE.Vector3;
-    radius: number;
-    maxRadius: number;
-    damage: number;
-    hitPlayer: boolean;
-  }[] = [];
-  private readonly fallingDebris: {
-    mesh: THREE.Mesh;
-    zone: ZoneId;
-    x: number;
-    z: number;
-    timer: number;
-    maxTimer: number;
-  }[] = [];
-
-  // Dropped ammo pickups
-  private readonly ammoPickups: AmmoPickup[] = [];
-  private readonly pickupGeo = new THREE.OctahedronGeometry(0.24, 0);
-  private readonly pickupMatPistol = new THREE.MeshStandardMaterial({
-    color: 0xe6bf6e,
-    emissive: 0xc28a2e,
-    emissiveIntensity: 0.7,
-    metalness: 0.8,
-    roughness: 0.25,
-  });
-  private readonly pickupMatBow = new THREE.MeshStandardMaterial({
-    color: 0x62c7be,
-    emissive: 0x2f8f88,
-    emissiveIntensity: 0.7,
-    metalness: 0.6,
-    roughness: 0.25,
-  });
-  private readonly pickupMatSG = new THREE.MeshStandardMaterial({
-    color: 0xd96b43,
-    emissive: 0xa63c1a,
-    emissiveIntensity: 0.7,
-    metalness: 0.65,
-    roughness: 0.3,
-  });
-
   // Game state
   public save: SaveData;
   private mode: GameMode = 'title';
@@ -184,7 +149,14 @@ export class GameEngine {
   private hp = 100;
   private readonly maxHp = 100;
   private ghostHp = 100;
+  private breathSec = 16;
+  private readonly maxBreathSec = 16;
+  private breathWarnCooldown = 0;
   private damageFlash = 0;
+  private damageArc: HudSnapshot['damageArc'] = null;
+  private damageArcSeq = 1;
+  private splitDeltaSec: number | null = null;
+  private shortcutsCut = 0;
   private damageTaken = 0;
   private enemiesDefeated = 0;
   private silentTakedowns = 0;
@@ -243,7 +215,13 @@ export class GameEngine {
     this.onHudUpdate = onHudUpdate;
     this.onSaveUpdate = onSaveUpdate;
     this.save = loadSaveData();
-    this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
+    this.sound.setSettings(
+      this.save.settings.muted,
+      this.save.settings.masterVolume,
+      this.save.settings.musicVolume,
+      this.save.settings.sfxVolume,
+      this.save.settings.ambienceVolume
+    );
 
     this.isSoftwareGl = (() => {
       try {
@@ -285,15 +263,56 @@ export class GameEngine {
     this.scene.add(this.world.group);
 
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envScene = new THREE.Scene();
-    const envSkyGeo = new THREE.SphereGeometry(20, 24, 14);
-    const envSkyMat = this.world.skyMat.clone();
-    envSkyMat.side = THREE.BackSide;
-    envScene.add(new THREE.Mesh(envSkyGeo, envSkyMat));
-    this.envRenderTarget = this.pmrem.fromScene(envScene, 0.04);
-    this.scene.environment = this.envRenderTarget.texture;
-    envSkyGeo.dispose();
-    envSkyMat.dispose();
+    const bakeZonePmrem = (zone: ZoneId): THREE.WebGLRenderTarget => {
+      const cfg = getZoneEnvConfig(zone);
+      const envScene = new THREE.Scene();
+      const envGeo = new THREE.SphereGeometry(20, 20, 12);
+      const envMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        uniforms: {
+          topColor: { value: new THREE.Color(cfg.zenith) },
+          midColor: { value: new THREE.Color(cfg.horizon) },
+          botColor: { value: new THREE.Color(cfg.ground) },
+          accentColor: { value: new THREE.Color(cfg.accentColor) },
+          accentIntensity: { value: cfg.accentIntensity },
+        },
+        vertexShader: `
+          varying vec3 vDir;
+          void main() {
+            vDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 topColor;
+          uniform vec3 midColor;
+          uniform vec3 botColor;
+          uniform vec3 accentColor;
+          uniform float accentIntensity;
+          varying vec3 vDir;
+          void main() {
+            float y = vDir.y;
+            vec3 col = y > 0.0
+              ? mix(midColor, topColor, pow(y, 0.72))
+              : mix(midColor, botColor, pow(-y, 0.85));
+            float spot = pow(max(0.0, dot(normalize(vDir), normalize(vec3(0.45, 0.55, -0.35)))), 10.0);
+            col += accentColor * spot * accentIntensity;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+      envScene.add(new THREE.Mesh(envGeo, envMat));
+      const rt = this.pmrem.fromScene(envScene, 0.04);
+      envGeo.dispose();
+      envMat.dispose();
+      return rt;
+    };
+    const z1Env = bakeZonePmrem('zone1');
+    this.envMaps = this.isSoftwareGl
+      ? { zone1: z1Env, zone2: z1Env, zone3: z1Env }
+      : { zone1: z1Env, zone2: bakeZonePmrem('zone2'), zone3: bakeZonePmrem('zone3') };
+    this.scene.environment = this.envMaps.zone1.texture;
+    this.scene.environmentIntensity = getZoneEnvConfig('zone1').environmentIntensity;
 
     const resolvedTier = resolveGraphicsTier(this.save.settings.graphicsQuality, this.isSoftwareGl);
     this.atmosphere = new AtmosphereDirector(
@@ -327,8 +346,7 @@ export class GameEngine {
       this.isSoftwareGl
     );
 
-    this.shockwaveGeo.rotateX(Math.PI / 2);
-    this.debrisRingGeo.rotateX(-Math.PI / 2);
+    this.vfx = new VfxManager(this.scene);
 
     this.input = new InputController(this.renderer.domElement, {
       getMode: () => this.mode,
@@ -361,6 +379,8 @@ export class GameEngine {
       onSwitchWeapon: (id) => this.switchWeapon(id),
       onRequestPointerLock: () => this.requestPointerLock(),
       onUnlockAudio: () => this.sound.unlock(),
+      onUserGesture: () => this.sound.markUserGesture(),
+      onOpenMap: () => this.openMap(this.mode === 'map' ? 'playing' : 'playing'),
       onPointerLockChange: () => this.emitHud(),
     });
 
@@ -520,7 +540,14 @@ export class GameEngine {
       this.hp = Math.max(0, this.hp - dmg);
       this.damageTaken += dmg;
       this.damageFlash = 0.72;
+      const ddx = srcPos.x - this.traversal.position.x;
+      const ddz = srcPos.z - this.traversal.position.z;
+      let relAngle = Math.atan2(-ddx, -ddz) - this.cameraRig.yaw;
+      while (relAngle > Math.PI) relAngle -= Math.PI * 2;
+      while (relAngle < -Math.PI) relAngle += Math.PI * 2;
+      this.damageArc = { angleRad: relAngle, intensity: 1.0, id: this.damageArcSeq++ };
       this.cameraRig.addShake(0.45);
+      this.triggerHaptic(0.45, 0.85, 160);
       this.sound.playPlayerHurt();
       const kbDx = this.traversal.position.x - srcPos.x;
       const kbDz = this.traversal.position.z - srcPos.z;
@@ -568,47 +595,20 @@ export class GameEngine {
       }
       this.pillarStaggers++;
       this.cameraRig.addShake(0.55);
+      this.triggerHaptic(0.3, 0.65, 140);
       this.sound.playMechanismStone();
       this.particles.spawnBurst(pos.x, pos.y + 2.0, pos.z, 24, 7.5, 0xb89c78);
       this.showToast('Pillar shattered — Sentinel exposed!', 'gold');
     };
     this.enemies.onShockwave = (pos, maxRadius, damage) => {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xff8a3c,
-        transparent: true,
-        opacity: 0.85,
-        depthWrite: false,
-      });
-      const mesh = new THREE.Mesh(this.shockwaveGeo, mat);
-      mesh.position.set(pos.x, pos.y + 0.16, pos.z);
-      mesh.scale.set(0.5, 0.5, 1);
-      this.scene.add(mesh);
-      this.shockwaves.push({ mesh, pos: pos.clone(), radius: 0.8, maxRadius, damage, hitPlayer: false });
+      this.vfx.spawnShockwave(pos.x, pos.y, pos.z, maxRadius, damage);
       this.cameraRig.addShake(0.32);
     };
-    this.enemies.onCeilingDebris = (zone, x, z) => {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xd93829,
-        transparent: true,
-        opacity: 0.45,
-        depthWrite: false,
-      });
-      const mesh = new THREE.Mesh(this.debrisRingGeo, mat);
-      mesh.position.set(x, -1.92, z);
-      this.scene.add(mesh);
-      this.fallingDebris.push({ mesh, zone, x, z, timer: 1.15, maxTimer: 1.15 });
+    this.enemies.onCeilingDebris = (_zone, x, z) => {
+      this.vfx.spawnDebrisTelegraph(x, -1.92, z, 1.15);
     };
     this.enemies.onSpawnAmmoPickup = (pos, weapon, amount) => {
-      const mat =
-        weapon === 'pistols'
-          ? this.pickupMatPistol
-          : weapon === 'bow'
-          ? this.pickupMatBow
-          : this.pickupMatSG;
-      const mesh = new THREE.Mesh(this.pickupGeo, mat);
-      mesh.position.set(pos.x, pos.y + 0.55, pos.z);
-      this.scene.add(mesh);
-      this.ammoPickups.push({ mesh, weapon, amount, position: new THREE.Vector3(pos.x, pos.y + 0.55, pos.z) });
+      this.vfx.spawnAmmoPickup(pos.x, pos.y, pos.z, weapon, amount);
     };
   }
 
@@ -658,23 +658,11 @@ export class GameEngine {
   }
 
   private clearAmmoPickups(): void {
-    for (const p of this.ammoPickups) {
-      this.scene.remove(p.mesh);
-    }
-    this.ammoPickups.length = 0;
+    this.vfx.clear();
   }
 
   private clearHazards(): void {
-    for (const sw of this.shockwaves) {
-      this.scene.remove(sw.mesh);
-      (sw.mesh.material as THREE.Material).dispose();
-    }
-    this.shockwaves.length = 0;
-    for (const db of this.fallingDebris) {
-      this.scene.remove(db.mesh);
-      (db.mesh.material as THREE.Material).dispose();
-    }
-    this.fallingDebris.length = 0;
+    this.vfx.clear();
     this.particles.reset();
   }
 
@@ -682,7 +670,12 @@ export class GameEngine {
     this.zone = 'zone1';
     this.hp = this.maxHp;
     this.ghostHp = this.maxHp;
+    this.breathSec = this.maxBreathSec;
+    this.breathWarnCooldown = 0;
     this.damageFlash = 0;
+    this.damageArc = null;
+    this.splitDeltaSec = null;
+    this.shortcutsCut = 0;
     this.damageTaken = 0;
     this.enemiesDefeated = 0;
     this.silentTakedowns = 0;
@@ -699,6 +692,23 @@ export class GameEngine {
     this.currentInteractAction = null;
     this.bossDorsalActive = false;
     this.lastCheckpoint = null;
+
+    for (const sc of this.world.shortcuts) {
+      sc.triggered = false;
+      const meshes = this.world.shortcutMeshes.get(sc.id);
+      if (meshes) {
+        meshes.platform.position.y = sc.platformRestY;
+        meshes.rope.visible = true;
+        meshes.knot.visible = true;
+      }
+      const col = this.physics.colliders[sc.colliderIndex];
+      if (col) {
+        const halfH = (col.maxY - col.minY) * 0.5;
+        col.minY = sc.platformRestY - halfH;
+        col.maxY = sc.platformRestY + halfH;
+      }
+    }
+    this.physics.markDirty();
 
     this.clearAmmoPickups();
     this.clearHazards();
@@ -723,8 +733,11 @@ export class GameEngine {
     }
   }
 
-  public startNewGame(): void {
-    this.sound.unlock();
+  public startNewGame(fromGesture = true): void {
+    if (fromGesture) {
+      this.sound.markUserGesture();
+      this.sound.unlock();
+    }
     this.sound.playUiChime();
     this.sound.setPaused(false);
     this.resetRunState();
@@ -737,6 +750,12 @@ export class GameEngine {
     this.saveCheckpoint();
   }
 
+  public reloadLastCheckpoint(): void {
+    if (this.save.settings.ngPlus.oneLife || !this.lastCheckpoint) return;
+    this.respawnAtCheckpoint();
+    this.setMode('playing');
+  }
+
   public openSettings(origin: 'title' | 'paused' | 'playing'): void {
     this.modalOrigin = origin;
     this.setMode('settings');
@@ -747,6 +766,46 @@ export class GameEngine {
     this.setMode('relics');
   }
 
+  public openMap(origin: 'title' | 'paused' | 'playing'): void {
+    if (this.mode === 'map') {
+      this.closeModal();
+      return;
+    }
+    this.modalOrigin = origin;
+    this.setMode('map');
+  }
+
+  public getMapSnapshot(): ZoneMapSnapshot {
+    return {
+      zone: this.zone,
+      playerX: this.traversal.position.x,
+      playerZ: this.traversal.position.z,
+      playerYaw: this.traversal.yaw,
+      campfires: this.world.campfires.map((cf) => ({
+        id: cf.id,
+        x: cf.position.x,
+        z: cf.position.z,
+        zone: cf.zone,
+      })),
+      relics: CHRONICLE_RELICS.map((r) => ({
+        id: r.id,
+        x: r.position.x,
+        z: r.position.z,
+        zone: r.zone,
+        discovered: this.save.discoveredRelics.includes(r.id),
+      })),
+      shards: ORRERY_SHARDS.map((s) => ({
+        id: s.id,
+        x: s.position.x,
+        z: s.position.z,
+        zone: s.zone,
+        collected: this.save.collectedShards.includes(s.id),
+      })),
+      shortcutsCut: this.shortcutsCut,
+      shortcutsTotal: this.world.shortcuts.length,
+    };
+  }
+
   public closeModal(): void {
     this.setMode(this.modalOrigin);
   }
@@ -754,7 +813,7 @@ export class GameEngine {
   private handleEscape(): void {
     if (this.mode === 'playing') {
       this.setMode('paused');
-    } else if (this.mode === 'settings' || this.mode === 'relics') {
+    } else if (this.mode === 'settings' || this.mode === 'relics' || this.mode === 'map') {
       this.closeModal();
     } else if (this.mode === 'paused' || this.mode === 'campfire' || this.mode === 'photo') {
       this.setMode('playing');
@@ -762,7 +821,13 @@ export class GameEngine {
   }
 
   public setMode(next: GameMode): void {
-    if ((next === 'settings' || next === 'relics') && this.mode !== next && this.mode !== 'settings' && this.mode !== 'relics') {
+    if (
+      (next === 'settings' || next === 'relics' || next === 'map') &&
+      this.mode !== next &&
+      this.mode !== 'settings' &&
+      this.mode !== 'relics' &&
+      this.mode !== 'map'
+    ) {
       this.modalOrigin = this.mode === 'title' ? 'title' : this.mode === 'paused' ? 'paused' : 'playing';
     }
     this.mode = next;
@@ -776,7 +841,7 @@ export class GameEngine {
           ? 'title'
           : 'paused';
     }
-    this.sound.setPaused(next === 'paused' || next === 'settings' || next === 'relics');
+    this.sound.setPaused(next === 'paused' || next === 'settings' || next === 'relics' || next === 'map');
     if (next !== 'playing') {
       this.input.clearTransient();
       this.input.exitPointerLockIfNeeded();
@@ -808,7 +873,13 @@ export class GameEngine {
           : this.save.settings.ngPlus,
       },
     };
-    this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
+    this.sound.setSettings(
+      this.save.settings.muted,
+      this.save.settings.masterVolume,
+      this.save.settings.musicVolume,
+      this.save.settings.sfxVolume,
+      this.save.settings.ambienceVolume
+    );
     this.applyGraphicsQuality(this.save.settings.graphicsQuality);
     persistSaveData(this.save);
     this.savePulseId++;
@@ -952,8 +1023,9 @@ export class GameEngine {
   }
 
   public touchAction(
-    action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus' | 'reload'
+    action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus' | 'reload' | 'crouch' | 'heal'
   ): void {
+    this.sound.markUserGesture();
     this.sound.unlock();
     if (action === 'jump') this.input.queueJump();
     if (action === 'dodge') this.input.queueDodge();
@@ -962,6 +1034,30 @@ export class GameEngine {
     if (action === 'interact') this.triggerInteract();
     if (action === 'focus') this.toggleFocus();
     if (action === 'reload') this.triggerReload();
+    if (action === 'crouch') this.input.toggleTouchCrouch();
+    if (action === 'heal') this.triggerBandage();
+  }
+
+  private triggerHaptic(weak: number, strong: number, durationMs: number): void {
+    if (this.save.settings.reducedMotion) return;
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
+    try {
+      const pads = navigator.getGamepads();
+      for (let i = 0; i < pads.length; i++) {
+        const pad = pads[i] as (Gamepad & { vibrationActuator?: { playEffect?: (type: string, params: Record<string, number>) => Promise<void> } }) | null;
+        if (pad?.connected && typeof pad.vibrationActuator?.playEffect === 'function') {
+          void pad.vibrationActuator.playEffect('dual-rumble', {
+            startDelay: 0,
+            duration: durationMs,
+            weakMagnitude: weak,
+            strongMagnitude: strong,
+          });
+          break;
+        }
+      }
+    } catch {
+      // Ignore browsers without vibrationActuator permission
+    }
   }
 
   private showToast(text: string, tone: 'neutral' | 'gold' | 'warning' = 'neutral'): void {
@@ -1031,6 +1127,50 @@ export class GameEngine {
         nz,
         shot.range
       );
+
+      // Shootable rope/pulley shortcuts
+      let hitShortcut = false;
+      for (const sc of this.world.shortcuts) {
+        if (sc.triggered || sc.zone !== this.zone) continue;
+        const hitDist = raySphereIntersect(
+          _shotOrigin.x,
+          _shotOrigin.y,
+          _shotOrigin.z,
+          nx,
+          ny,
+          nz,
+          sc.ropeTarget.x,
+          sc.ropeTarget.y,
+          sc.ropeTarget.z,
+          0.9,
+          wallHit.dist
+        );
+        if (hitDist !== null) {
+          sc.triggered = true;
+          hitShortcut = true;
+          this.shortcutsCut++;
+          const meshes = this.world.shortcutMeshes.get(sc.id);
+          if (meshes) {
+            meshes.platform.position.y = sc.platformDroppedY;
+            meshes.rope.visible = false;
+            meshes.knot.visible = false;
+          }
+          const col = this.physics.colliders[sc.colliderIndex];
+          if (col) {
+            const halfH = (col.maxY - col.minY) * 0.5;
+            col.minY = sc.platformDroppedY - halfH;
+            col.maxY = sc.platformDroppedY + halfH;
+            this.physics.markDirty();
+          }
+          this.particles.spawnBurst(sc.ropeTarget.x, sc.ropeTarget.y, sc.ropeTarget.z, 12, 5.2, 0xd9b282);
+          this.sound.playMechanismStone();
+          this.sound.playChime(659.25);
+          this.triggerHaptic(0.25, 0.5, 110);
+          this.showToast(`${sc.label} — shortcut lowered!`, 'gold');
+          break;
+        }
+      }
+      if (hitShortcut) continue;
 
       let bestEnemy = null;
       let bestDist = wallHit.dist;
@@ -1154,6 +1294,11 @@ export class GameEngine {
       if (this.zoneSplits.zone3 === null) {
         this.zoneSplits.zone3 = this.elapsedSec;
       }
+      const prevZ3 = this.save.bestSplits.zone3;
+      if (prevZ3 === null || this.elapsedSec < prevZ3) {
+        if (prevZ3 !== null) this.splitDeltaSec = this.elapsedSec - prevZ3;
+        this.save.bestSplits.zone3 = this.elapsedSec;
+      }
       if (this.save.bestClearTimeSec === null || this.elapsedSec < this.save.bestClearTimeSec) {
         this.save.bestClearTimeSec = this.elapsedSec;
         isNewBestTime = true;
@@ -1199,26 +1344,6 @@ export class GameEngine {
 
   private updateCollectiblesAndInteractions(dt: number, crouching: boolean): void {
     const p = this.traversal.position;
-
-    for (let i = this.ammoPickups.length - 1; i >= 0; i--) {
-      const pk = this.ammoPickups[i];
-      pk.mesh.rotation.y += dt * 2.5;
-      pk.mesh.position.y = pk.position.y + Math.sin(this.totalTime * 3.5 + i) * 0.08;
-      if (Math.hypot(p.x - pk.position.x, p.z - pk.position.z) < 1.8) {
-        this.combat.addAmmoPickup(pk.weapon, pk.amount);
-        if (pk.weapon === 'bow') this.arrowsRecovered += pk.amount;
-        this.scene.remove(pk.mesh);
-        this.ammoPickups.splice(i, 1);
-        this.sound.playReloadClick();
-        const label =
-          pk.weapon === 'pistols'
-            ? `+${pk.amount} 9mm Rounds`
-            : pk.weapon === 'bow'
-            ? `+${pk.amount} Arrows`
-            : `+${pk.amount} Shells`;
-        this.showToast(label, 'neutral');
-      }
-    }
 
     for (const r of CHRONICLE_RELICS) {
       const m = this.world.relicMeshes.get(r.id);
@@ -1491,11 +1616,21 @@ export class GameEngine {
       this.zone = newZone;
       if (this.zone === 'zone2' && this.zoneSplits.zone1 === null) {
         this.zoneSplits.zone1 = this.elapsedSec;
+        const prev = this.save.bestSplits.zone1;
+        this.splitDeltaSec = prev !== null ? this.elapsedSec - prev : null;
+        if (prev === null || this.elapsedSec < prev) {
+          this.save.bestSplits.zone1 = this.elapsedSec;
+        }
         this.save.highestZone = this.save.highestZone === 'zone3' ? 'zone3' : 'zone2';
         this.showZoneBanner('zone2');
         this.saveCheckpoint();
       } else if (this.zone === 'zone3' && this.zoneSplits.zone2 === null) {
         this.zoneSplits.zone2 = this.elapsedSec;
+        const prev = this.save.bestSplits.zone2;
+        this.splitDeltaSec = prev !== null ? this.elapsedSec - prev : null;
+        if (prev === null || this.elapsedSec < prev) {
+          this.save.bestSplits.zone2 = this.elapsedSec;
+        }
         this.save.highestZone = 'zone3';
         this.showZoneBanner('zone3');
         this.saveCheckpoint();
@@ -1513,6 +1648,7 @@ export class GameEngine {
       cameraYaw: this.cameraRig.yaw,
       playerPos: this.traversal.position,
       world: this.world,
+      envMaps: this.envMaps,
     });
 
     this.particles.updateAmbientPlumes(dt, this.totalTime);
@@ -1538,158 +1674,61 @@ export class GameEngine {
       this.enemies.onPlayerHit?.(dmg, _hurtSrc);
     };
 
-    for (const l of this.world.crumblingLedges) {
-      if (l.state === 'fallen') continue;
-      const mesh = this.world.crumblingMeshes.get(l.id);
-      if (l.state === 'solid') {
-        if (
-          this.traversal.grounded &&
-          Math.abs(p.x - l.position.x) < l.size.x * 0.55 &&
-          Math.abs(p.z - l.position.z) < l.size.z * 0.55 &&
-          Math.abs(p.y - (l.position.y + l.size.y * 0.5)) < 0.35
-        ) {
-          l.state = 'shaking';
-          l.timer = 1.15;
-          this.sound.playMechanismStone();
-        }
-      } else if (l.state === 'shaking') {
-        l.timer -= dt;
-        if (mesh) {
-          mesh.position.x = l.position.x + Math.sin(this.totalTime * 48) * 0.06;
-          mesh.position.y = l.position.y - (1.15 - l.timer) * 0.08;
-        }
-        if (l.timer <= 0) {
-          l.state = 'fallen';
-          if (mesh) mesh.visible = false;
-          const col = this.physics.colliders[l.colliderIndex];
-          if (col) {
-            col.minY = -999;
-            col.maxY = -998;
-            this.physics.markDirty();
+    this.hazards.update(
+      dt,
+      this.totalTime,
+      this.zone,
+      p,
+      this.traversal.grounded,
+      isCrouching || this.traversal.state === 'dodge',
+      this.world,
+      this.physics,
+      {
+        onPlayerHurt: hurtPlayer,
+        onStoneTrigger: () => this.sound.playMechanismStone(),
+        onBurst: (x, y, z, count, speed, colorHex) =>
+          this.particles.spawnBurst(x, y, z, count, speed, colorHex),
+        onEnemyDartHit: (x, y, z, dirX, dirZ, length, halfWidth) => {
+          for (const e of this.enemies.enemies) {
+            if (e.state === 'dead' || e.zone !== this.zone) continue;
+            const rx = e.position.x - x;
+            const rz = e.position.z - z;
+            const along = rx * dirX + rz * dirZ;
+            const side = Math.abs(rx * -dirZ + rz * dirX);
+            if (along > -0.5 && along < length && side < halfWidth + e.radius) {
+              this.enemies.applyDamage(e, 26, 20, 'trap', false);
+            }
           }
-          this.particles.spawnBurst(l.position.x, l.position.y, l.position.z, 12, 5.0, 0xbfa27a);
-        }
+        },
       }
-    }
+    );
 
-    for (const pd of this.world.pendulums) {
-      pd.hitCooldown = Math.max(0, pd.hitCooldown - dt);
-      const angle = Math.sin(this.totalTime * pd.speed + pd.phase) * pd.maxAngle;
-      const pm = this.world.pendulumMeshes.get(pd.id);
-      if (pm) pm.rotation.z = angle;
-      if (this.zone === pd.zone && pd.hitCooldown <= 0) {
-        const bx = pd.pivot.x + Math.sin(angle) * pd.length;
-        const by = pd.pivot.y - Math.cos(angle) * pd.length;
-        const bz = pd.pivot.z;
-        if (Math.hypot(p.x - bx, p.z - bz) < 1.3 && Math.abs(p.y + 0.85 - by) < 1.45) {
-          pd.hitCooldown = 1.1;
-          hurtPlayer(22, bx, by, bz);
-        }
-      }
-    }
-
-    for (const dtDef of this.world.dartTraps) {
-      const dm = this.world.dartMeshes.get(dtDef.id);
-      const mat = dm?.material as THREE.MeshStandardMaterial | undefined;
-      if (dtDef.state === 'armed') {
-        if (
-          this.zone === dtDef.zone &&
-          Math.abs(p.x - dtDef.position.x) < dtDef.halfWidth &&
-          Math.abs(p.z - dtDef.position.z) < dtDef.halfWidth &&
-          Math.abs(p.y - dtDef.position.y) < 0.7
-        ) {
-          dtDef.state = 'telegraph';
-          dtDef.timer = 0.35;
-          if (mat) mat.emissiveIntensity = 1.2;
-          this.sound.playEmptyClick();
-        }
-      } else if (dtDef.state === 'telegraph') {
-        dtDef.timer -= dt;
-        if (dtDef.timer <= 0) {
-          dtDef.state = 'firing';
-          dtDef.timer = 0.25;
-          if (mat) mat.emissiveIntensity = 2.0;
-          this.particles.spawnBurst(dtDef.position.x - dtDef.dirX * 3, dtDef.position.y + 1.15, dtDef.position.z, 6, 6.5, 0xffc05e);
-          if (!isCrouching && this.traversal.state !== 'dodge' && Math.abs(p.z - dtDef.position.z) < 1.1 && Math.abs(p.x - dtDef.position.x) < dtDef.length * 0.5) {
-            hurtPlayer(16, dtDef.position.x - dtDef.dirX * 4, dtDef.position.y + 1.15, dtDef.position.z);
-          }
-        }
-      } else if (dtDef.state === 'firing') {
-        dtDef.timer -= dt;
-        if (dtDef.timer <= 0) {
-          dtDef.state = 'cooldown';
-          dtDef.timer = 2.2;
-          if (mat) mat.emissiveIntensity = 0;
-        }
-      } else if (dtDef.state === 'cooldown') {
-        dtDef.timer -= dt;
-        if (dtDef.timer <= 0) dtDef.state = 'armed';
-      }
-    }
-
-    for (const v of this.world.steamVents) {
-      v.hitCooldown = Math.max(0, v.hitCooldown - dt);
-      v.active = isSteamVentActive(this.totalTime, v.cyclePeriod, v.phaseOffset);
-      const puffs = this.world.steamVentMeshes.get(v.id);
-      if (puffs) {
-        for (let k = 0; k < puffs.length; k++) {
-          const pm = puffs[k];
-          const off = (pm.userData.offset as number) ?? 0;
-          const phase = (this.totalTime * 1.6 + off) % 1;
-          pm.position.y = v.position.y + 0.35 + phase * (v.active ? 4.4 : 1.0);
-          pm.scale.setScalar(v.active ? 0.8 + phase * 1.4 : 0.45);
-          (pm.material as THREE.MeshBasicMaterial).opacity = v.active ? (1 - phase) * 0.58 : (1 - phase) * 0.14;
-        }
-      }
-      if (v.active && v.hitCooldown <= 0 && this.zone === v.zone) {
-        if (Math.hypot(p.x - v.position.x, p.z - v.position.z) < v.radius && p.y < v.position.y + 3.2) {
-          v.hitCooldown = 0.75;
-          hurtPlayer(12, v.position.x, v.position.y, v.position.z);
-        }
-        for (const e of this.enemies.enemies) {
-          if (e.state === 'dead' || e.zone !== v.zone) continue;
-          if (Math.hypot(e.position.x - v.position.x, e.position.z - v.position.z) < v.radius + e.radius) {
-            this.enemies.applyDamage(e, 26, 20, 'trap', false);
-            v.hitCooldown = 0.75;
-          }
-        }
-      }
-    }
-
-    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
-      const sw = this.shockwaves[i];
-      sw.radius += dt * 11.5;
-      sw.mesh.scale.set(sw.radius, sw.radius, 1);
-      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.85 * (1 - sw.radius / sw.maxRadius));
-      if (!sw.hitPlayer && Math.abs(Math.hypot(p.x - sw.pos.x, p.z - sw.pos.z) - sw.radius) < 0.75 && p.y <= -1.35) {
-        sw.hitPlayer = true;
-        hurtPlayer(sw.damage, sw.pos.x, sw.pos.y, sw.pos.z);
-      }
-      if (sw.radius >= sw.maxRadius) {
-        this.scene.remove(sw.mesh);
-        (sw.mesh.material as THREE.Material).dispose();
-        this.shockwaves.splice(i, 1);
-      }
-    }
-
-    for (let i = this.fallingDebris.length - 1; i >= 0; i--) {
-      const db = this.fallingDebris[i];
-      db.timer -= dt;
-      const frac = 1 - Math.max(0, db.timer / db.maxTimer);
-      db.mesh.scale.setScalar(0.35 + frac * 0.65);
-      (db.mesh.material as THREE.MeshBasicMaterial).opacity = 0.25 + frac * 0.6;
-      if (db.timer <= 0) {
-        this.particles.spawnBurst(db.x, -1.6, db.z, 18, 6.2, 0xc49c6e);
+    this.vfx.update(
+      dt,
+      this.totalTime,
+      p,
+      (x, _y, z) => {
+        this.particles.spawnBurst(x, -1.6, z, 18, 6.2, 0xc49c6e);
         this.cameraRig.addShake(0.35);
         this.sound.playMechanismStone();
-        if (this.zone === db.zone && Math.hypot(p.x - db.x, p.z - db.z) < 2.4) {
-          hurtPlayer(20, db.x, -1.5, db.z);
+        if (this.zone === 'zone3' && Math.hypot(p.x - x, p.z - z) < 2.4) {
+          hurtPlayer(20, x, -1.5, z);
         }
-        this.scene.remove(db.mesh);
-        (db.mesh.material as THREE.Material).dispose();
-        this.fallingDebris.splice(i, 1);
-      }
-    }
+      },
+      (weapon, amount) => {
+        this.combat.addAmmoPickup(weapon, amount);
+        if (weapon === 'bow') this.arrowsRecovered += amount;
+        this.sound.playReloadClick();
+        const label =
+          weapon === 'pistols'
+            ? `+${amount} 9mm Rounds`
+            : weapon === 'bow'
+            ? `+${amount} Arrows`
+            : `+${amount} Shells`;
+        this.showToast(label, 'neutral');
+      },
+      (damage, sx, sy, sz) => hurtPlayer(damage, sx, sy, sz)
+    );
   }
 
   private emitProjectionFrame(): void {
@@ -1755,6 +1794,10 @@ export class GameEngine {
     this.totalTime += realDt;
     this.ghostHp = THREE.MathUtils.damp(this.ghostHp, this.hp, 4.5, realDt);
     this.damageFlash = Math.max(0, this.damageFlash - realDt * 2.2);
+    if (this.damageArc) {
+      const nextInt = this.damageArc.intensity - realDt * 1.45;
+      this.damageArc = nextInt > 0.02 ? { ...this.damageArc, intensity: nextInt } : null;
+    }
     if (this.toastTimer > 0) {
       this.toastTimer -= realDt;
       if (this.toastTimer <= 0) this.toast = null;
@@ -1887,7 +1930,28 @@ export class GameEngine {
       this.traversal.position.y + 1.4,
       this.traversal.position.z
     );
-    this.sound.updateAtmosphere(this.zone, combatLevel, enclosure, realDt);
+    const underwater = this.traversal.inWater && this.traversal.waterDepth > 0.72;
+    if (underwater) {
+      this.breathSec = Math.max(0, this.breathSec - realDt);
+      this.breathWarnCooldown = Math.max(0, this.breathWarnCooldown - realDt);
+      if (this.breathSec / this.maxBreathSec < 0.35 && this.breathWarnCooldown <= 0) {
+        this.sound.playBreathWarning();
+        this.breathWarnCooldown = 2.6;
+      }
+      if (this.breathSec <= 0) {
+        this.hp = Math.max(0, this.hp - realDt * 9);
+        this.damageTaken += realDt * 9;
+        if (this.hp <= 0) this.finishRun('defeat');
+      }
+    } else {
+      this.breathSec = Math.min(this.maxBreathSec, this.breathSec + realDt * 4.5);
+    }
+
+    const bossEntity = this.zone === 'zone3' ? this.enemies.getBossHud() : null;
+    const bossPhase: 0 | 1 | 2 | 3 = bossEntity
+      ? (Math.min(3, Math.max(1, bossEntity.phase)) as 1 | 2 | 3)
+      : 0;
+    this.sound.updateAtmosphere(this.zone, combatLevel, enclosure, realDt, underwater, bossPhase);
     this.camera.getWorldDirection(_camDir);
     this.sound.updateListener(this.camera.position, _camDir);
 
@@ -1908,6 +1972,22 @@ export class GameEngine {
       6.0
     );
     const heightAbove = this.traversal.grounded ? 0 : Math.max(0, groundDist - 0.25);
+
+    // Analytic Foot IK left/right ground probes (only when grounded)
+    let leftFootHitY: number | null = null;
+    let rightFootHitY: number | null = null;
+    if (this.traversal.grounded) {
+      const cosY = Math.cos(this.traversal.yaw);
+      const sinY = Math.sin(this.traversal.yaw);
+      const lx = this.traversal.position.x - cosY * 0.14;
+      const lz = this.traversal.position.z + sinY * 0.14;
+      const rx = this.traversal.position.x + cosY * 0.14;
+      const rz = this.traversal.position.z - sinY * 0.14;
+      const ld = this.physics.raycastWallDistance(lx, this.traversal.position.y + 0.45, lz, 0, -1, 0, 0.95);
+      const rd = this.physics.raycastWallDistance(rx, this.traversal.position.y + 0.45, rz, 0, -1, 0, 0.95);
+      leftFootHitY = ld < 0.95 ? this.traversal.position.y + 0.45 - ld : null;
+      rightFootHitY = rd < 0.95 ? this.traversal.position.y + 0.45 - rd : null;
+    }
 
     const hSpeed = Math.hypot(this.traversal.velocity.x, this.traversal.velocity.z);
     this.character.root.position.copy(this.traversal.position);
@@ -1931,6 +2011,9 @@ export class GameEngine {
         windX: WIND_DIR.x,
         windZ: WIND_DIR.z,
         bandaging: this.combat.bandageTimer > 0,
+        leftFootHitY,
+        rightFootHitY,
+        baseGroundY: this.traversal.position.y,
       }
     );
 
@@ -2032,6 +2115,14 @@ export class GameEngine {
       silentTakedowns: this.silentTakedowns,
       trapKills: this.trapKills,
       pillarStaggers: this.pillarStaggers,
+      breathPct: Math.round((this.breathSec / this.maxBreathSec) * 100),
+      damageArc: this.damageArc,
+      threatPips:
+        this.mode === 'playing'
+          ? this.enemies.getThreatPips(this.traversal.position, this.cameraRig.yaw, this.zone)
+          : [],
+      splitDeltaSec: this.splitDeltaSec,
+      shortcutsCut: this.shortcutsCut,
     });
   }
 
@@ -2077,6 +2168,7 @@ export class GameEngine {
       }
 
       this.postFx.render();
+      this.postFx.recordFrameMs(rawDt * 1000);
       this.emitProjectionFrame();
     }
 
@@ -2108,14 +2200,7 @@ export class GameEngine {
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestoredBound);
 
     this.input.dispose();
-    this.clearAmmoPickups();
-    this.clearHazards();
-    this.pickupGeo.dispose();
-    this.pickupMatPistol.dispose();
-    this.pickupMatBow.dispose();
-    this.pickupMatSG.dispose();
-    this.shockwaveGeo.dispose();
-    this.debrisRingGeo.dispose();
+    this.vfx.dispose();
 
     this.particles.dispose();
     this.traversal.dispose();
@@ -2124,7 +2209,15 @@ export class GameEngine {
     this.world.dispose();
     this.textures.dispose();
     this.postFx.dispose();
-    this.envRenderTarget?.dispose();
+    if (this.envMaps) {
+      const uniqueTargets = new Set<THREE.WebGLRenderTarget>([
+        this.envMaps.zone1,
+        this.envMaps.zone2,
+        this.envMaps.zone3,
+      ]);
+      for (const rt of uniqueTargets) rt.dispose();
+      this.envMaps = null;
+    }
     this.pmrem.dispose();
     this.sound.dispose();
     this.renderer.dispose();

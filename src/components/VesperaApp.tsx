@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { GameEngine, type ProjectionFrame } from '../game/core/GameEngine';
+import { GameEngine, type ProjectionFrame, type ZoneMapSnapshot } from '../game/core/GameEngine';
 import { createDefaultSaveData, ZONE_METADATA } from '../game/core/rules';
 import type { GameSettings, HudSnapshot, SaveData, UpgradeId, WeaponId } from '../game/types';
 import GameHUD from './GameHUD';
@@ -13,6 +13,7 @@ import {
   RelicsModal,
   RunSummaryModal,
   SettingsModal,
+  ZoneMapModal,
 } from './Modals';
 
 const INITIAL_HUD: HudSnapshot = {
@@ -80,6 +81,13 @@ export default function VesperaApp() {
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [save, setSave] = useState<SaveData>(() => createDefaultSaveData());
+  const [mapSnapshot, setMapSnapshot] = useState<ZoneMapSnapshot | null>(null);
+
+  useEffect(() => {
+    if (hud.mode === 'map' && engineRef.current) {
+      setMapSnapshot(engineRef.current.getMapSnapshot());
+    }
+  }, [hud.mode]);
 
   useEffect(() => {
     const el = mountRef.current;
@@ -97,7 +105,7 @@ export default function VesperaApp() {
 
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1') {
-      engine.startNewGame();
+      engine.startNewGame(false);
     }
 
     return () => {
@@ -163,6 +171,7 @@ export default function VesperaApp() {
           onRestart={() => engineRef.current?.startNewGame()}
           onToggleMute={() => handleUpdateSettings({ muted: !save.settings.muted })}
           onPhotoMode={() => engineRef.current?.setMode('photo')}
+          onOpenMap={() => engineRef.current?.openMap('playing')}
           onSelectWeapon={handleSelectWeapon}
           onTouchMove={(dx, dz) => engineRef.current?.touchMove(dx, dz)}
           onTouchLook={(dx, dy) => engineRef.current?.touchLook(dx, dy)}
@@ -173,6 +182,9 @@ export default function VesperaApp() {
       {hud.mode === 'paused' && (
         <PauseModal
           onResume={() => engineRef.current?.resumeGame()}
+          onReloadCheckpoint={() => engineRef.current?.reloadLastCheckpoint()}
+          canReloadCheckpoint={Boolean(hud.checkpointActive) && !save.settings.ngPlus.oneLife}
+          onMap={() => engineRef.current?.openMap('paused')}
           onSettings={() => openSettingsFrom('paused')}
           onRelics={() => openRelicsFrom('paused')}
           onPhoto={() => engineRef.current?.setMode('photo')}
@@ -199,6 +211,10 @@ export default function VesperaApp() {
       )}
 
       {hud.mode === 'relics' && <RelicsModal save={save} onClose={closeOverlay} />}
+
+      {hud.mode === 'map' && mapSnapshot && (
+        <ZoneMapModal mapData={mapSnapshot} onClose={closeOverlay} />
+      )}
 
       {hud.mode === 'photo' && (
         <PhotoModeOverlay

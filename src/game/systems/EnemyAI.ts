@@ -12,6 +12,8 @@ import type {
   ZoneId,
 } from '../types';
 
+const _pillarPos = new THREE.Vector3();
+
 export interface EnemyRigRefs {
   leftLeg?: THREE.Object3D;
   rightLeg?: THREE.Object3D;
@@ -970,7 +972,11 @@ export class EnemyManager {
       if (e.state === 'dead' || e.zone !== currentZone || e.kind === 'sentinel') continue;
       const d = Math.hypot(e.position.x - x, e.position.z - z);
       if (d <= radius && (e.state === 'patrol' || e.state === 'investigate')) {
-        e.investigatePos = new THREE.Vector3(x, e.position.y, z);
+        if (e.investigatePos) {
+          e.investigatePos.set(x, e.position.y, z);
+        } else {
+          e.investigatePos = new THREE.Vector3(x, e.position.y, z);
+        }
         e.state = 'investigate';
         e.stateTimer = 5.5;
         e.suspicion = Math.max(e.suspicion, 0.55);
@@ -1406,7 +1412,8 @@ export class EnemyManager {
               e.stateTimer = 4.2;
               e.exposedVents = true;
               e.hp = Math.max(1, e.hp - 36);
-              this.onPillarShatter?.(pi, new THREE.Vector3(dp.position.x, dp.position.y + 1.5, dp.position.z));
+              _pillarPos.set(dp.position.x, dp.position.y + 1.5, dp.position.z);
+              this.onPillarShatter?.(pi, _pillarPos);
               break;
             }
           }
@@ -1602,6 +1609,36 @@ export class EnemyManager {
     }
 
     return combatLevel;
+  }
+
+  public getThreatPips(
+    playerPos: THREE.Vector3,
+    cameraYaw: number,
+    zone: ZoneId
+  ): { id: string; angleRad: number; kind: 'enemy' | 'sniper' | 'boss' }[] {
+    const out: { id: string; angleRad: number; kind: 'enemy' | 'sniper' | 'boss' }[] = [];
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.state === 'dead' || e.zone !== zone) continue;
+      if (e.kind !== 'sentinel' && e.suspicion < 0.35 && e.state !== 'chase' && e.state !== 'windup' && e.state !== 'attack') {
+        continue;
+      }
+      const dx = e.position.x - playerPos.x;
+      const dz = e.position.z - playerPos.z;
+      const worldAngle = Math.atan2(-dx, -dz);
+      let rel = worldAngle - cameraYaw;
+      while (rel > Math.PI) rel -= Math.PI * 2;
+      while (rel < -Math.PI) rel += Math.PI * 2;
+      // Only show off-screen / flank threats outside central forward cone
+      if (Math.abs(rel) < 0.62) continue;
+      out.push({
+        id: e.id,
+        angleRad: rel,
+        kind: e.kind === 'sentinel' ? 'boss' : e.kind === 'sniper' ? 'sniper' : 'enemy',
+      });
+      if (out.length >= 4) break;
+    }
+    return out;
   }
 
   public clear(): void {
