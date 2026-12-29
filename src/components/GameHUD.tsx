@@ -1,7 +1,8 @@
 'use client';
 
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pause, RotateCcw, Volume2, VolumeX, Camera } from 'lucide-react';
+import type { ProjectionFrame } from '../game/core/GameEngine';
 import { formatTime, WEAPON_DEFS } from '../game/core/rules';
 import type { HudSnapshot, WeaponId } from '../game/types';
 
@@ -9,28 +10,126 @@ interface GameHUDProps {
   hud: HudSnapshot;
   muted: boolean;
   showTimer: boolean;
+  registerProjection: (cb: ((frame: ProjectionFrame) => void) | null) => void;
   onPause: () => void;
   onRestart: () => void;
   onToggleMute: () => void;
   onPhotoMode: () => void;
   onSelectWeapon: (id: WeaponId) => void;
+  onTouchMove: (dx: number, dz: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
   onTouchAction: (action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus' | 'reload') => void;
+}
+
+const COMPASS_POINTS: { deg: number; label: string; major: boolean }[] = [
+  { deg: 0, label: 'N', major: true },
+  { deg: 45, label: 'NE', major: false },
+  { deg: 90, label: 'E', major: true },
+  { deg: 135, label: 'SE', major: false },
+  { deg: 180, label: 'S', major: true },
+  { deg: 225, label: 'SW', major: false },
+  { deg: 270, label: 'W', major: true },
+  { deg: 315, label: 'NW', major: false },
+];
+
+function wrapDegDelta(deg: number): number {
+  let d = ((deg + 180) % 360 + 360) % 360 - 180;
+  if (d < -180) d += 360;
+  return d;
 }
 
 export default function GameHUD({
   hud,
   muted,
   showTimer,
+  registerProjection,
   onPause,
   onRestart,
   onToggleMute,
   onPhotoMode,
   onSelectWeapon,
+  onTouchMove,
   onTouchLook,
   onTouchAction,
 }: GameHUDProps) {
   const touchLastRef = useRef<{ x: number; y: number; id: number } | null>(null);
+  const stickRef = useRef<{ id: number; cx: number; cy: number; maxR: number } | null>(null);
+  const [stickOffset, setStickOffset] = useState<{ x: number; y: number; sprint: boolean }>({
+    x: 0,
+    y: 0,
+    sprint: false,
+  });
+
+  // Imperative 60 FPS DOM refs driven directly by requestAnimationFrame projection callback
+  const promptElRef = useRef<HTMLDivElement | null>(null);
+  const wpElMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const compassCardRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const compassObjRef = useRef<HTMLSpanElement | null>(null);
+  const compassCfRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    registerProjection((frame: ProjectionFrame) => {
+      // cameraYaw = 0 faces -Z (North = 0°). Rotating left (+yaw) turns toward West (270° / -90°).
+      const headingDeg = (-frame.cameraYaw * 180) / Math.PI;
+      const fovSpanDeg = 120;
+
+      for (let i = 0; i < COMPASS_POINTS.length; i++) {
+        const el = compassCardRefs.current[i];
+        if (!el) continue;
+        const delta = wrapDegDelta(COMPASS_POINTS[i].deg - headingDeg);
+        if (Math.abs(delta) > fovSpanDeg * 0.56) {
+          el.style.opacity = '0';
+        } else {
+          const pct = 50 + (delta / fovSpanDeg) * 100;
+          el.style.left = `${pct}%`;
+          el.style.opacity = `${Math.max(0, 1 - Math.abs(delta) / (fovSpanDeg * 0.54))}`;
+        }
+      }
+
+      if (compassObjRef.current && frame.objectiveBearing !== null) {
+        const objDeg = (frame.objectiveBearing * 180) / Math.PI;
+        const delta = wrapDegDelta(objDeg - headingDeg);
+        const clamped = Math.max(-fovSpanDeg * 0.48, Math.min(fovSpanDeg * 0.48, delta));
+        compassObjRef.current.style.left = `${50 + (clamped / fovSpanDeg) * 100}%`;
+        compassObjRef.current.style.opacity = Math.abs(delta) > fovSpanDeg * 0.5 ? '0.6' : '1';
+      }
+
+      if (compassCfRef.current && frame.campfireBearing !== null) {
+        const cfDeg = (frame.campfireBearing * 180) / Math.PI;
+        const delta = wrapDegDelta(cfDeg - headingDeg);
+        if (Math.abs(delta) > fovSpanDeg * 0.52) {
+          compassCfRef.current.style.opacity = '0';
+        } else {
+          compassCfRef.current.style.left = `${50 + (delta / fovSpanDeg) * 100}%`;
+          compassCfRef.current.style.opacity = '0.9';
+        }
+      }
+
+      if (promptElRef.current && frame.prompt) {
+        if (frame.prompt.visible) {
+          const px = Math.max(12, Math.min(88, frame.prompt.sx * 100));
+          const py = Math.max(18, Math.min(78, frame.prompt.sy * 100));
+          promptElRef.current.style.left = `${px}%`;
+          promptElRef.current.style.top = `${py}%`;
+          promptElRef.current.style.opacity = '1';
+        } else {
+          promptElRef.current.style.opacity = '0';
+        }
+      }
+
+      for (const wp of frame.weakpoints) {
+        const el = wpElMapRef.current.get(wp.id);
+        if (!el) continue;
+        el.style.left = `${wp.x * 100}%`;
+        el.style.top = `${wp.y * 100}%`;
+        el.style.opacity = wp.visible ? '1' : '0';
+      }
+    });
+
+    return () => {
+      registerProjection(null);
+    };
+  }, [registerProjection]);
   const staminaPct = Math.max(0, Math.min(100, hud.stamina));
   const scannerRingRadius = 10;
   const scannerRingCirc = 2 * Math.PI * scannerRingRadius;
@@ -92,13 +191,17 @@ export default function GameHUD({
         </div>
       </div>
 
-      {/* Diegetic Weakpoint Markers during Focus / Precision Aim */}
+      {/* Diegetic Weakpoint Markers during Focus / Precision Aim (RAF DOM-ref positioned) */}
       {hud.weakpoints.map(
         (wp) =>
           wp.visible && (
             <div
               key={wp.id}
-              className="fixed -translate-x-1/2 -translate-y-1/2 pointer-events-none"
+              ref={(el) => {
+                if (el) wpElMapRef.current.set(wp.id, el);
+                else wpElMapRef.current.delete(wp.id);
+              }}
+              className="fixed -translate-x-1/2 -translate-y-1/2 pointer-events-none will-change-transform"
               style={{ left: `${wp.x * 100}%`, top: `${wp.y * 100}%` }}
             >
               <svg viewBox="0 0 32 32" className="w-8 h-8">
@@ -112,6 +215,49 @@ export default function GameHUD({
             </div>
           )
       )}
+
+      {/* Top-Center Diegetic Archaeological Compass Ribbon (60 FPS RAF-driven) */}
+      <div
+        aria-hidden="true"
+        className="fixed top-14 sm:top-4 left-1/2 -translate-x-1/2 w-[220px] sm:w-[300px] h-6 pointer-events-none overflow-hidden"
+        style={{
+          background:
+            'linear-gradient(90deg, rgba(11,14,18,0) 0%, rgba(11,14,18,0.66) 18%, rgba(11,14,18,0.66) 82%, rgba(11,14,18,0) 100%)',
+        }}
+      >
+        <div className="absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-transparent via-[#d6b272]/40 to-transparent" />
+        <div className="absolute left-1/2 -translate-x-1/2 bottom-0 w-px h-2 bg-[#f4ede0]/75" />
+        {COMPASS_POINTS.map((pt, idx) => (
+          <span
+            key={pt.label}
+            ref={(el) => {
+              compassCardRefs.current[idx] = el;
+            }}
+            className={`absolute top-0.5 -translate-x-1/2 font-mono tracking-wider leading-none ${
+              pt.major ? 'text-[11px] font-semibold text-[#f4ede0]' : 'text-[9px] text-[#d6b272]/80'
+            }`}
+            style={{
+              left: '50%',
+              opacity: 0,
+              textShadow: '0 1px 3px rgba(0,0,0,0.9)',
+            }}
+          >
+            {pt.label}
+          </span>
+        ))}
+        {/* Objective beacon diamond */}
+        <span
+          ref={compassObjRef}
+          className="absolute bottom-0.5 -translate-x-1/2 w-2 h-2 rotate-45 bg-[#e6b25c] border border-[#0b0e11]"
+          style={{ left: '50%', opacity: 0.9 }}
+        />
+        {/* Nearest campfire dot */}
+        <span
+          ref={compassCfRef}
+          className="absolute bottom-1 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-[#52c7c2]"
+          style={{ left: '50%', opacity: 0 }}
+        />
+      </div>
 
       {/* Cluster 1 (Top-Left): Zone heading + optional Split Timer + Objective progress */}
       <div className="fixed top-4 sm:top-5 left-3.5 sm:left-6 max-w-[175px] sm:max-w-none flex flex-col gap-0.5 sm:gap-1">
@@ -199,7 +345,7 @@ export default function GameHUD({
 
       {/* Boss Vitality Bar (Zone 3 Only) */}
       {hud.boss && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 w-[min(460px,82vw)] flex flex-col gap-1.5">
+        <div className="fixed top-22 sm:top-13 left-1/2 -translate-x-1/2 w-[min(460px,82vw)] flex flex-col gap-1.5">
           <div className="flex items-baseline justify-between text-xs tracking-[0.2em] uppercase text-[#f4ede0]">
             <span style={{ fontFamily: 'var(--font-display), serif', textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}>
               {hud.boss.name}
@@ -222,7 +368,7 @@ export default function GameHUD({
 
       {/* Subtle Diegetic Toast Notification */}
       {hud.toast && (
-        <div className="fixed top-20 sm:top-24 inset-x-0 flex justify-center px-3 pointer-events-none">
+        <div className="fixed top-24 inset-x-0 flex justify-center px-3 pointer-events-none">
           <div
             className="max-w-[92vw] px-3.5 sm:px-4 py-1.5 text-[11px] sm:text-xs tracking-[0.1em] sm:tracking-[0.14em] font-medium text-center leading-snug whitespace-normal sm:whitespace-nowrap"
             style={{
@@ -236,10 +382,11 @@ export default function GameHUD({
         </div>
       )}
 
-      {/* World-space Contextual [E] Prompt */}
+      {/* World-space Contextual [E] Prompt (60 FPS RAF DOM-ref positioned) */}
       {hud.prompt && hud.prompt.visible && (
         <div
-          className="fixed -translate-x-1/2 -translate-y-1/2 flex items-center gap-2.5 px-3 py-1.5"
+          ref={promptElRef}
+          className="fixed -translate-x-1/2 -translate-y-1/2 flex items-center gap-2.5 px-3 py-1.5 will-change-transform"
           style={{
             left: `${Math.max(12, Math.min(88, hud.prompt.screenX * 100))}%`,
             top: `${Math.max(18, Math.min(78, hud.prompt.screenY * 100))}%`,
@@ -413,6 +560,59 @@ export default function GameHUD({
           touchLastRef.current = null;
         }}
       />
+
+      {/* Touch-only Virtual Movement Thumbstick on narrow viewports */}
+      <div
+        aria-label="Movement thumbstick"
+        className="fixed bottom-40 left-3.5 w-24 h-24 rounded-full sm:hidden pointer-events-auto touch-none flex items-center justify-center"
+        style={{
+          background: 'rgba(11, 14, 18, 0.42)',
+          border: `1.5px solid ${stickOffset.sprint ? 'rgba(244, 198, 92, 0.85)' : 'rgba(214, 178, 114, 0.42)'}`,
+        }}
+        onTouchStart={(e) => {
+          const t = e.changedTouches[0];
+          if (!t) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const cx = rect.left + rect.width * 0.5;
+          const cy = rect.top + rect.height * 0.5;
+          stickRef.current = { id: t.identifier, cx, cy, maxR: rect.width * 0.42 };
+        }}
+        onTouchMove={(e) => {
+          const s = stickRef.current;
+          if (!s) return;
+          const t = Array.from(e.changedTouches).find((item) => item.identifier === s.id);
+          if (!t) return;
+          let ox = t.clientX - s.cx;
+          let oy = t.clientY - s.cy;
+          const dist = Math.hypot(ox, oy);
+          if (dist > s.maxR) {
+            ox = (ox / dist) * s.maxR;
+            oy = (oy / dist) * s.maxR;
+          }
+          const nx = ox / s.maxR;
+          const nz = -oy / s.maxR;
+          const sprint = nz > 0.82 && Math.hypot(nx, nz) > 0.85;
+          setStickOffset({ x: ox, y: oy, sprint });
+          onTouchMove(nx, nz);
+        }}
+        onTouchEnd={() => {
+          stickRef.current = null;
+          setStickOffset({ x: 0, y: 0, sprint: false });
+          onTouchMove(0, 0);
+        }}
+        onTouchCancel={() => {
+          stickRef.current = null;
+          setStickOffset({ x: 0, y: 0, sprint: false });
+          onTouchMove(0, 0);
+        }}
+      >
+        <div
+          className="w-9 h-9 rounded-full border border-[#d6b272]/80 bg-[#d6b272]/35 pointer-events-none"
+          style={{
+            transform: `translate3d(${stickOffset.x}px, ${stickOffset.y}px, 0)`,
+          }}
+        />
+      </div>
 
       {/* Touch-only compact fallback controls on narrow viewports */}
       <div className="fixed bottom-32 right-3 flex sm:hidden flex-col gap-1.5 pointer-events-auto">

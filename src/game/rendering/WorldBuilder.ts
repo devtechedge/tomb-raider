@@ -41,6 +41,7 @@ export interface WorldRefs {
   godRays: THREE.Mesh[];
   godRayMats: THREE.ShaderMaterial[];
   pennants: THREE.Mesh[];
+  foliageGroups: THREE.Group[];
   braziers: THREE.PointLight[];
   birds: THREE.Group[];
   dustPoints: THREE.Points;
@@ -790,54 +791,261 @@ function buildLeverMesh(bronzeMat: THREE.Material, brassMat: THREE.Material, sha
   return g;
 }
 
-function buildRelicMesh(brassMat: THREE.Material): THREE.Group {
+function buildRelicMesh(brassMat: THREE.Material, variantIdx: number, sparkTex: THREE.Texture): THREE.Group {
   const g = new THREE.Group();
-  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.26, 0), brassMat);
-  const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(0.4, 0.032, 6, 20),
-    new THREE.MeshStandardMaterial({
-      color: 0xf4cf78,
-      emissive: 0xd99b38,
-      emissiveIntensity: 0.75,
-      metalness: 0.92,
-      roughness: 0.18,
+  const goldMat = new THREE.MeshStandardMaterial({
+    color: 0xf4cf78,
+    emissive: 0xc98c2c,
+    emissiveIntensity: 0.42,
+    metalness: 0.94,
+    roughness: 0.16,
+  });
+  const jadeMat = new THREE.MeshStandardMaterial({
+    color: 0x3b8f7e,
+    emissive: 0x164a42,
+    emissiveIntensity: 0.25,
+    roughness: 0.22,
+    metalness: 0.18,
+  });
+  const mode = variantIdx % 3;
+  if (mode === 0) {
+    // Engraved golden astrolabe armillary disc
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.04, 20), brassMat);
+    disc.rotation.x = Math.PI / 2;
+    const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.032, 8, 28), goldMat);
+    const meridian = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.02, 8, 24), brassMat);
+    meridian.rotation.y = Math.PI / 2;
+    const pointer = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.56, 6), goldMat);
+    pointer.rotation.z = 0.45;
+    g.add(disc, outerRing, meridian, pointer);
+  } else if (mode === 1) {
+    // Carved jade & gold-inlaid scarab/talisman medallion
+    const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.042, 8, 18), goldMat);
+    const stone = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 1), jadeMat);
+    stone.scale.set(0.85, 1.15, 0.48);
+    const crown = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.018, 6, 12), brassMat);
+    crown.position.y = 0.28;
+    g.add(bezel, stone, crown);
+  } else {
+    // Ceremonial banded golden vessel / tablet relic
+    const pts = [
+      new THREE.Vector2(0.0, -0.26),
+      new THREE.Vector2(0.12, -0.24),
+      new THREE.Vector2(0.2, -0.05),
+      new THREE.Vector2(0.16, 0.14),
+      new THREE.Vector2(0.09, 0.24),
+      new THREE.Vector2(0.14, 0.3),
+    ];
+    const vase = new THREE.Mesh(new THREE.LatheGeometry(pts, 18), brassMat);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.022, 6, 20), goldMat);
+    band.rotation.x = Math.PI / 2;
+    band.position.y = -0.04;
+    const halo = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.018, 6, 22), goldMat);
+    halo.rotation.x = Math.PI / 3;
+    g.add(vase, band, halo);
+  }
+  const glint = new THREE.Sprite(
+    new THREE.SpriteMaterial({
+      map: sparkTex,
+      color: 0xffe49c,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
     })
   );
-  const innerRing = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.02, 6, 16), brassMat);
-  innerRing.rotation.x = Math.PI / 3;
-  g.add(core, ring, innerRing);
+  glint.scale.set(0.9, 0.9, 1);
+  g.add(glint);
   return g;
 }
 
-function buildShardMesh(): THREE.Group {
+function buildShardMesh(isSoftwareGl: boolean, sparkTex: THREE.Texture): THREE.Group {
   const g = new THREE.Group();
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0x76e0d4,
-    emissive: 0x39b8ab,
-    emissiveIntensity: 0.85,
-    roughness: 0.12,
-    metalness: 0.45,
+  // Multi-faceted quartz/diamond bipyramid with physical refraction on GPU
+  const crystalMat = new THREE.MeshPhysicalMaterial({
+    color: 0x8ef0e8,
+    emissive: 0x269b94,
+    emissiveIntensity: 0.45,
+    roughness: 0.08,
+    metalness: 0.05,
+    ior: 2.08,
+    thickness: 0.65,
+    transmission: isSoftwareGl ? 0 : 0.88,
+    transparent: true,
+    opacity: isSoftwareGl ? 0.78 : 1.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+    iridescence: 0.68,
+    iridescenceIOR: 1.45,
+    attenuationColor: new THREE.Color(0x28b8b0),
+    attenuationDistance: 0.75,
   });
-  const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), mat);
-  crystal.scale.set(0.75, 1.45, 0.75);
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.022, 6, 16), mat);
+  const crystalGeo = new THREE.OctahedronGeometry(0.24, 1);
+  crystalGeo.scale(0.68, 1.52, 0.68);
+  const crystal = new THREE.Mesh(crystalGeo, crystalMat);
+  crystal.castShadow = true;
+
+  // Inner luminous mineral core visible through transmissive facets
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: 0xd8fff9,
+    transparent: true,
+    opacity: 0.85,
+  });
+  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), coreMat);
+  core.scale.set(0.65, 1.35, 0.65);
+
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(0.3, 0.018, 6, 20),
+    new THREE.MeshStandardMaterial({ color: 0xe6c37a, metalness: 0.92, roughness: 0.22 })
+  );
   ring.rotation.x = Math.PI / 2;
-  g.add(crystal, ring);
+
+  const glint = new THREE.Sprite(
+    new THREE.SpriteMaterial({
+      map: sparkTex,
+      color: 0x9cf7f0,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  glint.scale.set(0.75, 0.75, 1);
+  glint.position.y = 0.08;
+
+  g.add(crystal, core, ring, glint);
   return g;
 }
 
-function buildHangingVine(parent: THREE.Group, mat: THREE.Material, x: number, y: number, z: number, len: number, seed: number): void {
+function buildHangingVine(parent: THREE.Group, mat: THREE.Material, x: number, y: number, z: number, len: number, seed: number): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
   const pts = [
     new THREE.Vector3(0, 0, 0),
-    new THREE.Vector3(Math.sin(seed) * 0.25, -len * 0.35, Math.cos(seed) * 0.2),
-    new THREE.Vector3(Math.cos(seed * 1.4) * 0.32, -len * 0.7, Math.sin(seed * 1.2) * 0.25),
-    new THREE.Vector3(Math.sin(seed * 2.1) * 0.18, -len, Math.cos(seed * 1.9) * 0.15),
+    new THREE.Vector3(Math.sin(seed) * 0.24, -len * 0.35, Math.cos(seed) * 0.18),
+    new THREE.Vector3(Math.cos(seed * 1.4) * 0.3, -len * 0.7, Math.sin(seed * 1.2) * 0.22),
+    new THREE.Vector3(Math.sin(seed * 2.1) * 0.18, -len, Math.cos(seed * 1.9) * 0.14),
   ];
   const curve = new THREE.CatmullRomCurve3(pts);
-  const geo = new THREE.TubeGeometry(curve, 10, 0.032, 5, false);
-  const m = new THREE.Mesh(geo, mat);
-  m.position.set(x, y, z);
-  parent.add(m);
+  const geo = new THREE.TubeGeometry(curve, 10, 0.028, 5, false);
+  const stem = new THREE.Mesh(geo, mat);
+  g.add(stem);
+
+  const leafGeo = new THREE.ConeGeometry(0.085, 0.22, 4);
+  leafGeo.scale(1.0, 1.0, 0.28);
+  const leafCount = Math.max(4, Math.floor(len * 2.2));
+  for (let i = 1; i < leafCount; i++) {
+    const t = i / leafCount;
+    const p = curve.getPoint(t);
+    const leaf = new THREE.Mesh(leafGeo, mat);
+    leaf.position.copy(p);
+    leaf.rotation.set(0.5 + Math.sin(seed + i) * 0.4, i * 2.1 + seed, Math.cos(seed + i) * 0.65);
+    g.add(leaf);
+  }
+  parent.add(g);
+  return g;
+}
+
+function buildDesertFern(
+  parent: THREE.Group,
+  leafMat: THREE.Material,
+  x: number,
+  y: number,
+  z: number,
+  scale: number,
+  seed: number
+): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  const frondGeo = new THREE.BoxGeometry(0.14, 0.018, 0.95);
+  frondGeo.translate(0, 0, 0.45);
+  const count = 9;
+  for (let i = 0; i < count; i++) {
+    const ang = (i / count) * Math.PI * 2 + seed;
+    const f = new THREE.Mesh(frondGeo, leafMat);
+    const tier = i % 2 === 0 ? 0.42 : 0.72;
+    f.rotation.y = ang;
+    f.rotation.x = -tier;
+    f.scale.setScalar(scale * (0.8 + (i % 3) * 0.14));
+    f.castShadow = true;
+    g.add(f);
+  }
+  parent.add(g);
+  return g;
+}
+
+function buildGnarledShrub(
+  parent: THREE.Group,
+  barkMat: THREE.Material,
+  leafMat: THREE.Material,
+  x: number,
+  y: number,
+  z: number,
+  scale: number,
+  seed: number
+): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  const trunkCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(Math.sin(seed) * 0.18, 0.55 * scale, Math.cos(seed) * 0.14),
+    new THREE.Vector3(Math.cos(seed) * 0.28, 1.15 * scale, -Math.sin(seed) * 0.2),
+  ]);
+  const trunk = new THREE.Mesh(new THREE.TubeGeometry(trunkCurve, 8, 0.095 * scale, 6, false), barkMat);
+  trunk.castShadow = true;
+  g.add(trunk);
+
+  const tuftGeo = new THREE.ConeGeometry(0.32 * scale, 0.24 * scale, 6);
+  const branchCount = 4;
+  for (let i = 0; i < branchCount; i++) {
+    const a = (i / branchCount) * Math.PI * 2 + seed;
+    const bPts = [
+      trunkCurve.getPoint(0.55 + (i % 2) * 0.35),
+      new THREE.Vector3(
+        Math.cos(a) * 0.65 * scale,
+        (1.25 + (i % 2) * 0.28) * scale,
+        Math.sin(a) * 0.65 * scale
+      ),
+    ];
+    const bGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(bPts), 5, 0.04 * scale, 5, false);
+    g.add(new THREE.Mesh(bGeo, barkMat));
+    // Layered flat botanical leaf fans (never spheres)
+    for (let k = 0; k < 3; k++) {
+      const fan = new THREE.Mesh(tuftGeo, leafMat);
+      fan.position.copy(bPts[1]).add(new THREE.Vector3((k - 1) * 0.18 * scale, k * 0.07 * scale, Math.sin(k + a) * 0.14 * scale));
+      fan.rotation.set(0.18 * (k - 1), a + k * 0.8, 0.12);
+      fan.scale.set(1.25, 0.5, 0.95);
+      fan.castShadow = true;
+      g.add(fan);
+    }
+  }
+  parent.add(g);
+  return g;
+}
+
+function buildCisternReeds(
+  parent: THREE.Group,
+  reedMat: THREE.Material,
+  x: number,
+  y: number,
+  z: number,
+  seed: number
+): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  const bladeGeo = new THREE.CylinderGeometry(0.012, 0.028, 1.35, 5);
+  bladeGeo.translate(0, 0.65, 0);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + seed;
+    const rad = 0.08 + (i % 3) * 0.11;
+    const b = new THREE.Mesh(bladeGeo, reedMat);
+    b.position.set(Math.cos(a) * rad, 0, Math.sin(a) * rad);
+    b.rotation.set(Math.sin(a) * 0.16, a, Math.cos(a) * 0.16);
+    b.scale.y = 0.72 + (i % 4) * 0.16;
+    g.add(b);
+  }
+  parent.add(g);
+  return g;
 }
 
 export function buildWorld(
@@ -969,8 +1177,9 @@ export function buildWorld(
   });
   const pennantMat = new THREE.MeshStandardMaterial({
     color: 0x8d3a20,
-    map: textures.fabric.map,
-    normalMap: textures.fabric.normalMap,
+    map: textures.linen.map,
+    normalMap: textures.linen.normalMap,
+    roughnessMap: textures.linen.roughnessMap,
     roughness: 0.94,
     side: THREE.DoubleSide,
   });
@@ -1007,6 +1216,7 @@ export function buildWorld(
   const godRays: THREE.Mesh[] = [];
   const godRayMats: THREE.ShaderMaterial[] = [];
   const pennants: THREE.Mesh[] = [];
+  const foliageGroups: THREE.Group[] = [];
   const braziers: THREE.PointLight[] = [];
   const birds: THREE.Group[] = [];
   const astrolabeRings: THREE.Mesh[] = [];
@@ -1232,11 +1442,38 @@ export function buildWorld(
   }
   group.add(ladderG);
 
-  // Hanging roots/vines draping from Arch 1 & Arch 2
-  buildHangingVine(group, vineMat, -4.5, 12.2, -11.6, 3.6, 0.7);
-  buildHangingVine(group, vineMat, 5.2, 12.2, -12.2, 2.9, 1.9);
-  buildHangingVine(group, vineMat, -5.6, 12.8, -27.8, 4.1, 2.7);
-  buildHangingVine(group, vineMat, 4.4, 12.8, -28.4, 3.2, 3.9);
+  // Hanging leafed vines draping from Arch 1 & Arch 2 + canyon ferns & gnarled desert shrubs
+  foliageGroups.push(buildHangingVine(group, vineMat, -4.5, 12.2, -11.6, 3.6, 0.7));
+  foliageGroups.push(buildHangingVine(group, vineMat, 5.2, 12.2, -12.2, 2.9, 1.9));
+  foliageGroups.push(buildHangingVine(group, vineMat, -5.6, 12.8, -27.8, 4.1, 2.7));
+  foliageGroups.push(buildHangingVine(group, vineMat, 4.4, 12.8, -28.4, 3.2, 3.9));
+  const fernCoords: [number, number, number, number, number][] = [
+    [-7.6, 0, -3.2, 0.92, 0.4],
+    [6.4, 0, -6.5, 1.08, 1.8],
+    [10.2, 0, -10.8, 0.85, 2.6],
+    [-9.4, 0, -24.5, 1.0, 0.9],
+    [9.8, 0, -31.2, 0.95, 3.1],
+    [-11.2, 0, -39.0, 1.15, 1.2],
+    [10.8, 0, -39.6, 0.9, 2.2],
+  ];
+  for (const [fx, fy, fz, fs, fseed] of fernCoords) {
+    foliageGroups.push(buildDesertFern(group, vineMat, fx, fy, fz, fs, fseed));
+  }
+  foliageGroups.push(buildGnarledShrub(group, timberMat, vineMat, -12.5, 1.0, -8.5, 1.15, 0.8));
+  foliageGroups.push(buildGnarledShrub(group, timberMat, vineMat, 13.8, 2.2, -24.2, 1.28, 2.4));
+  foliageGroups.push(buildGnarledShrub(group, timberMat, vineMat, 12.2, 0, -3.8, 0.95, 1.6));
+  // Subtle damp moss cushions flanking travertine curb edges
+  for (const [mx, mz, mr] of [
+    [-3.1, -6.8, 0.72],
+    [3.0, -9.2, 0.65],
+    [-3.2, -29.5, 0.82],
+    [3.3, -36.4, 0.7],
+  ]) {
+    const moss = new THREE.Mesh(new THREE.CylinderGeometry(mr, mr * 1.15, 0.06, 9), vineMat);
+    moss.position.set(mx, 0.02, mz);
+    moss.scale.set(1.3, 1.0, 0.85);
+    group.add(moss);
+  }
 
   // Grapple Anchor #1 over the collapsed aqueduct
   const g1Pos = { x: 0, y: 6.4, z: -18.0 };
@@ -1280,26 +1517,42 @@ export function buildWorld(
     pennants.push(pMesh);
   }
 
-  // Articulated flapping canyon birds circling overhead
-  const birdMat = new THREE.MeshBasicMaterial({ color: 0x261f19, side: THREE.DoubleSide });
-  const bodyGeo = new THREE.ConeGeometry(0.14, 0.56, 5);
+  // Articulated soaring canyon birds with inner/outer tapered wing segments & fanned tail
+  const birdMat = new THREE.MeshStandardMaterial({ color: 0x2a2018, roughness: 0.75, side: THREE.DoubleSide });
+  const bodyGeo = new THREE.ConeGeometry(0.12, 0.62, 6);
   bodyGeo.rotateX(Math.PI / 2);
-  const wingGeo = new THREE.PlaneGeometry(0.68, 0.24);
-  wingGeo.rotateX(-Math.PI / 2);
+  const tailGeo = new THREE.ConeGeometry(0.16, 0.34, 4);
+  tailGeo.scale(1.2, 0.14, 1.0);
+  tailGeo.rotateX(-Math.PI / 2);
+  const innerWingGeo = new THREE.PlaneGeometry(0.42, 0.28);
+  innerWingGeo.rotateX(-Math.PI / 2);
+  const outerWingGeo = new THREE.ConeGeometry(0.14, 0.44, 3);
+  outerWingGeo.scale(1.0, 1.0, 0.12);
   for (let i = 0; i < 7; i++) {
     const bg = new THREE.Group();
     const body = new THREE.Mesh(bodyGeo, birdMat);
+    const tail = new THREE.Mesh(tailGeo, birdMat);
+    tail.position.set(0, 0, -0.34);
+
     const leftPivot = new THREE.Group();
-    const lWing = new THREE.Mesh(wingGeo, birdMat);
-    lWing.position.set(-0.34, 0, 0);
-    leftPivot.add(lWing);
+    const lInner = new THREE.Mesh(innerWingGeo, birdMat);
+    lInner.position.set(-0.21, 0, 0);
+    const lOuter = new THREE.Mesh(outerWingGeo, birdMat);
+    lOuter.rotation.z = Math.PI / 2;
+    lOuter.position.set(-0.6, 0.02, -0.04);
+    leftPivot.add(lInner, lOuter);
     leftPivot.name = 'leftWing';
+
     const rightPivot = new THREE.Group();
-    const rWing = new THREE.Mesh(wingGeo, birdMat);
-    rWing.position.set(0.34, 0, 0);
-    rightPivot.add(rWing);
+    const rInner = new THREE.Mesh(innerWingGeo, birdMat);
+    rInner.position.set(0.21, 0, 0);
+    const rOuter = new THREE.Mesh(outerWingGeo, birdMat);
+    rOuter.rotation.z = -Math.PI / 2;
+    rOuter.position.set(0.6, 0.02, -0.04);
+    rightPivot.add(rInner, rOuter);
     rightPivot.name = 'rightWing';
-    bg.add(body, leftPivot, rightPivot);
+
+    bg.add(body, tail, leftPivot, rightPivot);
     bg.position.set((i - 3) * 4, 15.5 + (i % 3) * 2.2, -16 - i * 4);
     bg.userData = {
       angle: i * 1.0,
@@ -1469,8 +1722,21 @@ export function buildWorld(
     st.position.set(Math.cos(a) * rad, 15.8, -78 + Math.sin(a) * rad);
     group.add(st);
     if (i % 2 === 0) {
-      buildHangingVine(group, vineMat, Math.cos(a) * 6.3, 17.0, -78 + Math.sin(a) * 6.3, 4.8 + (i % 3) * 1.4, i * 1.4);
+      foliageGroups.push(buildHangingVine(group, vineMat, Math.cos(a) * 6.3, 17.0, -78 + Math.sin(a) * 6.3, 4.8 + (i % 3) * 1.4, i * 1.4));
     }
+  }
+  // Lush reeds flanking Zone 2 cistern water edges
+  for (const [rx, rz, rseed] of [
+    [-10.2, -64.5, 0.5],
+    [-10.4, -71.0, 1.4],
+    [-10.2, -84.0, 2.3],
+    [-10.5, -93.0, 3.1],
+    [10.2, -66.0, 0.8],
+    [10.4, -76.5, 2.0],
+    [10.2, -88.0, 2.9],
+    [10.3, -95.0, 3.7],
+  ]) {
+    foliageGroups.push(buildCisternReeds(group, vineMat, rx, -3.55, rz, rseed));
   }
 
   // Soft Fresnel Volumetric Oculus god-ray piercing the cistern
@@ -1841,15 +2107,16 @@ export function buildWorld(
   // =========================================================================
   // COLLECTIBLES: 9 Chronicle Relics & 6 Orrery Shards
   // =========================================================================
-  for (const r of CHRONICLE_RELICS) {
-    const rm = buildRelicMesh(brassMat);
+  for (let i = 0; i < CHRONICLE_RELICS.length; i++) {
+    const r = CHRONICLE_RELICS[i];
+    const rm = buildRelicMesh(brassMat, i, textures.sparkSprite);
     rm.position.set(r.position.x, r.position.y, r.position.z);
     group.add(rm);
     relicMeshes.set(r.id, rm);
     scannableMeshes.push({ id: r.id, obj: rm, baseEmissive: 0.75 });
   }
   for (const s of ORRERY_SHARDS) {
-    const sm = buildShardMesh();
+    const sm = buildShardMesh(isSoftwareGl, textures.sparkSprite);
     sm.position.set(s.position.x, s.position.y, s.position.z);
     group.add(sm);
     shardMeshes.set(s.id, sm);
@@ -1918,6 +2185,7 @@ export function buildWorld(
     godRays,
     godRayMats,
     pennants,
+    foliageGroups,
     braziers,
     birds,
     dustPoints,

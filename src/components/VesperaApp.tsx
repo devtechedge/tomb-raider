@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { GameEngine } from '../game/core/GameEngine';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { GameEngine, type ProjectionFrame } from '../game/core/GameEngine';
 import { createDefaultSaveData, ZONE_METADATA } from '../game/core/rules';
 import type { GameSettings, HudSnapshot, SaveData, UpgradeId, WeaponId } from '../game/types';
 import GameHUD from './GameHUD';
@@ -71,6 +71,7 @@ export default function VesperaApp() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
   const previousModalOriginRef = useRef<'title' | 'paused'>('title');
+  const projectionHandlerRef = useRef<((frame: ProjectionFrame) => void) | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [save, setSave] = useState<SaveData>(() => createDefaultSaveData());
@@ -84,6 +85,9 @@ export default function VesperaApp() {
       (snapshot) => setHud(snapshot),
       (nextSave) => setSave(nextSave)
     );
+    engine.setProjectionCallback((frame) => {
+      projectionHandlerRef.current?.(frame);
+    });
     engineRef.current = engine;
 
     const params = new URLSearchParams(window.location.search);
@@ -92,6 +96,7 @@ export default function VesperaApp() {
     }
 
     return () => {
+      engine.setProjectionCallback(null);
       engine.dispose();
       engineRef.current = null;
     };
@@ -118,6 +123,10 @@ export default function VesperaApp() {
   const handlePurchaseUpgrade = (id: UpgradeId) => {
     engineRef.current?.purchaseUpgrade(id);
   };
+
+  const registerProjection = useCallback((cb: ((frame: ProjectionFrame) => void) | null) => {
+    projectionHandlerRef.current = cb;
+  }, []);
 
   const handleSelectWeapon = (id: WeaponId) => {
     engineRef.current?.switchWeapon(id);
@@ -146,11 +155,13 @@ export default function VesperaApp() {
           hud={hud}
           muted={save.settings.muted}
           showTimer={save.settings.showSpeedrunTimer}
+          registerProjection={registerProjection}
           onPause={() => engineRef.current?.setMode('paused')}
           onRestart={() => engineRef.current?.startNewGame()}
           onToggleMute={() => handleUpdateSettings({ muted: !save.settings.muted })}
           onPhotoMode={() => engineRef.current?.setMode('photo')}
           onSelectWeapon={handleSelectWeapon}
+          onTouchMove={(dx, dz) => engineRef.current?.touchMove(dx, dz)}
           onTouchLook={(dx, dy) => engineRef.current?.touchLook(dx, dy)}
           onTouchAction={(action) => engineRef.current?.touchAction(action)}
         />

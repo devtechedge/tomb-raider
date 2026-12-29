@@ -16,6 +16,10 @@ export interface ProceduralTextureSet {
   timber: PBRMaterialMaps;
   mossyStone: PBRMaterialMaps;
   fabric: PBRMaterialMaps;
+  ripstop: PBRMaterialMaps;
+  twill: PBRMaterialMaps;
+  ribbedCotton: PBRMaterialMaps;
+  linen: PBRMaterialMaps;
   leather: PBRMaterialMaps;
   inscriptions: THREE.CanvasTexture;
   waterNormal: THREE.CanvasTexture;
@@ -538,7 +542,8 @@ function buildWeaveSet(
   size: number,
   baseRgb: [number, number, number],
   baseRough: number,
-  maxAniso: number
+  maxAniso: number,
+  pattern: 'plain' | 'ripstop' | 'twill' | 'ribbed' | 'linen' = 'plain'
 ): PBRMaterialMaps {
   const cCan = document.createElement('canvas');
   cCan.width = size;
@@ -557,20 +562,41 @@ function buildWeaveSet(
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const warp = Math.sin(u * Math.PI * 64) * 0.5 + 0.5;
-      const weft = Math.sin(v * Math.PI * 64) * 0.5 + 0.5;
       const wear = fbmTileable(u, v, 5, 3, 271);
-      const weave = (warp * 0.5 + weft * 0.5) * 0.35 + wear * 0.65;
+      let weave = 0.5;
+      if (pattern === 'ripstop') {
+        const fine = (Math.sin(u * Math.PI * 96) * 0.5 + 0.5) * 0.5 + (Math.sin(v * Math.PI * 96) * 0.5 + 0.5) * 0.5;
+        const gridU = Math.pow(Math.abs(Math.sin(u * Math.PI * 12)), 18);
+        const gridV = Math.pow(Math.abs(Math.sin(v * Math.PI * 12)), 18);
+        const rip = Math.max(gridU, gridV);
+        weave = fine * 0.45 + rip * 0.35 + wear * 0.2;
+      } else if (pattern === 'twill') {
+        const diag = Math.sin((u * 48 + v * 48) * Math.PI) * 0.5 + 0.5;
+        const cross = Math.sin((u * 96 - v * 24) * Math.PI) * 0.5 + 0.5;
+        weave = diag * 0.62 + cross * 0.16 + wear * 0.22;
+      } else if (pattern === 'ribbed') {
+        const rib = Math.sin(u * Math.PI * 64) * 0.5 + 0.5;
+        const micro = Math.sin(v * Math.PI * 128) * 0.5 + 0.5;
+        weave = rib * 0.72 + micro * 0.12 + wear * 0.16;
+      } else if (pattern === 'linen') {
+        const warp = Math.sin(u * Math.PI * 52 + fbmTileable(u, v, 8, 2, 13) * 0.8) * 0.5 + 0.5;
+        const weft = Math.sin(v * Math.PI * 52 + fbmTileable(u, v, 8, 2, 37) * 0.8) * 0.5 + 0.5;
+        weave = warp * 0.38 + weft * 0.38 + wear * 0.24;
+      } else {
+        const warp = Math.sin(u * Math.PI * 64) * 0.5 + 0.5;
+        const weft = Math.sin(v * Math.PI * 64) * 0.5 + 0.5;
+        weave = (warp * 0.5 + weft * 0.5) * 0.35 + wear * 0.65;
+      }
       heights[y * size + x] = weave;
 
       const idx = (y * size + x) * 4;
-      const shade = 0.8 + weave * 0.32;
+      const shade = 0.78 + weave * 0.34;
       cImg.data[idx] = Math.min(255, Math.round(baseRgb[0] * shade));
       cImg.data[idx + 1] = Math.min(255, Math.round(baseRgb[1] * shade));
       cImg.data[idx + 2] = Math.min(255, Math.round(baseRgb[2] * shade));
       cImg.data[idx + 3] = 255;
 
-      const rg = Math.round(Math.max(0.35, Math.min(0.98, baseRough + (0.5 - weave) * 0.14)) * 255);
+      const rg = Math.round(Math.max(0.35, Math.min(0.98, baseRough + (0.5 - weave) * 0.12)) * 255);
       rImg.data[idx] = rg;
       rImg.data[idx + 1] = rg;
       rImg.data[idx + 2] = rg;
@@ -581,7 +607,7 @@ function buildWeaveSet(
   rCtx.putImageData(rImg, 0, 0);
   return {
     map: configureTexture(cCan, true, 1, 1, maxAniso),
-    normalMap: configureTexture(createNormalFromHeight(heights, size, 2.4), false, 1, 1, maxAniso),
+    normalMap: configureTexture(createNormalFromHeight(heights, size, pattern === 'plain' ? 2.4 : 3.2), false, 1, 1, maxAniso),
     roughnessMap: configureTexture(rCan, false, 1, 1, maxAniso),
   };
 }
@@ -688,8 +714,12 @@ export function createProceduralTextureSet(
   const verdigrisBronze = buildBronzeSet(size, 101, 0.72, maxAniso);
   const polishedBrass = buildBronzeSet(size, 131, 0.14, maxAniso);
   const timber = buildTimberSet(size, maxAniso);
-  const fabric = buildWeaveSet(size, [82, 86, 72], 0.92, maxAniso);
-  const leather = buildWeaveSet(size, [86, 56, 36], 0.54, maxAniso);
+  const ripstop = buildWeaveSet(size, [88, 94, 76], 0.9, maxAniso, 'ripstop');
+  const twill = buildWeaveSet(size, [118, 104, 82], 0.88, maxAniso, 'twill');
+  const ribbedCotton = buildWeaveSet(size, [212, 200, 180], 0.92, maxAniso, 'ribbed');
+  const linen = buildWeaveSet(size, [186, 166, 134], 0.94, maxAniso, 'linen');
+  const fabric = ripstop;
+  const leather = buildWeaveSet(size, [96, 62, 38], 0.56, maxAniso, 'plain');
   const inscriptions = buildInscriptionTexture(maxAniso);
   const waterNormal = buildWaterNormal(size, maxAniso);
   const contactShadow = buildSoftSprite('rgba(6,7,10,0.72)', 'rgba(6,7,10,0.28)');
@@ -706,7 +736,10 @@ export function createProceduralTextureSet(
       verdigrisBronze,
       polishedBrass,
       timber,
-      fabric,
+      ripstop,
+      twill,
+      ribbedCotton,
+      linen,
       leather,
     ];
     for (const s of sets) {
@@ -731,6 +764,10 @@ export function createProceduralTextureSet(
     timber,
     mossyStone,
     fabric,
+    ripstop,
+    twill,
+    ribbedCotton,
+    linen,
     leather,
     inscriptions,
     waterNormal,

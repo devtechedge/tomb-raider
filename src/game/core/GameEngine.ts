@@ -3,6 +3,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SoundEngine } from '../audio/SoundEngine';
 import { CharacterRig } from '../rendering/CharacterRig';
 import { createProceduralTextureSet, type ProceduralTextureSet } from '../rendering/TextureFactory';
@@ -43,6 +44,14 @@ import {
   ZONE_METADATA,
 } from './rules';
 
+export interface ProjectionFrame {
+  cameraYaw: number;
+  objectiveBearing: number | null;
+  campfireBearing: number | null;
+  prompt: { sx: number; sy: number; visible: boolean } | null;
+  weakpoints: WeakpointScreenMarker[];
+}
+
 // Zero-GC scratch objects outside render loop
 const _aimDir = new THREE.Vector3();
 const _shotOrigin = new THREE.Vector3();
@@ -51,21 +60,25 @@ const _proj = new THREE.Vector3();
 const _wpPos = new THREE.Vector3();
 const _wristPos = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
-const _zone1Bg = new THREE.Color(0xc8a982);
-const _zone2Bg = new THREE.Color(0x13202e);
-const _zone3Bg = new THREE.Color(0x171411);
-const _zone1Fog = new THREE.Color(0xc59f72);
-const _zone2Fog = new THREE.Color(0x11202e);
-const _zone3Fog = new THREE.Color(0x191410);
-const _zone1Zenith = new THREE.Color(0x3a6a98);
-const _zone2Zenith = new THREE.Color(0x0c1826);
-const _zone3Zenith = new THREE.Color(0x110e0c);
-const _zone1Horizon = new THREE.Color(0xe6be8a);
-const _zone2Horizon = new THREE.Color(0x284d59);
-const _zone3Horizon = new THREE.Color(0x36281c);
-const _zone1Ground = new THREE.Color(0x5b4029);
-const _zone2Ground = new THREE.Color(0x0e1c24);
-const _zone3Ground = new THREE.Color(0x120e0b);
+const _shellColor = new THREE.Color();
+const _shellEuler = new THREE.Euler();
+const _shellQuat = new THREE.Quaternion();
+const _shellScale = new THREE.Vector3();
+const _zone1Bg = new THREE.Color(0xe4c39a);
+const _zone2Bg = new THREE.Color(0x162636);
+const _zone3Bg = new THREE.Color(0x1c1713);
+const _zone1Fog = new THREE.Color(0xe4c39a);
+const _zone2Fog = new THREE.Color(0x142636);
+const _zone3Fog = new THREE.Color(0x1f1914);
+const _zone1Zenith = new THREE.Color(0x5292c8);
+const _zone2Zenith = new THREE.Color(0x0f2030);
+const _zone3Zenith = new THREE.Color(0x16110e);
+const _zone1Horizon = new THREE.Color(0xf2d1a0);
+const _zone2Horizon = new THREE.Color(0x325e6b);
+const _zone3Horizon = new THREE.Color(0x463222);
+const _zone1Ground = new THREE.Color(0x9a6d44);
+const _zone2Ground = new THREE.Color(0x12232c);
+const _zone3Ground = new THREE.Color(0x19130e);
 const _targetBg = new THREE.Color();
 const _targetFog = new THREE.Color();
 const _dummyMat = new THREE.Matrix4();
@@ -126,13 +139,13 @@ const PostGradeShader = {
         col = vec3(col.r * 0.86, col.g * 0.95, col.b * 1.16);
       }
 
-      // Vignette + low-HP crimson pulse
-      float vig = smoothstep(0.44, 0.92, dist);
-      col *= 1.0 - vig * (0.24 + uFocus * 0.25);
+      // Gentle vignette (bright sunlit corners) + low-HP crimson pulse
+      float vig = smoothstep(0.48, 0.96, dist);
+      col *= 1.0 - vig * (0.12 + uFocus * 0.24);
       col = mix(col, vec3(0.55, 0.08, 0.05), clamp(vig * (uLowHp * 0.35 + uDamageFlash * 0.45), 0.0, 0.65));
 
       // Ultra-subtle film grain
-      col += (rand(vUv + fract(uTime)) - 0.5) * 0.012;
+      col += (rand(vUv + fract(uTime)) - 0.5) * 0.008;
 
       gl_FragColor = vec4(col, 1.0);
     }
@@ -186,12 +199,35 @@ export class GameEngine {
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly rimLight: THREE.DirectionalLight;
+  private readonly bounceLight: THREE.DirectionalLight;
   private readonly fog: THREE.FogExp2;
 
   // Pooled impact/spark particle system
   private readonly particleCount = 84;
   private readonly particleMesh: THREE.InstancedMesh;
   private readonly particles: Particle[] = [];
+
+  // Pooled brass pistol casings & red scattergun hulls
+  private readonly shellCount = 36;
+  private readonly shellMesh: THREE.InstancedMesh;
+  private readonly shells: {
+    active: boolean;
+    pos: THREE.Vector3;
+    vel: THREE.Vector3;
+    rot: THREE.Vector3;
+    rotVel: THREE.Vector3;
+    life: number;
+    maxLife: number;
+    floorY: number;
+    isHull: boolean;
+  }[] = [];
+  private shellCursor = 0;
+
+  // 60 FPS RAF projection callback (bypasses 13 Hz React HUD throttle)
+  private onProjectionFrame: ((frame: ProjectionFrame) => void) | null = null;
+  private promptWorldPos: THREE.Vector3 | null = new THREE.Vector3();
+  private hasPromptWorldPos = false;
+  private virtualSprint = false;
   private particleCursor = 0;
 
   // Dropped ammo pickups
@@ -331,7 +367,7 @@ export class GameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.88;
+    this.renderer.toneMappingExposure = 1.24;
     const width = container.clientWidth || window.innerWidth;
     const height = Math.max(1, container.clientHeight || window.innerHeight);
     this.renderer.setSize(width, height);
@@ -345,7 +381,7 @@ export class GameEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = _zone1Bg.clone();
-    this.fog = new THREE.FogExp2(0x9b7955, 0.0125);
+    this.fog = new THREE.FogExp2(0xe4c39a, 0.0068);
     this.scene.fog = this.fog;
 
     const aspect = width / height;
@@ -373,12 +409,12 @@ export class GameEngine {
     envSkyGeo.dispose();
     envSkyMat.dispose();
 
-    // 3-point golden-hour lighting rig with 2048px shadow map + texel snapping
-    this.hemiLight = new THREE.HemisphereLight(0x5d8cb8, 0x422a18, 0.48);
+    // 3-point sunlit golden-hour canyon rig + warm sandstone upward bounce fill
+    this.hemiLight = new THREE.HemisphereLight(0x8ec5f0, 0xc89464, 1.12);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffb76e, 2.55);
-    this.sunLight.position.set(26, 20, -6);
+    this.sunLight = new THREE.DirectionalLight(0xffdcb0, 3.45);
+    this.sunLight.position.set(34, 42, 18);
     this.sunLight.castShadow =
       !this.isSoftwareGl && this.save.settings.graphicsQuality !== 'performance';
     const shadowSize = this.isSoftwareGl
@@ -387,38 +423,45 @@ export class GameEngine {
       ? 1024
       : 2048;
     this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
-    const d = 26;
+    const d = 28;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 90;
+    this.sunLight.shadow.camera.far = 110;
     this.sunLight.shadow.bias = -0.0005;
     this.sunLight.shadow.normalBias = 0.025;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.rimLight = new THREE.DirectionalLight(0x88b4d8, 0.65);
-    this.rimLight.position.set(-18, 12, -26);
+    this.rimLight = new THREE.DirectionalLight(0x9ec8eb, 0.85);
+    this.rimLight.position.set(-22, 18, -28);
     this.scene.add(this.rimLight);
+
+    // Shadowless warm sandstone floor bounce filling cliff overhangs and arch undersides
+    this.bounceLight = new THREE.DirectionalLight(0xe6b47e, 0.62);
+    this.bounceLight.position.set(-10, -14, 16);
+    this.scene.add(this.bounceLight);
 
     this.applyGraphicsQuality(this.save.settings.graphicsQuality);
 
-    // Lightweight EffectComposer on GPU (subtle bloom + shader color grade / focus / low-HP CA / grain)
+    // EffectComposer on GPU with calibrated bloom, grading shader, and explicit OutputPass (linear -> sRGB + ACES)
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       const renderPass = new RenderPass(this.scene, this.camera);
       const bloomPass = new UnrealBloomPass(
         new THREE.Vector2(Math.max(1, width >> 1), Math.max(1, height >> 1)),
         0.18,
-        0.42,
-        0.86
+        0.45,
+        0.92
       );
       this.gradePass = new ShaderPass(PostGradeShader);
+      const outputPass = new OutputPass();
       this.composer.addPass(renderPass);
       this.composer.addPass(bloomPass);
       this.composer.addPass(this.gradePass);
+      this.composer.addPass(outputPass);
     }
 
     this.character = new CharacterRig(this.textures);
@@ -450,6 +493,37 @@ export class GameEngine {
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+
+    // Pooled brass pistol casings & red scattergun hulls
+    const sGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.056, 7);
+    sGeo.rotateZ(Math.PI / 2);
+    const sMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.28,
+      metalness: 0.85,
+    });
+    this.shellMesh = new THREE.InstancedMesh(sGeo, sMat, this.shellCount);
+    this.shellMesh.frustumCulled = false;
+    this.scene.add(this.shellMesh);
+    _shellColor.setHex(0xd6a84a);
+    for (let i = 0; i < this.shellCount; i++) {
+      this.shells.push({
+        active: false,
+        pos: new THREE.Vector3(0, -100, 0),
+        vel: new THREE.Vector3(),
+        rot: new THREE.Vector3(),
+        rotVel: new THREE.Vector3(),
+        life: 0,
+        maxLife: 1.8,
+        floorY: 0,
+        isHull: false,
+      });
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.shellMesh.setMatrixAt(i, _dummyMat);
+      this.shellMesh.setColorAt(i, _shellColor);
+    }
+    this.shellMesh.instanceMatrix.needsUpdate = true;
+    if (this.shellMesh.instanceColor) this.shellMesh.instanceColor.needsUpdate = true;
 
     // Continuous rising campfire & brazier smoke plumes
     const smokeOrigins = this.world.smokeOrigins.length
@@ -938,15 +1012,20 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public setProjectionCallback(cb: ((frame: ProjectionFrame) => void) | null): void {
+    this.onProjectionFrame = cb;
+  }
+
   public touchMove(dx: number, dz: number): void {
     this.keys.delete('KeyW');
     this.keys.delete('KeyS');
     this.keys.delete('KeyA');
     this.keys.delete('KeyD');
-    if (dz > 0.25) this.keys.add('KeyW');
-    if (dz < -0.25) this.keys.add('KeyS');
-    if (dx < -0.25) this.keys.add('KeyA');
-    if (dx > 0.25) this.keys.add('KeyD');
+    if (dz > 0.22) this.keys.add('KeyW');
+    if (dz < -0.22) this.keys.add('KeyS');
+    if (dx < -0.22) this.keys.add('KeyA');
+    if (dx > 0.22) this.keys.add('KeyD');
+    this.virtualSprint = dz > 0.82 && Math.hypot(dx, dz) > 0.85;
   }
 
   public touchLook(dx: number, dy: number): void {
@@ -1011,6 +1090,9 @@ export class GameEngine {
     if (!shot.fired) return;
 
     this.character.triggerMuzzleFlash(shot.weapon, shot.barrelIndex);
+    if (shot.weapon === 'pistols' || shot.weapon === 'scattergun') {
+      this.ejectShellCasing(shot.weapon, shot.barrelIndex);
+    }
     this.sound.playWeaponFire(shot.weapon, this.combat.focusActive);
     this.cameraRig.addRecoil(
       shot.weapon === 'scattergun' ? 0.032 : 0.011,
@@ -1284,6 +1366,7 @@ export class GameEngine {
     }
 
     this.prompt = null;
+    this.hasPromptWorldPos = false;
     this.currentInteractAction = null;
     this.bossDorsalActive = false;
 
@@ -1292,6 +1375,10 @@ export class GameEngine {
       y: number,
       z: number
     ): { sx: number; sy: number; visible: boolean } => {
+      if (this.promptWorldPos) {
+        this.promptWorldPos.set(x, y, z);
+        this.hasPromptWorldPos = true;
+      }
       _proj.set(x, y, z).project(this.camera);
       if (_proj.z < -1 || _proj.z > 1) return { sx: 0.5, sy: 0.5, visible: false };
       return {
@@ -1472,16 +1559,28 @@ export class GameEngine {
     if (this.zone === 'zone1') {
       _targetBg.copy(darkness ? _zone3Bg : _zone1Bg);
       _targetFog.copy(darkness ? _zone3Fog : _zone1Fog);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.032 : 0.0125, 2.0, dt);
+      this.renderer.toneMappingExposure = THREE.MathUtils.damp(
+        this.renderer.toneMappingExposure,
+        darkness ? 0.96 : 1.24,
+        1.8,
+        dt
+      );
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.03 : 0.0068, 2.0, dt);
       this.sunLight.intensity = THREE.MathUtils.damp(
         this.sunLight.intensity,
-        darkness ? 0.25 : 2.55,
+        darkness ? 0.35 : 3.45,
         2.0,
         dt
       );
       this.hemiLight.intensity = THREE.MathUtils.damp(
         this.hemiLight.intensity,
-        darkness ? 0.18 : 0.48,
+        darkness ? 0.22 : 1.12,
+        2.0,
+        dt
+      );
+      this.bounceLight.intensity = THREE.MathUtils.damp(
+        this.bounceLight.intensity,
+        darkness ? 0.06 : 0.62,
         2.0,
         dt
       );
@@ -1490,50 +1589,74 @@ export class GameEngine {
       skyU.uGround.value.lerp(darkness ? _zone3Ground : _zone1Ground, lerpAmt);
       skyU.uCloudOpacity.value = THREE.MathUtils.damp(
         skyU.uCloudOpacity.value,
-        darkness ? 0.05 : 0.34,
+        darkness ? 0.05 : 0.32,
         1.5,
         dt
       );
     } else if (this.zone === 'zone2') {
       _targetBg.copy(_zone2Bg);
       _targetFog.copy(_zone2Fog);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.036 : 0.0185, 2.0, dt);
+      this.renderer.toneMappingExposure = THREE.MathUtils.damp(
+        this.renderer.toneMappingExposure,
+        darkness ? 0.88 : 1.04,
+        1.8,
+        dt
+      );
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.034 : 0.015, 2.0, dt);
       this.sunLight.intensity = THREE.MathUtils.damp(
         this.sunLight.intensity,
-        darkness ? 0.18 : 0.95,
+        darkness ? 0.22 : 1.25,
         2.0,
         dt
       );
       this.hemiLight.intensity = THREE.MathUtils.damp(
         this.hemiLight.intensity,
-        darkness ? 0.16 : 0.68,
+        darkness ? 0.18 : 0.78,
+        2.0,
+        dt
+      );
+      this.bounceLight.intensity = THREE.MathUtils.damp(
+        this.bounceLight.intensity,
+        darkness ? 0.04 : 0.28,
         2.0,
         dt
       );
       skyU.uZenith.value.lerp(_zone2Zenith, lerpAmt);
       skyU.uHorizon.value.lerp(_zone2Horizon, lerpAmt);
       skyU.uGround.value.lerp(_zone2Ground, lerpAmt);
-      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.12, 1.5, dt);
+      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.14, 1.5, dt);
     } else {
       _targetBg.copy(_zone3Bg);
       _targetFog.copy(_zone3Fog);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.034 : 0.015, 2.0, dt);
+      this.renderer.toneMappingExposure = THREE.MathUtils.damp(
+        this.renderer.toneMappingExposure,
+        darkness ? 0.92 : 1.1,
+        1.8,
+        dt
+      );
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.032 : 0.0125, 2.0, dt);
       this.sunLight.intensity = THREE.MathUtils.damp(
         this.sunLight.intensity,
-        darkness ? 0.22 : 1.15,
+        darkness ? 0.28 : 1.45,
         2.0,
         dt
       );
       this.hemiLight.intensity = THREE.MathUtils.damp(
         this.hemiLight.intensity,
-        darkness ? 0.2 : 0.62,
+        darkness ? 0.22 : 0.72,
+        2.0,
+        dt
+      );
+      this.bounceLight.intensity = THREE.MathUtils.damp(
+        this.bounceLight.intensity,
+        darkness ? 0.06 : 0.34,
         2.0,
         dt
       );
       skyU.uZenith.value.lerp(_zone3Zenith, lerpAmt);
       skyU.uHorizon.value.lerp(_zone3Horizon, lerpAmt);
       skyU.uGround.value.lerp(_zone3Ground, lerpAmt);
-      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.04, 1.5, dt);
+      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.05, 1.5, dt);
     }
 
     this.world.skyDome.position.set(this.camera.position.x, 0, this.camera.position.z);
@@ -1554,18 +1677,25 @@ export class GameEngine {
 
     // Shadow map texel snapping eliminates shimmering edges while moving
     const shadowMapRes = this.sunLight.shadow.mapSize.x || 1024;
-    const frustumWorldSize = 52;
+    const frustumWorldSize = 56;
     const texelSize = frustumWorldSize / shadowMapRes;
     const snapX = Math.floor(this.traversal.position.x / texelSize) * texelSize;
     const snapY = Math.floor(this.traversal.position.y / texelSize) * texelSize;
     const snapZ = Math.floor(this.traversal.position.z / texelSize) * texelSize;
     this.sunLight.target.position.set(snapX, snapY, snapZ);
-    this.sunLight.position.set(snapX + 26, snapY + 20, snapZ - 6);
+    // Keep high golden-hour sun elevation matching initial Zone 1 lighting setup
+    this.sunLight.position.set(snapX + 34, snapY + 42, snapZ + 18);
 
-    // Ambient motion (pennants, articulated flapping birds, dust, flames, smoke, embers)
+    // Ambient motion (pennants, lush wind-swaying foliage, articulated birds, dust, flames, smoke, embers)
     for (let i = 0; i < this.world.pennants.length; i++) {
       this.world.pennants[i].rotation.x = 0.14 + Math.sin(this.totalTime * 2.6 + i) * 0.12;
       this.world.pennants[i].rotation.z = Math.cos(this.totalTime * 1.8 + i) * 0.05;
+    }
+    for (let i = 0; i < this.world.foliageGroups.length; i++) {
+      const fg = this.world.foliageGroups[i];
+      const phase = i * 1.37;
+      fg.rotation.x = Math.sin(this.totalTime * 1.7 + phase) * 0.055;
+      fg.rotation.z = Math.cos(this.totalTime * 1.3 + phase) * 0.048;
     }
     for (const b of this.world.birds) {
       const ud = b.userData as {
@@ -1714,6 +1844,136 @@ export class GameEngine {
     }
   }
 
+  private ejectShellCasing(weapon: WeaponId, barrelIndex: number): void {
+    const s = this.shells[this.shellCursor];
+    this.shellCursor = (this.shellCursor + 1) % this.shellCount;
+    const isHull = weapon === 'scattergun';
+    const side = weapon === 'pistols' ? (barrelIndex % 2 === 0 ? -1 : 1) : 1;
+    const yaw = this.traversal.yaw;
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+    const fwdX = -Math.sin(yaw);
+    const fwdZ = -Math.cos(yaw);
+
+    s.active = true;
+    s.isHull = isHull;
+    s.life = 1.9;
+    s.maxLife = 1.9;
+    s.floorY = this.traversal.position.y + 0.025;
+    s.pos.set(
+      this.traversal.position.x + rightX * (0.28 * side) + fwdX * 0.38,
+      this.traversal.position.y + 1.32,
+      this.traversal.position.z + rightZ * (0.28 * side) + fwdZ * 0.38
+    );
+    const ejectSpeed = isHull ? 2.4 : 2.9;
+    s.vel.set(
+      rightX * side * (ejectSpeed + Math.random() * 0.8) + fwdX * (Math.random() - 0.5) * 0.6,
+      1.95 + Math.random() * 0.75,
+      rightZ * side * (ejectSpeed + Math.random() * 0.8) + fwdZ * (Math.random() - 0.5) * 0.6
+    );
+    s.rot.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+    s.rotVel.set(14 + Math.random() * 12, 8 + Math.random() * 8, 12 + Math.random() * 10);
+
+    _shellColor.setHex(isHull ? 0xb83324 : 0xdcb04c);
+    this.shellMesh.setColorAt(
+      (this.shellCursor + this.shellCount - 1) % this.shellCount,
+      _shellColor
+    );
+    if (this.shellMesh.instanceColor) this.shellMesh.instanceColor.needsUpdate = true;
+  }
+
+  private updateShellCasings(dt: number): void {
+    let anyChange = false;
+    for (let i = 0; i < this.shellCount; i++) {
+      const s = this.shells[i];
+      if (!s.active) continue;
+      anyChange = true;
+      s.life -= dt;
+      if (s.life <= 0) {
+        s.active = false;
+        _dummyMat.makeTranslation(0, -100, 0);
+        this.shellMesh.setMatrixAt(i, _dummyMat);
+        continue;
+      }
+      s.vel.y -= 13.5 * dt;
+      s.pos.addScaledVector(s.vel, dt);
+      if (s.pos.y < s.floorY) {
+        s.pos.y = s.floorY;
+        s.vel.y = Math.abs(s.vel.y) * 0.36;
+        s.vel.x *= 0.64;
+        s.vel.z *= 0.64;
+        s.rotVel.multiplyScalar(0.55);
+      }
+      s.rot.addScaledVector(s.rotVel, dt);
+      const fade = s.life < 0.35 ? s.life / 0.35 : 1.0;
+      const sx = (s.isHull ? 1.38 : 1.0) * fade;
+      const sy = (s.isHull ? 1.25 : 0.9) * fade;
+      _shellEuler.set(s.rot.x, s.rot.y, s.rot.z);
+      _shellQuat.setFromEuler(_shellEuler);
+      _shellScale.set(sx, sy, sy);
+      _dummyMat.compose(s.pos, _shellQuat, _shellScale);
+      this.shellMesh.setMatrixAt(i, _dummyMat);
+    }
+    if (anyChange) {
+      this.shellMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  private emitProjectionFrame(): void {
+    if (!this.onProjectionFrame || this.mode !== 'playing') return;
+
+    const p = this.traversal.position;
+    let promptProj: { sx: number; sy: number; visible: boolean } | null = null;
+    if (this.hasPromptWorldPos && this.promptWorldPos && this.prompt) {
+      _proj.copy(this.promptWorldPos).project(this.camera);
+      promptProj =
+        _proj.z >= -1 && _proj.z <= 1
+          ? { sx: (_proj.x + 1) * 0.5, sy: (1 - _proj.y) * 0.5, visible: true }
+          : { sx: 0.5, sy: 0.5, visible: false };
+    }
+
+    const weakpoints: WeakpointScreenMarker[] = [];
+    if (this.combat.focusActive || this.mouseDownRight) {
+      for (const e of this.enemies.enemies) {
+        if (e.state === 'dead' || e.zone !== this.zone) continue;
+        e.weakpointMesh.getWorldPosition(_wpPos);
+        _proj.copy(_wpPos).project(this.camera);
+        if (_proj.z >= -1 && _proj.z <= 1) {
+          weakpoints.push({
+            id: e.id,
+            x: (_proj.x + 1) * 0.5,
+            y: (1 - _proj.y) * 0.5,
+            visible: true,
+            critical: e.kind === 'sentinel' ? e.exposedVents || e.state === 'stagger' : true,
+          });
+        }
+      }
+    }
+
+    // Objective bearing: next gate / cistern altar / crown altar relative to world -Z (North = 0)
+    const objZ = this.zone === 'zone1' ? -38 : this.zone === 'zone2' ? -96 : -156;
+    const objectiveBearing = Math.atan2(0 - p.x, -(objZ - p.z));
+
+    // Nearest campfire bearing
+    let campfireBearing: number | null = null;
+    let bestCfDist = Infinity;
+    for (const cf of this.world.campfires) {
+      const d = Math.hypot(cf.position.x - p.x, cf.position.z - p.z);
+      if (d < bestCfDist) {
+        bestCfDist = d;
+        campfireBearing = Math.atan2(cf.position.x - p.x, -(cf.position.z - p.z));
+      }
+    }
+
+    this.onProjectionFrame({
+      cameraYaw: this.cameraRig.yaw,
+      objectiveBearing,
+      campfireBearing,
+      prompt: promptProj,
+      weakpoints,
+    });
+  }
+
   private stepSimulation(realDt: number): void {
     this.totalTime += realDt;
     this.ghostHp = THREE.MathUtils.damp(this.ghostHp, this.hp, 4.5, realDt);
@@ -1768,9 +2028,11 @@ export class GameEngine {
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
     const aiming = this.mouseDownRight || this.keys.has('KeyZ');
-    // Hold Shift >= 180ms activates Sprint cleanly (short tap triggers Dodge on keyup!)
+    // Hold Shift >= 180ms or push mobile thumbstick full forward activates Sprint cleanly
     const sprint =
-      this.shiftIsHeld && performance.now() - this.shiftDownAt >= 180 && !aiming;
+      (this.virtualSprint ||
+        (this.shiftIsHeld && performance.now() - this.shiftDownAt >= 180)) &&
+      !aiming;
     const crouch = this.keys.has('KeyC');
 
     this.character.getLeftWristWorldPosition(_wristPos);
@@ -1826,6 +2088,7 @@ export class GameEngine {
 
     this.updateCollectiblesAndInteractions(simDt);
     this.updateParticles(simDt);
+    this.updateShellCasings(realDt);
     this.updateAtmosphere(realDt);
 
     // Raycast height below Nadia for dynamic contact shadow scaling/fade
@@ -1995,6 +2258,7 @@ export class GameEngine {
     }
 
     this.renderFrame();
+    this.emitProjectionFrame();
 
     this.hudEmitAccum += rawDt;
     if (this.hudEmitAccum >= 0.075) {
@@ -2169,6 +2433,8 @@ export class GameEngine {
     this.textures.dispose();
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();
+    this.shellMesh.geometry.dispose();
+    (this.shellMesh.material as THREE.Material).dispose();
     this.smokePoints.geometry.dispose();
     (this.smokePoints.material as THREE.Material).dispose();
     this.emberPoints.geometry.dispose();
