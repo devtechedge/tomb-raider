@@ -1,8 +1,20 @@
 import * as THREE from 'three';
-import { isMirrorAligned } from '../core/rules';
+import { raySphereIntersect, reflectDirection } from '../core/rules';
 import type { PhysicsWorld } from '../core/Physics';
 import type { WorldRefs } from '../rendering/WorldBuilder';
 import type { PuzzleDifficulty } from '../types';
+
+const _beamFrom = new THREE.Vector3();
+const _beamTo = new THREE.Vector3();
+const _beamMid = new THREE.Vector3();
+const _dir = new THREE.Vector3();
+const _receptorPos = new THREE.Vector3(0, 0.08, -103.65);
+
+const DEFAULT_MIRROR_YAWS = [
+  Math.PI / 8, // 3 clicks to PI/2 (+X toward mirror_2)
+  -Math.PI, // 2 clicks to -3*PI/4 (reflects +X to -Z toward mirror_3)
+  Math.atan2(-0.864, 0.504) - Math.PI / 4, // 2 clicks to exact bounce toward receptor
+];
 
 export class PuzzleSystem {
   public zone1GateOpen = false;
@@ -12,7 +24,9 @@ export class PuzzleSystem {
   public mirrorsAlignedCount = 0;
 
   private gate1Progress = 0;
+  private gate1CollisionCleared = false;
   private gate2Progress = 0;
+  private gate2CollisionCleared = false;
   private targetWaterY = -2.35;
 
   public onMechanismTrigger?: (message: string, tone?: 'neutral' | 'gold' | 'warning') => void;
@@ -26,9 +40,13 @@ export class PuzzleSystem {
     this.zone3RingsAligned = [false, false, false];
     this.mirrorsAlignedCount = 0;
     this.gate1Progress = 0;
+    this.gate1CollisionCleared = false;
     this.gate2Progress = 0;
+    this.gate2CollisionCleared = false;
     this.targetWaterY = -2.35;
 
+    world.gate1Mesh.position.y = 0;
+    world.gate2Mesh.position.y = 0;
     physics.setGateOpen('gate_1', false);
     physics.setGateOpen('gate_2', false);
 
@@ -49,9 +67,8 @@ export class PuzzleSystem {
       if (arm) arm.rotation.x = -0.45;
     }
 
-    const defaultYaws = [0.78, -0.45, 1.15];
     world.mirrors.forEach((m, i) => {
-      m.yaw = defaultYaws[i] ?? 0;
+      m.yaw = DEFAULT_MIRROR_YAWS[i] ?? 0;
       m.locked = false;
       m.receivesBeam = i === 0;
       const head = world.mirrorMeshes.get(m.id)?.getObjectByName('mirrorHead');
@@ -60,86 +77,226 @@ export class PuzzleSystem {
     world.mirrorBeams.forEach((b) => {
       b.visible = false;
     });
+
+    if (world.crownBeam) {
+      const mat = world.crownBeam.material as THREE.MeshBasicMaterial;
+      mat.opacity = 0.08;
+      world.crownBeam.scale.set(0.6, 0.35, 0.6);
+    }
+
+    this.evaluateMirrors(world, 'standard', physics, true);
   }
 
-  public rotateMirror(world: WorldRefs, mirrorId: string, difficulty: PuzzleDifficulty): void {
+  public getBossShieldMultiplier(): number {
+    const aligned = this.zone3RingsAligned.filter(Boolean).length;
+    if (aligned === 0) return 0.35;
+    if (aligned === 1) return 0.55;
+    if (aligned === 2) return 0.78;
+    return 1.0;
+  }
+
+  public rotateMirror(
+    world: WorldRefs,
+    mirrorId: string,
+    difficulty: PuzzleDifficulty,
+    physics?: PhysicsWorld
+  ): void {
     const mirror = world.mirrors.find((m) => m.id === mirrorId);
     if (!mirror) return;
+    if (mirror.locked) {
+      this.onMechanismTrigger?.('Prism locked on target — pull Reset Lever to unlock.', 'warning');
+      return;
+    }
     mirror.yaw += Math.PI / 8;
     const head = world.mirrorMeshes.get(mirrorId)?.getObjectByName('mirrorHead');
     if (head) {
       head.rotation.y = mirror.yaw;
     }
     this.onPlayStone?.();
-    this.evaluateMirrors(world, difficulty);
+    this.evaluateMirrors(world, difficulty, physics, false);
   }
 
-  public resetMirrors(world: WorldRefs, difficulty: PuzzleDifficulty): void {
-    const defaultYaws = [0.78, -0.45, 1.15];
+  public resetMirrors(world: WorldRefs, difficulty: PuzzleDifficulty, physics?: PhysicsWorld): void {
     world.mirrors.forEach((m, i) => {
-      m.yaw = defaultYaws[i] ?? 0;
+      m.yaw = DEFAULT_MIRROR_YAWS[i] ?? 0;
+      m.locked = false;
       const head = world.mirrorMeshes.get(m.id)?.getObjectByName('mirrorHead');
       if (head) head.rotation.y = m.yaw;
     });
+    this.zone2Solved = false;
     this.onPlayStone?.();
-    this.evaluateMirrors(world, difficulty);
+    this.evaluateMirrors(world, difficulty, physics, true);
     this.onMechanismTrigger?.('Prism mirrors reset to default azimuth.');
   }
 
-  public evaluateMirrors(world: WorldRefs, difficulty: PuzzleDifficulty): void {
+  /**
+   * True 3D raycast optical chain:
+   * - mirror_1 catches vertical oculus beam and emits horizontally along (sin(yaw), 0, cos(yaw))
+   * - mirror_2 & mirror_3 reflect incoming direction off horizontal normal (sin(yaw), 0, cos(yaw))
+   */
+  public evaluateMirrors(
+    world: WorldRefs,
+    difficulty: PuzzleDifficulty,
+    physics?: PhysicsWorld,
+    silent = false
+  ): void {
+    const hitRadius = difficulty === 'guided' ? 1.85 : difficulty === 'standard' ? 1.45 : 1.05;
     let aligned = 0;
-    let upstreamLit: boolean = true;
-    const anchors = [
-      new THREE.Vector3(0, 0.1, -78),
-      new THREE.Vector3(13.5, 0.1, -78),
-      new THREE.Vector3(13.5, 0.1, -96),
-      new THREE.Vector3(0, 1.3, -103.8),
-    ];
+
+    // Reset receivesBeam flag
+    for (let i = 0; i < world.mirrors.length; i++) {
+      world.mirrors[i].receivesBeam = i === 0;
+      const b = world.mirrorBeams[i];
+      if (b) b.visible = false;
+    }
+
+    let inDx = 0;
+    let inDy = -1;
+    let inDz = 0;
+    let currentLit = true;
 
     for (let i = 0; i < world.mirrors.length; i++) {
       const m = world.mirrors[i];
-      m.receivesBeam = upstreamLit;
-      const isAligned: boolean = upstreamLit && isMirrorAligned(m.yaw, m.targetYaw, difficulty);
-      m.locked = isAligned;
-      if (isAligned) aligned++;
-
       const beam = world.mirrorBeams[i];
-      if (beam) {
-        if (isAligned) {
-          const from = anchors[i];
-          const to = anchors[i + 1];
-          const mid = new THREE.Vector3().addVectors(from, to).multiplyScalar(0.5);
-          const len = from.distanceTo(to);
-          beam.position.copy(mid);
-          beam.scale.set(1, len, 1);
-          beam.lookAt(to);
-          beam.rotateX(Math.PI / 2);
-          beam.visible = true;
+      const glass = world.mirrorMeshes
+        .get(m.id)
+        ?.getObjectByName('mirrorGlass') as THREE.Mesh | undefined;
+
+      if (!currentLit) {
+        m.locked = false;
+        if (glass && glass.material instanceof THREE.MeshStandardMaterial) {
+          glass.material.emissiveIntensity = 0.04;
+        }
+        continue;
+      }
+
+      m.receivesBeam = true;
+      _beamFrom.set(m.position.x, m.position.y + 2.08, m.position.z);
+
+      // Compute outgoing ray direction
+      if (i === 0) {
+        // Primary sun-collector prism steers vertical sunlight horizontally
+        _dir.set(Math.sin(m.yaw), 0, Math.cos(m.yaw)).normalize();
+      } else {
+        // Secondary flat mirrors obey true law of reflection: R = D - 2(D·N)N
+        const nx = Math.sin(m.yaw);
+        const nz = Math.cos(m.yaw);
+        const r = reflectDirection(inDx, inDy, inDz, nx, 0, nz);
+        _dir.set(r.x, 0, r.z);
+        if (_dir.lengthSq() < 1e-6) {
+          _dir.set(nx, 0, nz);
+        }
+        _dir.normalize();
+      }
+
+      // Check maximum ray distance against walls
+      const maxRange = 36;
+      let hitDist = physics
+        ? physics.raycastWallDistance(
+            _beamFrom.x,
+            _beamFrom.y,
+            _beamFrom.z,
+            _dir.x,
+            _dir.y,
+            _dir.z,
+            maxRange
+          )
+        : maxRange;
+
+      let hitTarget = false;
+      const nextMirror = world.mirrors[i + 1];
+
+      if (nextMirror) {
+        const tMirror = raySphereIntersect(
+          _beamFrom.x,
+          _beamFrom.y,
+          _beamFrom.z,
+          _dir.x,
+          _dir.y,
+          _dir.z,
+          nextMirror.position.x,
+          nextMirror.position.y + 2.08,
+          nextMirror.position.z,
+          hitRadius,
+          hitDist + 0.5
+        );
+        if (tMirror !== null) {
+          hitDist = tMirror;
+          hitTarget = true;
+          _beamTo.set(
+            nextMirror.position.x,
+            nextMirror.position.y + 2.08,
+            nextMirror.position.z
+          );
         } else {
-          beam.visible = false;
+          _beamTo.copy(_beamFrom).addScaledVector(_dir, hitDist);
+        }
+      } else {
+        // Final bounce aims at Zone 2 Vault Receptor sphere
+        const tRec = raySphereIntersect(
+          _beamFrom.x,
+          _beamFrom.y,
+          _beamFrom.z,
+          _dir.x,
+          _dir.y,
+          _dir.z,
+          _receptorPos.x,
+          _receptorPos.y,
+          _receptorPos.z,
+          hitRadius + 0.35,
+          hitDist + 0.8
+        );
+        if (tRec !== null) {
+          hitDist = tRec;
+          hitTarget = true;
+          _beamTo.copy(_receptorPos);
+        } else {
+          _beamTo.copy(_beamFrom).addScaledVector(_dir, hitDist);
         }
       }
 
-      const glass = world.mirrorMeshes.get(m.id)?.getObjectByName('mirrorGlass') as THREE.Mesh | undefined;
-      if (glass && glass.material instanceof THREE.MeshStandardMaterial) {
-        glass.material.emissiveIntensity = isAligned ? 0.95 : upstreamLit ? 0.25 : 0.04;
+      // Position & orient physical beam cylinder from mirror to exact hit point
+      if (beam) {
+        _beamMid.addVectors(_beamFrom, _beamTo).multiplyScalar(0.5);
+        const len = Math.max(0.1, _beamFrom.distanceTo(_beamTo));
+        beam.position.copy(_beamMid);
+        beam.scale.set(hitTarget ? 1.15 : 0.72, len, hitTarget ? 1.15 : 0.72);
+        beam.lookAt(_beamTo);
+        beam.rotateX(Math.PI / 2);
+        beam.visible = true;
       }
 
-      upstreamLit = isAligned;
+      if (glass && glass.material instanceof THREE.MeshStandardMaterial) {
+        glass.material.emissiveIntensity = hitTarget ? 1.15 : 0.32;
+      }
+
+      if (hitTarget) {
+        aligned++;
+        m.locked = true;
+        inDx = _dir.x;
+        inDy = _dir.y;
+        inDz = _dir.z;
+        currentLit = true;
+      } else {
+        m.locked = false;
+        currentLit = false;
+      }
     }
 
     const prev = this.mirrorsAlignedCount;
     this.mirrorsAlignedCount = aligned;
-    if (aligned > prev && aligned < 3) {
+    if (!silent && aligned > prev && aligned < 3) {
       this.onPlayChime?.(523.25 + aligned * 120);
-      this.onMechanismTrigger?.(`Sunlight beam aligned (${aligned}/3)`, 'gold');
+      this.onMechanismTrigger?.(`Sunlight beam locked (${aligned}/3)`, 'gold');
     }
 
     if (aligned === 3 && !this.zone2Solved) {
       this.zone2Solved = true;
-      this.onPlayChime?.(783.99);
-      this.onPlayStone?.();
-      this.onMechanismTrigger?.('Vault receptor energized — Astrolabe passage open!', 'gold');
+      if (!silent) {
+        this.onPlayChime?.(783.99);
+        this.onPlayStone?.();
+        this.onMechanismTrigger?.('Vault receptor energized — Astrolabe passage open!', 'gold');
+      }
     }
   }
 
@@ -154,36 +311,51 @@ export class PuzzleSystem {
 
     if (lever.type === 'campfire') return 'campfire';
     if (lever.type === 'puzzle_reset') {
-      this.resetMirrors(world, difficulty);
+      this.resetMirrors(world, difficulty, physics);
       return 'activated';
     }
 
     if (lever.type === 'sluice_wheel') {
       this.zone2WaterLow = !this.zone2WaterLow;
-      this.targetWaterY = this.zone2WaterLow ? -3.45 : -2.35;
+      this.targetWaterY = this.zone2WaterLow ? -3.55 : -2.35;
       const arm = world.leverMeshes.get(lever.id)?.getObjectByName('leverArm');
       if (arm) arm.rotation.x = this.zone2WaterLow ? 0.45 : -0.45;
       this.onPlayStone?.();
       this.onMechanismTrigger?.(
-        this.zone2WaterLow ? 'Cistern sluice opened — water draining.' : 'Cistern sluice closed — basin refilling.',
+        this.zone2WaterLow
+          ? 'Cistern sluice opened — submerged basin draining.'
+          : 'Cistern sluice closed — basin refilling.',
         'gold'
       );
       return 'activated';
     }
 
     if (lever.activated) return 'noop';
+
+    if (lever.type === 'hydraulic_gate') {
+      const weightedCount = world.plates.filter((p) => p.zone === 'zone1' && p.weighted).length;
+      const totalZ1 = world.plates.filter((p) => p.zone === 'zone1').length;
+      if (weightedCount < totalZ1) {
+        this.onMechanismTrigger?.(
+          `Counterweights unlatched (${weightedCount}/${totalZ1}) — step on both stone plates first.`,
+          'warning'
+        );
+        return 'noop';
+      }
+      lever.activated = true;
+      const arm = world.leverMeshes.get(lever.id)?.getObjectByName('leverArm');
+      if (arm) arm.rotation.x = 0.55;
+      this.zone1GateOpen = true;
+      // Do NOT clear collision instantaneously — wait until rising gate clears y >= 2.15m
+      this.onPlayStone?.();
+      this.onPlayChime?.(587.33);
+      this.onMechanismTrigger?.('Hydraulic Gate rising — descend to the Cistern.', 'gold');
+      return 'activated';
+    }
+
     lever.activated = true;
     const arm = world.leverMeshes.get(lever.id)?.getObjectByName('leverArm');
     if (arm) arm.rotation.x = 0.55;
-
-    if (lever.type === 'hydraulic_gate') {
-      this.zone1GateOpen = true;
-      physics.setGateOpen('gate_1', true);
-      this.onPlayStone?.();
-      this.onPlayChime?.(587.33);
-      this.onMechanismTrigger?.('Hydraulic Gate unlatched — descend to the Cistern.', 'gold');
-      return 'activated';
-    }
 
     if (lever.type === 'astrolabe_ring') {
       const idx = Number(lever.targetId ?? '0');
@@ -191,7 +363,11 @@ export class PuzzleSystem {
       this.onPlayStone?.();
       this.onPlayChime?.(659.25 + idx * 80);
       const count = this.zone3RingsAligned.filter(Boolean).length;
-      this.onMechanismTrigger?.(`Celestial Ring locked (${count}/3)`, 'gold');
+      const pct = Math.round(this.getBossShieldMultiplier() * 100);
+      this.onMechanismTrigger?.(
+        `Celestial Ring locked (${count}/3) — Sentinel shield weakened (${pct}% dmg).`,
+        'gold'
+      );
       return 'activated';
     }
 
@@ -199,7 +375,7 @@ export class PuzzleSystem {
   }
 
   public update(dt: number, playerPos: THREE.Vector3, world: WorldRefs, physics: PhysicsWorld): void {
-    // Check pressure plates (stay weighted once stepped on so solo play never soft-locks)
+    // Check pressure plates (latch weighted once stepped on so solo play never soft-locks)
     for (const p of world.plates) {
       const d = Math.hypot(playerPos.x - p.position.x, playerPos.z - p.position.z);
       if (d <= p.radius && Math.abs(playerPos.y - p.position.y) < 1.2 && !p.weighted) {
@@ -207,8 +383,13 @@ export class PuzzleSystem {
         p.weighted = true;
         this.onPlayStone?.();
         this.onPlayChime?.(440);
-        const pressedCount = world.plates.filter((pl) => pl.weighted).length;
-        this.onMechanismTrigger?.(`Counterweight locked (${pressedCount}/${world.plates.length})`);
+        const pressedCount = world.plates.filter((pl) => pl.zone === p.zone && pl.weighted).length;
+        const total = world.plates.filter((pl) => pl.zone === p.zone).length;
+        this.onMechanismTrigger?.(
+          pressedCount >= total
+            ? `Both counterweights locked (${pressedCount}/${total}) — gate lever unlocked!`
+            : `Counterweight locked (${pressedCount}/${total})`
+        );
       }
       const pm = world.plateMeshes.get(p.id);
       if (pm) {
@@ -217,22 +398,34 @@ export class PuzzleSystem {
       }
     }
 
-    // Animate Gate 1 opening
+    // Animate Gate 1 opening; clear collision only once gate clears player head height (>= 2.15m)
     if (this.zone1GateOpen && this.gate1Progress < 1) {
-      this.gate1Progress = Math.min(1, this.gate1Progress + dt * 0.72);
+      this.gate1Progress = Math.min(1, this.gate1Progress + dt * 0.65);
       world.gate1Mesh.position.y = this.gate1Progress * 5.8;
+      if (!this.gate1CollisionCleared && world.gate1Mesh.position.y >= 2.15) {
+        this.gate1CollisionCleared = true;
+        physics.setGateOpen('gate_1', true);
+      }
     }
 
     // Animate Gate 2 opening when Zone 2 mirrors are solved
     if (this.zone2Solved && this.gate2Progress < 1) {
-      physics.setGateOpen('gate_2', true);
-      this.gate2Progress = Math.min(1, this.gate2Progress + dt * 0.72);
+      this.gate2Progress = Math.min(1, this.gate2Progress + dt * 0.65);
       world.gate2Mesh.position.y = this.gate2Progress * 6.0;
+      if (!this.gate2CollisionCleared && world.gate2Mesh.position.y >= 2.15) {
+        this.gate2CollisionCleared = true;
+        physics.setGateOpen('gate_2', true);
+      }
     }
 
     // Smooth cistern water level transition
     if (Math.abs(world.waterMesh.position.y - this.targetWaterY) > 0.005) {
-      world.waterMesh.position.y = THREE.MathUtils.damp(world.waterMesh.position.y, this.targetWaterY, 2.1, dt);
+      world.waterMesh.position.y = THREE.MathUtils.damp(
+        world.waterMesh.position.y,
+        this.targetWaterY,
+        2.1,
+        dt
+      );
       if (physics.waterVolumes[0]) {
         physics.waterVolumes[0].surfaceY = world.waterMesh.position.y;
       }
@@ -251,5 +444,17 @@ export class PuzzleSystem {
         ring.rotation.z += speed * 0.35 * dt;
       }
     });
+
+    // Illuminate Crown Altar vertical beam proportionally to aligned rings
+    if (world.crownBeam) {
+      const mat = world.crownBeam.material as THREE.MeshBasicMaterial;
+      const targetOpacity = 0.08 + alignedCount * 0.2;
+      const targetScaleXZ = 0.55 + alignedCount * 0.28;
+      const targetScaleY = 0.35 + alignedCount * 0.25;
+      mat.opacity = THREE.MathUtils.damp(mat.opacity, targetOpacity, 3.0, dt);
+      world.crownBeam.scale.x = THREE.MathUtils.damp(world.crownBeam.scale.x, targetScaleXZ, 3.0, dt);
+      world.crownBeam.scale.z = THREE.MathUtils.damp(world.crownBeam.scale.z, targetScaleXZ, 3.0, dt);
+      world.crownBeam.scale.y = THREE.MathUtils.damp(world.crownBeam.scale.y, targetScaleY, 3.0, dt);
+    }
   }
 }

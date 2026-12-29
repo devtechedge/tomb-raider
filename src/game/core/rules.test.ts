@@ -10,6 +10,8 @@ import {
   getCombatMultipliers,
   getZoneFromZ,
   isMirrorAligned,
+  raySphereIntersect,
+  reflectDirection,
   resolveCylinderAABB,
   sanitizeSaveData,
 } from './rules';
@@ -115,4 +117,31 @@ test('save sanitization rejects invalid ids and locks NG+ before first clear', (
   assert.equal(getZoneFromZ(-70), 'zone2');
   assert.equal(getZoneFromZ(-130), 'zone3');
   assert.equal(formatTime(75.4), '01:15.4');
+});
+
+test('3D reflection and ray-sphere intersection accurately drive Zone 2 optical mirror chain', () => {
+  // Incoming ray moving -Z hitting a 45-deg mirror with normal (+1/sqrt2, 0, +1/sqrt2) should reflect +X
+  const inv = Math.SQRT1_2;
+  const reflected = reflectDirection(0, 0, -1, inv, 0, inv);
+  assert.ok(Math.abs(reflected.x - 1) < 1e-6);
+  assert.ok(Math.abs(reflected.y) < 1e-6);
+  assert.ok(Math.abs(reflected.z) < 1e-6);
+
+  // Mirror 2 (+X ray reflecting to -Z) using normal (-inv, 0, -inv)
+  const bounce2 = reflectDirection(1, 0, 0, -inv, 0, -inv);
+  assert.ok(Math.abs(bounce2.x) < 1e-6);
+  assert.ok(Math.abs(bounce2.z + 1) < 1e-6);
+
+  // Ray-sphere hit and miss checks
+  const hit = raySphereIntersect(0, 0, 0, 1, 0, 0, 10, 0, 0, 1.0, 20);
+  assert.ok(hit !== null && Math.abs(hit - 9.0) < 1e-6);
+
+  const clampedMiss = raySphereIntersect(0, 0, 0, 1, 0, 0, 10, 0, 0, 1.0, 8);
+  assert.equal(clampedMiss, null);
+
+  const behindMiss = raySphereIntersect(0, 0, 0, -1, 0, 0, 10, 0, 0, 1.0, 20);
+  assert.equal(behindMiss, null);
+
+  const offAxisMiss = raySphereIntersect(0, 0, 0, 1, 0, 0, 10, 2.5, 0, 1.0, 20);
+  assert.equal(offAxisMiss, null);
 });

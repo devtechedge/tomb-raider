@@ -28,6 +28,7 @@ const INITIAL_HUD: HudSnapshot = {
   focusActive: false,
   focusCombo: 0,
   stamina: 100,
+  staminaExhausted: false,
   traversal: 'idle',
   activeWeapon: 'pistols',
   weapons: {
@@ -35,6 +36,8 @@ const INITIAL_HUD: HudSnapshot = {
     bow: { id: 'bow', ammo: 1, reserve: 24, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
     scattergun: { id: 'scattergun', ammo: 6, reserve: 30, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
   },
+  reloadProgress: 0,
+  weaponDrawTimer: 0,
   aiming: false,
   pointerLocked: false,
   scannerActive: false,
@@ -94,19 +97,6 @@ export default function VesperaApp() {
     };
   }, []);
 
-  const canvasFilter =
-    hud.mode === 'photo'
-      ? hud.photoFilter === 'golden'
-        ? 'sepia(0.32) saturate(1.25) contrast(1.06)'
-        : hud.photoFilter === 'monochrome'
-        ? 'grayscale(1) contrast(1.18)'
-        : hud.photoFilter === 'indigo'
-        ? 'hue-rotate(185deg) saturate(0.82) contrast(1.1)'
-        : 'none'
-      : hud.focusActive
-      ? 'saturate(0.42) contrast(1.12)'
-      : 'none';
-
   const openSettingsFrom = (origin: 'title' | 'paused') => {
     previousModalOriginRef.current = origin;
     engineRef.current?.setMode('settings');
@@ -140,7 +130,6 @@ export default function VesperaApp() {
         ref={mountRef}
         data-testid="vespera-canvas"
         className="absolute inset-0 w-full h-full"
-        style={{ filter: canvasFilter, transition: 'filter 180ms ease' }}
       />
 
       {hud.mode === 'title' && (
@@ -162,6 +151,7 @@ export default function VesperaApp() {
           onToggleMute={() => handleUpdateSettings({ muted: !save.settings.muted })}
           onPhotoMode={() => engineRef.current?.setMode('photo')}
           onSelectWeapon={handleSelectWeapon}
+          onTouchLook={(dx, dy) => engineRef.current?.touchLook(dx, dy)}
           onTouchAction={(action) => engineRef.current?.touchAction(action)}
         />
       )}
@@ -186,7 +176,12 @@ export default function VesperaApp() {
       )}
 
       {hud.mode === 'settings' && (
-        <SettingsModal save={save} onUpdate={handleUpdateSettings} onClose={closeOverlay} />
+        <SettingsModal
+          save={save}
+          onUpdate={handleUpdateSettings}
+          onResetSaveData={() => engineRef.current?.resetSaveData()}
+          onClose={closeOverlay}
+        />
       )}
 
       {hud.mode === 'relics' && <RelicsModal save={save} onClose={closeOverlay} />}
@@ -195,6 +190,7 @@ export default function VesperaApp() {
         <PhotoModeOverlay
           filter={hud.photoFilter}
           onSetFilter={(f) => engineRef.current?.setPhotoFilter(f)}
+          onCaptureScreenshot={() => engineRef.current?.captureScreenshot()}
           onExit={() => engineRef.current?.resumeGame()}
         />
       )}

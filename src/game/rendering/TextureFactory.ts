@@ -672,8 +672,12 @@ function buildSoftSprite(inner: string, mid: string): THREE.CanvasTexture {
   return tex;
 }
 
-export function createProceduralTextureSet(renderer: THREE.WebGLRenderer, isSoftwareGl: boolean): ProceduralTextureSet {
-  const size = isSoftwareGl ? 256 : 512;
+export function createProceduralTextureSet(
+  renderer: THREE.WebGLRenderer,
+  isSoftwareGl: boolean,
+  ultraQuality = false
+): ProceduralTextureSet {
+  const size = isSoftwareGl ? 256 : ultraQuality ? 1024 : 512;
   const maxAniso = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
   const basalt = buildBasaltSet(size, maxAniso);

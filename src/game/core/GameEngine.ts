@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { SoundEngine } from '../audio/SoundEngine';
 import { CharacterRig } from '../rendering/CharacterRig';
 import { createProceduralTextureSet, type ProceduralTextureSet } from '../rendering/TextureFactory';
@@ -28,6 +31,7 @@ import {
   calculateMasteryMedal,
   canAffordUpgrade,
   CHRONICLE_RELICS,
+  createDefaultSaveData,
   FIXED_DT,
   getCombatMultipliers,
   getUpgradeCost,
@@ -45,6 +49,8 @@ const _shotOrigin = new THREE.Vector3();
 const _toEnemy = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _wpPos = new THREE.Vector3();
+const _wristPos = new THREE.Vector3();
+const _camDir = new THREE.Vector3();
 const _zone1Bg = new THREE.Color(0xc8a982);
 const _zone2Bg = new THREE.Color(0x13202e);
 const _zone3Bg = new THREE.Color(0x171411);
@@ -66,6 +72,72 @@ const _dummyMat = new THREE.Matrix4();
 const _dummyScale = new THREE.Vector3();
 const _dummyQuat = new THREE.Quaternion();
 const _dummyPos = new THREE.Vector3();
+const _sparkColor = new THREE.Color();
+
+const PostGradeShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uFocus: { value: 0.0 },
+    uLowHp: { value: 0.0 },
+    uDamageFlash: { value: 0.0 },
+    uTime: { value: 0.0 },
+    uFilterMode: { value: 0 }, // 0=natural, 1=golden, 2=mono, 3=indigo
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uFocus;
+    uniform float uLowHp;
+    uniform float uDamageFlash;
+    uniform float uTime;
+    uniform int uFilterMode;
+    varying vec2 vUv;
+
+    float rand(vec2 co) {
+      return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453);
+    }
+
+    void main() {
+      vec2 centered = vUv - 0.5;
+      float dist = length(centered);
+      // Subtle low-HP / damage chromatic aberration
+      float ca = (uLowHp * 0.0045 + uDamageFlash * 0.006) * dist;
+      vec3 col;
+      col.r = texture2D(tDiffuse, vUv + centered * ca).r;
+      col.g = texture2D(tDiffuse, vUv).g;
+      col.b = texture2D(tDiffuse, vUv - centered * ca).b;
+
+      // Focus slow-mo desaturation & warm amber edge vignette
+      float luma = dot(col, vec3(0.299, 0.587, 0.114));
+      col = mix(col, vec3(luma * 1.04, luma * 0.99, luma * 0.90), uFocus * 0.48);
+
+      // Photo mode color grades (in-shader — zero CSS filter!)
+      if (uFilterMode == 1) {
+        col = vec3(col.r * 1.12, col.g * 1.04, col.b * 0.85);
+      } else if (uFilterMode == 2) {
+        col = vec3(luma * 1.05);
+      } else if (uFilterMode == 3) {
+        col = vec3(col.r * 0.86, col.g * 0.95, col.b * 1.16);
+      }
+
+      // Vignette + low-HP crimson pulse
+      float vig = smoothstep(0.44, 0.92, dist);
+      col *= 1.0 - vig * (0.24 + uFocus * 0.25);
+      col = mix(col, vec3(0.55, 0.08, 0.05), clamp(vig * (uLowHp * 0.35 + uDamageFlash * 0.45), 0.0, 0.65));
+
+      // Ultra-subtle film grain
+      col += (rand(vUv + fract(uTime)) - 0.5) * 0.012;
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+};
 
 interface Particle {
   active: boolean;
@@ -74,6 +146,13 @@ interface Particle {
   life: number;
   maxLife: number;
   scale: number;
+}
+
+interface AmmoPickup {
+  mesh: THREE.Mesh;
+  weapon: WeaponId;
+  amount: number;
+  position: THREE.Vector3;
 }
 
 export class GameEngine {
@@ -98,6 +177,11 @@ export class GameEngine {
   private readonly enemies: EnemyManager;
   private readonly sound = new SoundEngine();
 
+  // Post-processing (GPU only — direct render on software GL for speed)
+  private composer: EffectComposer | null = null;
+  private gradePass: ShaderPass | null = null;
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+
   // Lighting rig
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
@@ -105,20 +189,62 @@ export class GameEngine {
   private readonly fog: THREE.FogExp2;
 
   // Pooled impact/spark particle system
-  private readonly particleCount = 72;
+  private readonly particleCount = 84;
   private readonly particleMesh: THREE.InstancedMesh;
   private readonly particles: Particle[] = [];
   private particleCursor = 0;
 
+  // Dropped ammo pickups
+  private readonly ammoPickups: AmmoPickup[] = [];
+  private readonly pickupGeo = new THREE.OctahedronGeometry(0.24, 0);
+  private readonly pickupMatPistol = new THREE.MeshStandardMaterial({
+    color: 0xe6bf6e,
+    emissive: 0xc28a2e,
+    emissiveIntensity: 0.7,
+    metalness: 0.8,
+    roughness: 0.25,
+  });
+  private readonly pickupMatBow = new THREE.MeshStandardMaterial({
+    color: 0x62c7be,
+    emissive: 0x2f8f88,
+    emissiveIntensity: 0.7,
+    metalness: 0.6,
+    roughness: 0.25,
+  });
+  private readonly pickupMatSG = new THREE.MeshStandardMaterial({
+    color: 0xd96b43,
+    emissive: 0xa63c1a,
+    emissiveIntensity: 0.7,
+    metalness: 0.65,
+    roughness: 0.3,
+  });
+
   // Ambient rising smoke & campfire ember pools
   private readonly smokePoints: THREE.Points;
-  private readonly smokeData: { ox: number; oy: number; oz: number; life: number; maxLife: number; driftX: number; driftZ: number; scale: number }[] = [];
+  private readonly smokeData: {
+    ox: number;
+    oy: number;
+    oz: number;
+    life: number;
+    maxLife: number;
+    driftX: number;
+    driftZ: number;
+    scale: number;
+  }[] = [];
   private readonly emberPoints: THREE.Points;
-  private readonly emberData: { ox: number; oy: number; oz: number; life: number; maxLife: number; phase: number }[] = [];
+  private readonly emberData: {
+    ox: number;
+    oy: number;
+    oz: number;
+    life: number;
+    maxLife: number;
+    phase: number;
+  }[] = [];
 
   // Game state
   public save: SaveData;
   private mode: GameMode = 'title';
+  private modalOrigin: 'title' | 'paused' | 'playing' = 'title';
   private zone: ZoneId = 'zone1';
   private hp = 100;
   private readonly maxHp = 100;
@@ -140,9 +266,12 @@ export class GameEngine {
   private photoYawOffset = 0;
   private prompt: InteractionPrompt | null = null;
   private currentInteractAction: (() => void) | null = null;
+  private bossDorsalActive = false;
 
-  // Input state
+  // Input state (clean Shift tap=dodge vs hold>=180ms=sprint)
   private readonly keys = new Set<string>();
+  private shiftDownAt = 0;
+  private shiftIsHeld = false;
   private jumpQueued = false;
   private dodgeQueued = false;
   private pointerLocked = false;
@@ -181,7 +310,6 @@ export class GameEngine {
     this.save = loadSaveData();
     this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
 
-    // Detect software WebGL (SwiftShader/llvmpipe) strictly from renderer string
     this.isSoftwareGl = (() => {
       try {
         const c = document.createElement('canvas');
@@ -199,14 +327,17 @@ export class GameEngine {
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.86;
-    this.applyGraphicsQuality(this.save.settings.graphicsQuality);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.save.settings.graphicsQuality !== 'performance';
+    this.renderer.toneMappingExposure = 0.88;
+    const width = container.clientWidth || window.innerWidth;
+    const height = Math.max(1, container.clientHeight || window.innerHeight);
+    this.renderer.setSize(width, height);
+    this.renderer.shadowMap.enabled =
+      !this.isSoftwareGl && this.save.settings.graphicsQuality !== 'performance';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -217,21 +348,45 @@ export class GameEngine {
     this.fog = new THREE.FogExp2(0x9b7955, 0.0125);
     this.scene.fog = this.fog;
 
-    // Studio RoomEnvironment reflection map on every device so bronze/brass gleam richly
-    this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = this.pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-
-    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    const aspect = width / height;
     this.camera = new THREE.PerspectiveCamera(58, aspect, 0.15, 320);
 
-    // 3-point golden-hour warm/cool lighting rig (1 shadow caster with tight frustum following Nadia)
+    // Build textures, world & procedural sky dome FIRST so we can bake it into PMREM environment
+    this.textures = createProceduralTextureSet(
+      this.renderer,
+      this.isSoftwareGl,
+      false // keep fast startup at 512px GPU / 256px software GL
+    );
+    this.world = buildWorld(this.physics, this.textures, this.isSoftwareGl);
+    this.scene.add(this.world.group);
+
+    // Bake procedural sky dome into PMREMGenerator for authentic desert canyon bronze/brass reflections
+    this.pmrem = new THREE.PMREMGenerator(this.renderer);
+    const envScene = new THREE.Scene();
+    const envSkyGeo = new THREE.SphereGeometry(20, 24, 14);
+    const envSkyMat = this.world.skyMat.clone();
+    envSkyMat.side = THREE.BackSide;
+    const envSkyMesh = new THREE.Mesh(envSkyGeo, envSkyMat);
+    envScene.add(envSkyMesh);
+    this.envRenderTarget = this.pmrem.fromScene(envScene, 0.04);
+    this.scene.environment = this.envRenderTarget.texture;
+    envSkyGeo.dispose();
+    envSkyMat.dispose();
+
+    // 3-point golden-hour lighting rig with 2048px shadow map + texel snapping
     this.hemiLight = new THREE.HemisphereLight(0x5d8cb8, 0x422a18, 0.48);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(0xffb76e, 2.55);
     this.sunLight.position.set(26, 20, -6);
-    this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.castShadow =
+      !this.isSoftwareGl && this.save.settings.graphicsQuality !== 'performance';
+    const shadowSize = this.isSoftwareGl
+      ? 1024
+      : this.save.settings.graphicsQuality === 'performance'
+      ? 1024
+      : 2048;
+    this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
     const d = 26;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
@@ -248,10 +403,23 @@ export class GameEngine {
     this.rimLight.position.set(-18, 12, -26);
     this.scene.add(this.rimLight);
 
-    // Build procedural PBR textures, world, character, and systems
-    this.textures = createProceduralTextureSet(this.renderer, this.isSoftwareGl);
-    this.world = buildWorld(this.physics, this.textures, this.isSoftwareGl);
-    this.scene.add(this.world.group);
+    this.applyGraphicsQuality(this.save.settings.graphicsQuality);
+
+    // Lightweight EffectComposer on GPU (subtle bloom + shader color grade / focus / low-HP CA / grain)
+    if (!this.isSoftwareGl) {
+      this.composer = new EffectComposer(this.renderer);
+      const renderPass = new RenderPass(this.scene, this.camera);
+      const bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(Math.max(1, width >> 1), Math.max(1, height >> 1)),
+        0.18,
+        0.42,
+        0.86
+      );
+      this.gradePass = new ShaderPass(PostGradeShader);
+      this.composer.addPass(renderPass);
+      this.composer.addPass(bloomPass);
+      this.composer.addPass(this.gradePass);
+    }
 
     this.character = new CharacterRig(this.textures);
     this.scene.add(this.character.root);
@@ -262,10 +430,11 @@ export class GameEngine {
 
     // Pooled spark/dust particle instanced mesh
     const pGeo = new THREE.OctahedronGeometry(0.08, 0);
-    const pMat = new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.9 });
+    const pMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.92 });
     this.particleMesh = new THREE.InstancedMesh(pGeo, pMat, this.particleCount);
     this.particleMesh.frustumCulled = false;
     this.scene.add(this.particleMesh);
+    _sparkColor.setHex(0xffd27a);
     for (let i = 0; i < this.particleCount; i++) {
       this.particles.push({
         active: false,
@@ -277,11 +446,15 @@ export class GameEngine {
       });
       _dummyMat.makeTranslation(0, -100, 0);
       this.particleMesh.setMatrixAt(i, _dummyMat);
+      this.particleMesh.setColorAt(i, _sparkColor);
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
+    if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
 
     // Continuous rising campfire & brazier smoke plumes
-    const smokeOrigins = this.world.smokeOrigins.length ? this.world.smokeOrigins : [{ x: -7.5, y: 1.2, z: -7.5, scale: 1 }];
+    const smokeOrigins = this.world.smokeOrigins.length
+      ? this.world.smokeOrigins
+      : [{ x: -7.5, y: 1.2, z: -7.5, scale: 1 }];
     const smokeCount = this.isSoftwareGl ? 32 : 64;
     const smokePos = new Float32Array(smokeCount * 3);
     for (let i = 0; i < smokeCount; i++) {
@@ -317,7 +490,9 @@ export class GameEngine {
     this.scene.add(this.smokePoints);
 
     // Floating warm campfire embers
-    const emberOrigins = this.world.campfireOrigins.length ? this.world.campfireOrigins : [{ x: -7.5, y: 0.4, z: -7.5 }];
+    const emberOrigins = this.world.campfireOrigins.length
+      ? this.world.campfireOrigins
+      : [{ x: -7.5, y: 0.4, z: -7.5 }];
     const emberCount = this.isSoftwareGl ? 20 : 40;
     const emberPos = new Float32Array(emberCount * 3);
     for (let i = 0; i < emberCount; i++) {
@@ -353,7 +528,6 @@ export class GameEngine {
     this.wireSystemCallbacks();
     this.resetRunState();
 
-    // Sync initial body dataset
     if (typeof document !== 'undefined') {
       document.body.dataset.state = this.mode;
     }
@@ -362,7 +536,6 @@ export class GameEngine {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    // Bind events
     this.handleResizeBound = this.onResize.bind(this);
     this.handleKeyDownBound = this.onKeyDown.bind(this);
     this.handleKeyUpBound = this.onKeyUp.bind(this);
@@ -378,12 +551,14 @@ export class GameEngine {
     };
     this.handleBlurBound = () => {
       this.keys.clear();
+      this.shiftIsHeld = false;
       this.mouseDownLeft = false;
       this.mouseDownRight = false;
     };
     this.handleVisibilityBound = () => {
       if (document.hidden) {
         this.keys.clear();
+        this.shiftIsHeld = false;
         this.mouseDownLeft = false;
         this.mouseDownRight = false;
       }
@@ -411,29 +586,73 @@ export class GameEngine {
     this.traversal.onFootstep = (surface, intensity) => {
       this.sound.playFootstep(surface, intensity);
       if (surface === 'water') {
-        this.spawnBurst(this.traversal.position.x, this.traversal.position.y + 0.15, this.traversal.position.z, 5, 3.2);
+        this.spawnBurst(
+          this.traversal.position.x,
+          this.traversal.position.y + 0.15,
+          this.traversal.position.z,
+          5,
+          3.2,
+          0xa6e8eb
+        );
       }
     };
     this.traversal.onLand = (impactSpeed, surface) => {
       this.sound.playFootstep(surface, Math.min(1.5, impactSpeed / 6));
       this.cameraRig.triggerLandingDip(Math.min(0.4, impactSpeed * 0.032));
-      this.spawnBurst(this.traversal.position.x, this.traversal.position.y + 0.08, this.traversal.position.z, 6, 3.8);
+      this.spawnBurst(
+        this.traversal.position.x,
+        this.traversal.position.y + 0.08,
+        this.traversal.position.z,
+        6,
+        3.8,
+        0xc8ae84
+      );
+    };
+    this.traversal.onJump = (fromWater) => {
+      if (fromWater) this.sound.playWaterSplash(0.75);
+      else this.sound.playJumpEffort();
+    };
+    this.traversal.onLedgeGrab = () => this.sound.playLedgeGrab();
+    this.traversal.onWaterSplash = (intensity) => {
+      this.sound.playWaterSplash(intensity);
+      const u = this.world.waterMat.uniforms;
+      u.uSplashPos.value.set(this.traversal.position.x, this.traversal.position.z);
+      u.uSplashTime.value = 0;
+    };
+    this.traversal.onFatalFall = () => {
+      if (this.mode !== 'playing') return;
+      this.hp = 0;
+      this.sound.playPlayerHurt();
+      this.finishRun('defeat');
     };
     this.traversal.onDodge = (isBackflip) => {
-      const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+      const mult = getCombatMultipliers(
+        this.save.settings.combatDifficulty,
+        this.save.settings.ngPlus.glassCannon
+      );
       this.combat.addFocus('dodge', this.save.upgrades.focusDuration, mult.focusGain);
-      this.sound.playFootstep(this.traversal.surface, 1.1);
+      this.sound.playDodgeWhoosh(isBackflip);
       if (isBackflip) this.showToast('Acrobatic Flip · +Focus', 'gold');
     };
     this.traversal.onGrappleStart = () => {
       this.sound.playGrappleFire();
       this.cameraRig.addShake(0.18);
-      if (this.zone === 'zone3') {
+      // ONLY stagger Bronze Sentinel when explicitly grappling its dorsal anchor!
+      if (this.bossDorsalActive) {
+        this.bossDorsalActive = false;
         this.enemies.staggerBossFromGrapple();
-        const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+        const mult = getCombatMultipliers(
+          this.save.settings.combatDifficulty,
+          this.save.settings.ngPlus.glassCannon
+        );
         this.combat.addFocus('grapple_kick', this.save.upgrades.focusDuration, mult.focusGain);
+        this.showToast('Sentinel destabilized — strike the exposed core!', 'gold');
       }
     };
+
+    this.combat.onReloadComplete = () => this.sound.playReloadClick();
+    this.combat.onEmptyClick = () => this.sound.playEmptyClick();
+    this.combat.onWeaponSwap = () => this.sound.playWeaponSwap();
 
     this.puzzle.onMechanismTrigger = (text, tone) => this.showToast(text, tone);
     this.puzzle.onPlayStone = () => {
@@ -442,29 +661,49 @@ export class GameEngine {
     };
     this.puzzle.onPlayChime = (pitch) => this.sound.playChime(pitch);
 
-    this.enemies.onPlayerHit = (dmg) => {
+    this.enemies.onPlayerHit = (dmg, srcPos) => {
       if (this.mode !== 'playing' || this.hp <= 0) return;
       this.hp = Math.max(0, this.hp - dmg);
       this.damageTaken += dmg;
       this.damageFlash = 0.72;
       this.cameraRig.addShake(0.45);
       this.sound.playPlayerHurt();
+      const kbDx = this.traversal.position.x - srcPos.x;
+      const kbDz = this.traversal.position.z - srcPos.z;
+      const kbLen = Math.max(0.1, Math.hypot(kbDx, kbDz));
+      this.traversal.triggerHurt((kbDx / kbLen) * 3.8, (kbDz / kbLen) * 3.8);
       if (this.hp <= 0) {
         this.finishRun('defeat');
       }
     };
     this.enemies.onBossTelegraph = () => {
-      this.sound.playBossTelegraph();
+      const boss = this.enemies.enemies.find((e) => e.kind === 'sentinel');
+      this.sound.playBossTelegraph(boss?.position);
     };
     this.enemies.onEnemyDefeated = (enemy) => {
       this.enemiesDefeated++;
-      const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+      const mult = getCombatMultipliers(
+        this.save.settings.combatDifficulty,
+        this.save.settings.ngPlus.glassCannon
+      );
       this.combat.addFocus('kill', this.save.upgrades.focusDuration, mult.focusGain);
-      this.spawnBurst(enemy.position.x, enemy.position.y + 1.2, enemy.position.z, 18, 6.2);
+      this.spawnBurst(enemy.position.x, enemy.position.y + 1.2, enemy.position.z, 18, 6.2, 0xffaa44);
       if (enemy.kind === 'sentinel') {
         this.sound.playChime(523.25);
         this.showToast('The Bronze Sentinel falls — claim the Crown of Vespera!', 'gold');
       }
+    };
+    this.enemies.onSpawnAmmoPickup = (pos, weapon, amount) => {
+      const mat =
+        weapon === 'pistols'
+          ? this.pickupMatPistol
+          : weapon === 'bow'
+          ? this.pickupMatBow
+          : this.pickupMatSG;
+      const mesh = new THREE.Mesh(this.pickupGeo, mat);
+      mesh.position.set(pos.x, pos.y + 0.55, pos.z);
+      this.scene.add(mesh);
+      this.ammoPickups.push({ mesh, weapon, amount, position: new THREE.Vector3(pos.x, pos.y + 0.55, pos.z) });
     };
   }
 
@@ -481,6 +720,16 @@ export class GameEngine {
     if (this.sunLight) {
       this.sunLight.castShadow = !this.isSoftwareGl && quality !== 'performance';
     }
+    if (this.composer) {
+      this.composer.setPixelRatio(dpr);
+    }
+  }
+
+  private clearAmmoPickups(): void {
+    for (const p of this.ammoPickups) {
+      this.scene.remove(p.mesh);
+    }
+    this.ammoPickups.length = 0;
   }
 
   private resetRunState(): void {
@@ -496,16 +745,20 @@ export class GameEngine {
     this.photoYawOffset = 0;
     this.prompt = null;
     this.currentInteractAction = null;
+    this.bossDorsalActive = false;
 
+    this.clearAmmoPickups();
     this.traversal.reset();
     this.cameraRig.resetBehindPlayer(0);
     this.puzzle.reset(this.world, this.physics);
     this.combat.reset(this.save.upgrades);
 
-    const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+    const mult = getCombatMultipliers(
+      this.save.settings.combatDifficulty,
+      this.save.settings.ngPlus.glassCannon
+    );
     this.enemies.spawnAll(mult.enemyHp);
 
-    // Sync relic/shard visibility with save data
     for (const r of CHRONICLE_RELICS) {
       const m = this.world.relicMeshes.get(r.id);
       if (m) m.visible = !this.save.discoveredRelics.includes(r.id);
@@ -518,10 +771,12 @@ export class GameEngine {
 
   public startNewGame(): void {
     this.sound.unlock();
+    this.sound.playUiChime();
     this.sound.setPaused(false);
     this.resetRunState();
     this.setMode('playing');
     this.keys.clear();
+    this.shiftIsHeld = false;
     this.mouseDownLeft = false;
     this.mouseDownRight = false;
     if (document.activeElement instanceof HTMLElement) {
@@ -531,13 +786,25 @@ export class GameEngine {
   }
 
   public setMode(next: GameMode): void {
+    if ((next === 'settings' || next === 'relics') && this.mode !== next) {
+      this.modalOrigin =
+        this.mode === 'title' ? 'title' : this.mode === 'paused' ? 'paused' : 'playing';
+    }
     this.mode = next;
     if (typeof document !== 'undefined') {
-      document.body.dataset.state = next === 'gameover' ? 'gameover' : next === 'playing' ? 'playing' : next === 'title' ? 'title' : 'paused';
+      document.body.dataset.state =
+        next === 'gameover'
+          ? 'gameover'
+          : next === 'playing'
+          ? 'playing'
+          : next === 'title'
+          ? 'title'
+          : 'paused';
     }
     this.sound.setPaused(next === 'paused' || next === 'settings' || next === 'relics');
     if (next !== 'playing') {
       this.keys.clear();
+      this.shiftIsHeld = false;
       this.mouseDownLeft = false;
       this.mouseDownRight = false;
       if (document.pointerLockElement === this.renderer.domElement) {
@@ -566,7 +833,9 @@ export class GameEngine {
       settings: {
         ...this.save.settings,
         ...partial,
-        ngPlus: partial.ngPlus ? { ...this.save.settings.ngPlus, ...partial.ngPlus } : this.save.settings.ngPlus,
+        ngPlus: partial.ngPlus
+          ? { ...this.save.settings.ngPlus, ...partial.ngPlus }
+          : this.save.settings.ngPlus,
       },
     };
     this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
@@ -574,6 +843,31 @@ export class GameEngine {
     persistSaveData(this.save);
     this.onSaveUpdate(this.save);
     this.emitHud();
+  }
+
+  public resetSaveData(): void {
+    this.save = createDefaultSaveData();
+    persistSaveData(this.save);
+    this.onSaveUpdate(this.save);
+    this.sound.setSettings(this.save.settings.muted, this.save.settings.masterVolume);
+    this.resetRunState();
+    this.showToast('All saved progress and settings reset.');
+    this.emitHud();
+  }
+
+  public captureScreenshot(): void {
+    try {
+      this.renderFrame();
+      const dataUrl = this.renderer.domElement.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = `vespera-photo-${Date.now()}.png`;
+      a.click();
+      this.sound.playUiChime();
+      this.showToast('Screenshot saved.', 'gold');
+    } catch {
+      this.showToast('Could not capture screenshot in this browser.', 'warning');
+    }
   }
 
   public purchaseUpgrade(id: UpgradeId): void {
@@ -604,7 +898,13 @@ export class GameEngine {
 
   public triggerScanner(): void {
     if (this.mode !== 'playing') return;
-    if (this.scanner.trigger(this.traversal.position, this.save.upgrades.scannerRadius, this.save.settings.puzzleDifficulty)) {
+    if (
+      this.scanner.trigger(
+        this.traversal.position,
+        this.save.upgrades.scannerRadius,
+        this.save.settings.puzzleDifficulty
+      )
+    ) {
       this.sound.playScannerPulse();
       if (this.save.settings.puzzleDifficulty === 'purist') {
         this.showToast('Purist Mode — scanner echoes suppressed.');
@@ -632,18 +932,37 @@ export class GameEngine {
     }
   }
 
+  public triggerReload(): void {
+    if (this.mode !== 'playing') return;
+    this.combat.startReload();
+    this.emitHud();
+  }
+
   public touchMove(dx: number, dz: number): void {
     this.keys.delete('KeyW');
     this.keys.delete('KeyS');
     this.keys.delete('KeyA');
     this.keys.delete('KeyD');
-    if (dz > 0.3) this.keys.add('KeyW');
-    if (dz < -0.3) this.keys.add('KeyS');
-    if (dx < -0.3) this.keys.add('KeyA');
-    if (dx > 0.3) this.keys.add('KeyD');
+    if (dz > 0.25) this.keys.add('KeyW');
+    if (dz < -0.25) this.keys.add('KeyS');
+    if (dx < -0.25) this.keys.add('KeyA');
+    if (dx > 0.25) this.keys.add('KeyD');
   }
 
-  public touchAction(action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus'): void {
+  public touchLook(dx: number, dy: number): void {
+    const sens = 0.0045 * this.save.settings.mouseSensitivity;
+    const inv = this.save.settings.invertY ? -1 : 1;
+    this.cameraRig.yaw -= dx * sens;
+    this.cameraRig.pitch = THREE.MathUtils.clamp(
+      this.cameraRig.pitch - dy * sens * inv,
+      -1.05,
+      0.72
+    );
+  }
+
+  public touchAction(
+    action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus' | 'reload'
+  ): void {
     this.sound.unlock();
     if (action === 'jump') this.jumpQueued = true;
     if (action === 'dodge') this.dodgeQueued = true;
@@ -651,6 +970,7 @@ export class GameEngine {
     if (action === 'scan') this.triggerScanner();
     if (action === 'interact') this.triggerInteract();
     if (action === 'focus') this.toggleFocus();
+    if (action === 'reload') this.triggerReload();
   }
 
   private showToast(text: string, tone: 'neutral' | 'gold' | 'warning' = 'neutral'): void {
@@ -658,9 +978,18 @@ export class GameEngine {
     this.toastTimer = 3.6;
   }
 
-  private spawnBurst(x: number, y: number, z: number, count: number, speed: number): void {
+  private spawnBurst(
+    x: number,
+    y: number,
+    z: number,
+    count: number,
+    speed: number,
+    colorHex = 0xffd27a
+  ): void {
+    _sparkColor.setHex(colorHex);
     for (let i = 0; i < count; i++) {
       const p = this.particles[this.particleCursor];
+      this.particleMesh.setColorAt(this.particleCursor, _sparkColor);
       this.particleCursor = (this.particleCursor + 1) % this.particleCount;
       p.active = true;
       p.pos.set(x, y, z);
@@ -673,6 +1002,7 @@ export class GameEngine {
       p.maxLife = p.life;
       p.scale = 0.65 + Math.random() * 0.85;
     }
+    if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
   }
 
   private fireActiveWeapon(): void {
@@ -680,9 +1010,12 @@ export class GameEngine {
     const shot = this.combat.tryFire(this.save.upgrades);
     if (!shot.fired) return;
 
-    this.character.triggerMuzzleFlash();
+    this.character.triggerMuzzleFlash(shot.weapon, shot.barrelIndex);
     this.sound.playWeaponFire(shot.weapon, this.combat.focusActive);
-    this.cameraRig.addRecoil(shot.weapon === 'scattergun' ? 0.032 : 0.011, (Math.random() - 0.5) * 0.012);
+    this.cameraRig.addRecoil(
+      shot.weapon === 'scattergun' ? 0.032 : 0.011,
+      (Math.random() - 0.5) * 0.012
+    );
     this.cameraRig.addShake(shot.weapon === 'scattergun' ? 0.28 : 0.07);
 
     this.cameraRig.getAimForward(_aimDir);
@@ -691,6 +1024,7 @@ export class GameEngine {
     let hitAny = false;
     let critAny = false;
     let killedAny = false;
+    let shieldBlocked = false;
 
     for (let p = 0; p < shot.pellets; p++) {
       const rx = (Math.random() - 0.5) * shot.spread;
@@ -704,27 +1038,47 @@ export class GameEngine {
       const ny = dirY / len;
       const nz = dirZ / len;
 
+      // TRUE WALL & COVER OCCLUSION FIRST — shots cannot pass through stone pillars or closed gates
+      const wallHit = this.physics.raycastWallHit(
+        _shotOrigin.x,
+        _shotOrigin.y,
+        _shotOrigin.z,
+        nx,
+        ny,
+        nz,
+        shot.range
+      );
+
       let bestEnemy = null;
-      let bestDist = shot.range;
+      let bestDist = wallHit.dist;
       let isCrit = false;
 
       for (const e of this.enemies.enemies) {
         if (e.state === 'dead') continue;
-        // Check weakpoint sphere first
-        e.weakpointMesh.getWorldPosition(_wpPos);
-        _toEnemy.subVectors(_wpPos, _shotOrigin);
-        const projWp = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
-        if (projWp > 0 && projWp < bestDist) {
-          const perpSq = _toEnemy.lengthSq() - projWp * projWp;
-          if (perpSq <= (e.weakpointRadius * 1.4) ** 2) {
-            bestDist = projWp;
-            bestEnemy = e;
-            isCrit = true;
-            continue;
+
+        // Check weakpoint sphere (Sentinel only grants weakpoint crit when vents exposed/staggered!)
+        const wpActive = e.kind !== 'sentinel' || e.exposedVents || e.state === 'stagger';
+        if (wpActive) {
+          e.weakpointMesh.getWorldPosition(_wpPos);
+          _toEnemy.subVectors(_wpPos, _shotOrigin);
+          const projWp = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
+          if (projWp > 0 && projWp < bestDist) {
+            const perpSq = _toEnemy.lengthSq() - projWp * projWp;
+            if (perpSq <= (e.weakpointRadius * 1.4) ** 2) {
+              bestDist = projWp;
+              bestEnemy = e;
+              isCrit = true;
+              continue;
+            }
           }
         }
+
         // Body cylinder approximation
-        _toEnemy.set(e.position.x - _shotOrigin.x, e.position.y + e.height * 0.52 - _shotOrigin.y, e.position.z - _shotOrigin.z);
+        _toEnemy.set(
+          e.position.x - _shotOrigin.x,
+          e.position.y + e.height * 0.52 - _shotOrigin.y,
+          e.position.z - _shotOrigin.z
+        );
         const projBody = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
         if (projBody > 0 && projBody < bestDist) {
           const perpSq = _toEnemy.lengthSq() - projBody * projBody;
@@ -737,21 +1091,63 @@ export class GameEngine {
       }
 
       if (bestEnemy) {
+        const hitX = _shotOrigin.x + nx * bestDist;
+        const hitY = _shotOrigin.y + ny * bestDist;
+        const hitZ = _shotOrigin.z + nz * bestDist;
+
+        // Functional Breacher ballistic shield block
+        if (!isCrit && this.enemies.checkShieldBlock(bestEnemy, _shotOrigin)) {
+          shieldBlocked = true;
+          this.spawnBurst(hitX, hitY, hitZ, 7, 5.2, 0xffd27a);
+          this.sound.playShieldClang(bestEnemy.position);
+          continue;
+        }
+
         hitAny = true;
         if (isCrit) critAny = true;
-        const dmg = this.combat.computeShotDamage(shot.weapon, isCrit, this.save.upgrades);
-        const killed = this.enemies.applyDamage(bestEnemy, dmg, shot.stagger * (isCrit ? 1.5 : 1));
+        let dmg = this.combat.computeShotDamage(shot.weapon, isCrit, this.save.upgrades);
+        // Zone 3 Sentinel thermal shield scales damage from 0.35 (0 rings) -> 1.0 (3 aligned rings)
+        if (bestEnemy.kind === 'sentinel') {
+          dmg = Math.max(1, Math.round(dmg * this.puzzle.getBossShieldMultiplier()));
+        }
+        const killed = this.enemies.applyDamage(
+          bestEnemy,
+          dmg,
+          shot.stagger * (isCrit ? 1.5 : 1)
+        );
         if (killed) killedAny = true;
         if (isCrit) {
-          const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+          const mult = getCombatMultipliers(
+            this.save.settings.combatDifficulty,
+            this.save.settings.ngPlus.glassCannon
+          );
           this.combat.addFocus('crit', this.save.upgrades.focusDuration, mult.focusGain);
         }
         this.spawnBurst(
-          _shotOrigin.x + nx * bestDist,
-          _shotOrigin.y + ny * bestDist,
-          _shotOrigin.z + nz * bestDist,
+          hitX,
+          hitY,
+          hitZ,
           isCrit ? 10 : 5,
-          isCrit ? 5.5 : 3.2
+          isCrit ? 5.5 : 3.2,
+          isCrit ? 0xffc64b : bestEnemy.kind === 'sentinel' ? 0xf4a042 : 0xd9b282
+        );
+      } else if (wallHit.hit) {
+        // Surface-matched impact spark/dust burst on walls, pillars, bronze gates
+        const color =
+          wallHit.surface === 'bronze'
+            ? 0xffd27a
+            : wallHit.surface === 'water'
+            ? 0x99e8ed
+            : wallHit.surface === 'wood'
+            ? 0x9c7248
+            : 0xcab596;
+        this.spawnBurst(
+          _shotOrigin.x + nx * wallHit.dist,
+          _shotOrigin.y + ny * wallHit.dist,
+          _shotOrigin.z + nz * wallHit.dist,
+          4,
+          3.4,
+          color
         );
       }
     }
@@ -759,6 +1155,8 @@ export class GameEngine {
     if (hitAny) {
       this.combat.triggerHitFeedback(critAny, killedAny);
       this.sound.playImpact(critAny, hitAny && !critAny);
+    } else if (shieldBlocked) {
+      this.showToast('Shield blocked — flank or stagger!', 'warning');
     }
   }
 
@@ -774,6 +1172,9 @@ export class GameEngine {
 
     let isNewBestTime = false;
     if (outcome === 'victory') {
+      if (this.zoneSplits.zone3 === null) {
+        this.zoneSplits.zone3 = this.elapsedSec;
+      }
       if (this.save.bestClearTimeSec === null || this.elapsedSec < this.save.bestClearTimeSec) {
         this.save.bestClearTimeSec = this.elapsedSec;
         isNewBestTime = true;
@@ -783,6 +1184,10 @@ export class GameEngine {
       }
       this.save.hasCompletedOnce = true;
       this.sound.playChime(783.99);
+    } else if (this.save.settings.ngPlus.oneLife) {
+      // Honor One-Life NG+ Ironman modifier
+      this.save.highestZone = 'zone1';
+      this.showToast('One-Life failed — descent reset to Zone 1.', 'warning');
     }
     persistSaveData(this.save);
     this.onSaveUpdate(this.save);
@@ -802,6 +1207,7 @@ export class GameEngine {
       isNewBestTime,
       combatDifficulty: this.save.settings.combatDifficulty,
       puzzleDifficulty: this.save.settings.puzzleDifficulty,
+      zoneSplits: { ...this.zoneSplits },
     };
 
     this.setMode('gameover');
@@ -810,12 +1216,33 @@ export class GameEngine {
   private updateCollectiblesAndInteractions(dt: number): void {
     const p = this.traversal.position;
 
-    // Spin & collect Chronicle Relics
+    // Spin & collect dropped ammo pickups
+    for (let i = this.ammoPickups.length - 1; i >= 0; i--) {
+      const pk = this.ammoPickups[i];
+      pk.mesh.rotation.y += dt * 2.5;
+      pk.mesh.position.y = pk.position.y + Math.sin(this.totalTime * 3.5 + i) * 0.08;
+      if (Math.hypot(p.x - pk.position.x, p.z - pk.position.z) < 1.8) {
+        this.combat.addAmmoPickup(pk.weapon, pk.amount);
+        this.scene.remove(pk.mesh);
+        this.ammoPickups.splice(i, 1);
+        this.sound.playReloadClick();
+        const label =
+          pk.weapon === 'pistols'
+            ? `+${pk.amount} 9mm Rounds`
+            : pk.weapon === 'bow'
+            ? `+${pk.amount} Arrows`
+            : `+${pk.amount} Shells`;
+        this.showToast(label, 'neutral');
+      }
+    }
+
+    // Spin & collect Chronicle Relics (only accessible in Zone 2 basin when drained or near!)
     for (const r of CHRONICLE_RELICS) {
       const m = this.world.relicMeshes.get(r.id);
       if (!m || !m.visible) continue;
       m.rotation.y += dt * 1.4;
       m.position.y = r.position.y + Math.sin(this.totalTime * 2.2 + r.position.x) * 0.14;
+      if (r.id === 'relic_cistern_urn' && !this.puzzle.zone2WaterLow) continue;
       const dist = Math.hypot(p.x - r.position.x, p.z - r.position.z);
       if (dist < 1.9 && Math.abs(p.y - r.position.y) < 2.2) {
         m.visible = false;
@@ -828,7 +1255,7 @@ export class GameEngine {
           this.onSaveUpdate(this.save);
         }
         this.sound.playChime(659.25);
-        this.spawnBurst(r.position.x, r.position.y, r.position.z, 12, 4.2);
+        this.spawnBurst(r.position.x, r.position.y, r.position.z, 12, 4.2, 0xf4cf78);
         this.showToast(`Relic Found: ${r.name}`, 'gold');
       }
     }
@@ -851,16 +1278,20 @@ export class GameEngine {
           this.onSaveUpdate(this.save);
         }
         this.sound.playChime(880);
-        this.spawnBurst(s.position.x, s.position.y, s.position.z, 10, 4.0);
+        this.spawnBurst(s.position.x, s.position.y, s.position.z, 10, 4.0, 0x6ce0d6);
         this.showToast('Orrery Shard collected — spend at Campfire', 'gold');
       }
     }
 
-    // Resolve highest-priority contextual [E] prompt
     this.prompt = null;
     this.currentInteractAction = null;
+    this.bossDorsalActive = false;
 
-    const projectToScreen = (x: number, y: number, z: number): { sx: number; sy: number; visible: boolean } => {
+    const projectToScreen = (
+      x: number,
+      y: number,
+      z: number
+    ): { sx: number; sy: number; visible: boolean } => {
       _proj.set(x, y, z).project(this.camera);
       if (_proj.z < -1 || _proj.z > 1) return { sx: 0.5, sy: 0.5, visible: false };
       return {
@@ -870,23 +1301,45 @@ export class GameEngine {
       };
     };
 
-    // 1. Check Campfires
+    // 1. Check Campfires (restoring HP + reserve ammo!)
     for (const cf of this.world.campfires) {
       const d = Math.hypot(p.x - cf.position.x, p.z - cf.position.z);
       if (d < 3.4) {
         const sc = projectToScreen(cf.position.x, cf.position.y + 1.8, cf.position.z);
-        this.prompt = { key: 'E', label: 'Rest at Campfire', sublabel: 'Upgrades', screenX: sc.sx, screenY: sc.sy, visible: true };
-        this.currentInteractAction = () => this.setMode('campfire');
+        this.prompt = {
+          key: 'E',
+          label: 'Rest at Campfire',
+          sublabel: 'Heal · Refill · Upgrades',
+          screenX: sc.sx,
+          screenY: sc.sy,
+          visible: sc.visible,
+        };
+        this.currentInteractAction = () => {
+          this.hp = this.maxHp;
+          this.ghostHp = this.maxHp;
+          this.combat.refillAll();
+          this.sound.playChime(523.25);
+          this.showToast('Vitals restored & ammo refilled.', 'gold');
+          this.setMode('campfire');
+        };
         return;
       }
     }
 
-    // 2. Check Final Crown Altar (unlocked after Boss defeated)
-    const bossAlive = this.enemies.enemies.some((e) => e.kind === 'sentinel' && e.state !== 'dead');
+    // 2. Check Final Crown Altar
+    const bossAlive = this.enemies.enemies.some(
+      (e) => e.kind === 'sentinel' && e.state !== 'dead'
+    );
     const altarDist = Math.hypot(p.x - 0, p.z - -156);
     if (altarDist < 4.5 && !bossAlive) {
       const sc = projectToScreen(0, 0.5, -156);
-      this.prompt = { key: 'E', label: 'Claim Crown of Vespera', screenX: sc.sx, screenY: sc.sy, visible: true };
+      this.prompt = {
+        key: 'E',
+        label: 'Claim Crown of Vespera',
+        screenX: sc.sx,
+        screenY: sc.sy,
+        visible: sc.visible,
+      };
       this.currentInteractAction = () => this.finishRun('victory');
       return;
     }
@@ -899,12 +1352,18 @@ export class GameEngine {
         this.prompt = {
           key: 'E',
           label: m.label,
-          sublabel: m.locked ? 'Aligned' : 'Rotate',
+          sublabel: m.locked ? 'Locked' : 'Rotate',
           screenX: sc.sx,
           screenY: sc.sy,
-          visible: true,
+          visible: sc.visible,
         };
-        this.currentInteractAction = () => this.puzzle.rotateMirror(this.world, m.id, this.save.settings.puzzleDifficulty);
+        this.currentInteractAction = () =>
+          this.puzzle.rotateMirror(
+            this.world,
+            m.id,
+            this.save.settings.puzzleDifficulty,
+            this.physics
+          );
         return;
       }
     }
@@ -915,19 +1374,79 @@ export class GameEngine {
       const d = Math.hypot(p.x - l.position.x, p.z - l.position.z);
       if (d < 3.2 && Math.abs(p.y - l.position.y) < 2.5) {
         const sc = projectToScreen(l.position.x, l.position.y + 1.5, l.position.z);
-        this.prompt = { key: 'E', label: l.label, screenX: sc.sx, screenY: sc.sy, visible: true };
+        this.prompt = {
+          key: 'E',
+          label: l.label,
+          screenX: sc.sx,
+          screenY: sc.sy,
+          visible: sc.visible,
+        };
         this.currentInteractAction = () =>
-          this.puzzle.activateLever(this.world, this.physics, l.id, this.save.settings.puzzleDifficulty);
+          this.puzzle.activateLever(
+            this.world,
+            this.physics,
+            l.id,
+            this.save.settings.puzzleDifficulty
+          );
         return;
       }
     }
 
-    // 5. Check Grapple Anchor
+    // 5. Check Bronze Sentinel dorsal grapple anchor (strictly within 14m when exposed/recovering)
+    if (this.zone === 'zone3') {
+      const dorsal = this.enemies.getBossDorsalAnchor();
+      if (dorsal && dorsal.grappleable) {
+        const dist = dorsal.position.distanceTo(p);
+        if (dist <= 14.0 && dist >= 2.2) {
+          const sc = projectToScreen(dorsal.position.x, dorsal.position.y, dorsal.position.z);
+          this.prompt = {
+            key: 'E',
+            label: 'Rip Dorsal Plate',
+            sublabel: 'Stagger Sentinel',
+            screenX: sc.sx,
+            screenY: sc.sy,
+            visible: sc.visible,
+          };
+          this.currentInteractAction = () => {
+            this.bossDorsalActive = true;
+            this.traversal.startGrapple({
+              id: 'boss_dorsal',
+              zone: 'zone3',
+              position: {
+                x: dorsal.position.x,
+                y: dorsal.position.y,
+                z: dorsal.position.z,
+              },
+              radius: 14,
+              label: 'Dorsal Anchor',
+              active: true,
+            });
+          };
+          return;
+        }
+      }
+    }
+
+    // 6. Check World Grapple Anchors (camera-look-weighted & respects water drain state)
     const maxGrappleRange = 20 + this.save.upgrades.grappleRange * 4;
-    const anchor = this.traversal.findBestAnchor(this.world.grappleAnchors, maxGrappleRange);
+    this.camera.getWorldDirection(_camDir);
+    const anchor = this.traversal.findBestAnchor(
+      this.world.grappleAnchors,
+      maxGrappleRange,
+      this.camera.position,
+      _camDir,
+      this.puzzle.zone2WaterLow
+    );
     if (anchor) {
       const sc = projectToScreen(anchor.position.x, anchor.position.y, anchor.position.z);
-      this.prompt = { key: 'E', label: anchor.label, sublabel: 'Kinetix-IV', screenX: sc.sx, screenY: sc.sy, visible: true };
+      this.prompt = {
+        key: 'E',
+        label: anchor.label,
+        sublabel: 'Kinetix-IV',
+        screenX: sc.sx,
+        screenY: sc.sy,
+        visible: sc.visible,
+      };
       this.currentInteractAction = () => this.traversal.startGrapple(anchor);
     }
   }
@@ -954,18 +1473,43 @@ export class GameEngine {
       _targetBg.copy(darkness ? _zone3Bg : _zone1Bg);
       _targetFog.copy(darkness ? _zone3Fog : _zone1Fog);
       this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.032 : 0.0125, 2.0, dt);
-      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.25 : 2.55, 2.0, dt);
-      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.18 : 0.48, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(
+        this.sunLight.intensity,
+        darkness ? 0.25 : 2.55,
+        2.0,
+        dt
+      );
+      this.hemiLight.intensity = THREE.MathUtils.damp(
+        this.hemiLight.intensity,
+        darkness ? 0.18 : 0.48,
+        2.0,
+        dt
+      );
       skyU.uZenith.value.lerp(darkness ? _zone3Zenith : _zone1Zenith, lerpAmt);
       skyU.uHorizon.value.lerp(darkness ? _zone3Horizon : _zone1Horizon, lerpAmt);
       skyU.uGround.value.lerp(darkness ? _zone3Ground : _zone1Ground, lerpAmt);
-      skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, darkness ? 0.05 : 0.34, 1.5, dt);
+      skyU.uCloudOpacity.value = THREE.MathUtils.damp(
+        skyU.uCloudOpacity.value,
+        darkness ? 0.05 : 0.34,
+        1.5,
+        dt
+      );
     } else if (this.zone === 'zone2') {
       _targetBg.copy(_zone2Bg);
       _targetFog.copy(_zone2Fog);
       this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.036 : 0.0185, 2.0, dt);
-      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.18 : 0.95, 2.0, dt);
-      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.16 : 0.68, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(
+        this.sunLight.intensity,
+        darkness ? 0.18 : 0.95,
+        2.0,
+        dt
+      );
+      this.hemiLight.intensity = THREE.MathUtils.damp(
+        this.hemiLight.intensity,
+        darkness ? 0.16 : 0.68,
+        2.0,
+        dt
+      );
       skyU.uZenith.value.lerp(_zone2Zenith, lerpAmt);
       skyU.uHorizon.value.lerp(_zone2Horizon, lerpAmt);
       skyU.uGround.value.lerp(_zone2Ground, lerpAmt);
@@ -974,55 +1518,91 @@ export class GameEngine {
       _targetBg.copy(_zone3Bg);
       _targetFog.copy(_zone3Fog);
       this.fog.density = THREE.MathUtils.damp(this.fog.density, darkness ? 0.034 : 0.015, 2.0, dt);
-      this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, darkness ? 0.22 : 1.15, 2.0, dt);
-      this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, darkness ? 0.2 : 0.62, 2.0, dt);
+      this.sunLight.intensity = THREE.MathUtils.damp(
+        this.sunLight.intensity,
+        darkness ? 0.22 : 1.15,
+        2.0,
+        dt
+      );
+      this.hemiLight.intensity = THREE.MathUtils.damp(
+        this.hemiLight.intensity,
+        darkness ? 0.2 : 0.62,
+        2.0,
+        dt
+      );
       skyU.uZenith.value.lerp(_zone3Zenith, lerpAmt);
       skyU.uHorizon.value.lerp(_zone3Horizon, lerpAmt);
       skyU.uGround.value.lerp(_zone3Ground, lerpAmt);
       skyU.uCloudOpacity.value = THREE.MathUtils.damp(skyU.uCloudOpacity.value, 0.04, 1.5, dt);
     }
 
-    // Center sky dome around camera to eliminate parallax edges
     this.world.skyDome.position.set(this.camera.position.x, 0, this.camera.position.z);
     skyU.uTime.value = this.totalTime;
     for (const gm of this.world.godRayMats) {
       gm.uniforms.uTime.value = this.totalTime;
     }
 
+    // Update Fresnel water shader uniforms
+    const wu = this.world.waterMat.uniforms;
+    wu.uTime.value = this.totalTime;
+    wu.uSplashTime.value += dt;
+
     if (this.scene.background instanceof THREE.Color) {
       this.scene.background.lerp(_targetBg, lerpAmt);
     }
     this.fog.color.lerp(_targetFog, lerpAmt);
 
-    // Keep shadow frustum anchored tightly on Nadia with lower golden-hour angle
-    this.sunLight.position.set(
-      this.traversal.position.x + 26,
-      this.traversal.position.y + 20,
-      this.traversal.position.z - 6
-    );
-    this.sunLight.target.position.copy(this.traversal.position);
+    // Shadow map texel snapping eliminates shimmering edges while moving
+    const shadowMapRes = this.sunLight.shadow.mapSize.x || 1024;
+    const frustumWorldSize = 52;
+    const texelSize = frustumWorldSize / shadowMapRes;
+    const snapX = Math.floor(this.traversal.position.x / texelSize) * texelSize;
+    const snapY = Math.floor(this.traversal.position.y / texelSize) * texelSize;
+    const snapZ = Math.floor(this.traversal.position.z / texelSize) * texelSize;
+    this.sunLight.target.position.set(snapX, snapY, snapZ);
+    this.sunLight.position.set(snapX + 26, snapY + 20, snapZ - 6);
 
-    // Animate ambient world motion (pennants, birds, water normal scroll, dust motes, flames, smoke, embers)
+    // Ambient motion (pennants, articulated flapping birds, dust, flames, smoke, embers)
     for (let i = 0; i < this.world.pennants.length; i++) {
       this.world.pennants[i].rotation.x = 0.14 + Math.sin(this.totalTime * 2.6 + i) * 0.12;
       this.world.pennants[i].rotation.z = Math.cos(this.totalTime * 1.8 + i) * 0.05;
     }
     for (const b of this.world.birds) {
-      const ud = b.userData as { angle: number; radius: number; height: number; centerZ: number };
+      const ud = b.userData as {
+        angle: number;
+        radius: number;
+        height: number;
+        centerZ: number;
+        flapPhase: number;
+      };
       ud.angle += dt * 0.35;
-      b.position.set(Math.cos(ud.angle) * ud.radius, ud.height + Math.sin(ud.angle * 2) * 0.8, ud.centerZ + Math.sin(ud.angle) * ud.radius);
+      b.position.set(
+        Math.cos(ud.angle) * ud.radius,
+        ud.height + Math.sin(ud.angle * 2) * 0.8,
+        ud.centerZ + Math.sin(ud.angle) * ud.radius
+      );
       b.rotation.y = -ud.angle;
+      const flap = Math.sin(this.totalTime * 6.5 + ud.flapPhase) * 0.42;
+      const lw = b.getObjectByName('leftWing');
+      const rw = b.getObjectByName('rightWing');
+      if (lw) lw.rotation.z = flap;
+      if (rw) rw.rotation.z = -flap;
     }
-    this.textures.waterNormal.offset.x += dt * 0.03;
-    this.textures.waterNormal.offset.y += dt * 0.02;
     this.world.dustPoints.position.y = Math.sin(this.totalTime * 0.35) * 0.4;
 
-    // Organic brazier & campfire flame flicker
     for (let i = 0; i < this.world.flameMeshes.length; i++) {
       const fm = this.world.flameMeshes[i];
-      const ud = fm.userData as { baseY?: number; baseScaleX?: number; baseScaleY?: number; phase?: number };
+      const ud = fm.userData as {
+        baseY?: number;
+        baseScaleX?: number;
+        baseScaleY?: number;
+        phase?: number;
+      };
       const ph = ud.phase ?? i * 1.7;
-      const flicker = 0.88 + Math.sin(this.totalTime * 13.0 + ph) * 0.12 + Math.cos(this.totalTime * 21.0 + ph * 1.3) * 0.06;
+      const flicker =
+        0.88 +
+        Math.sin(this.totalTime * 13.0 + ph) * 0.12 +
+        Math.cos(this.totalTime * 21.0 + ph * 1.3) * 0.06;
       if (ud.baseScaleY !== undefined) {
         fm.scale.y = ud.baseScaleY * flicker;
         const bx = ud.baseScaleX ?? 1;
@@ -1037,10 +1617,10 @@ export class GameEngine {
     }
 
     for (let i = 0; i < this.world.campfireLights.length; i++) {
-      this.world.campfireLights[i].intensity = 24 + Math.sin(this.totalTime * 11 + i * 3) * 4.5 + Math.cos(this.totalTime * 19 + i) * 1.8;
+      this.world.campfireLights[i].intensity =
+        24 + Math.sin(this.totalTime * 11 + i * 3) * 4.5 + Math.cos(this.totalTime * 19 + i) * 1.8;
     }
 
-    // Update rising campfire & brazier smoke particles
     const sAttr = this.smokePoints.geometry.getAttribute('position') as THREE.BufferAttribute;
     for (let i = 0; i < this.smokeData.length; i++) {
       const sd = this.smokeData[i];
@@ -1057,7 +1637,6 @@ export class GameEngine {
     }
     sAttr.needsUpdate = true;
 
-    // Update floating campfire embers
     const eAttr = this.emberPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
     for (let i = 0; i < this.emberData.length; i++) {
       const ed = this.emberData[i];
@@ -1077,6 +1656,35 @@ export class GameEngine {
     if (core) {
       core.rotation.y += dt * 1.2;
       core.position.y = 2.05 + Math.sin(this.totalTime * 2.5) * 0.14;
+    }
+
+    // Update post-FX uniforms
+    if (this.gradePass) {
+      this.gradePass.uniforms.uFocus.value = THREE.MathUtils.damp(
+        this.gradePass.uniforms.uFocus.value,
+        this.combat.focusActive ? 1.0 : 0.0,
+        8.0,
+        dt
+      );
+      const lowHpTarget = this.hp < 35 ? 1 - this.hp / 35 : 0;
+      this.gradePass.uniforms.uLowHp.value = THREE.MathUtils.damp(
+        this.gradePass.uniforms.uLowHp.value,
+        lowHpTarget,
+        6.0,
+        dt
+      );
+      this.gradePass.uniforms.uDamageFlash.value = this.damageFlash;
+      this.gradePass.uniforms.uTime.value = this.totalTime;
+      this.gradePass.uniforms.uFilterMode.value =
+        this.mode === 'photo'
+          ? this.photoFilter === 'golden'
+            ? 1
+            : this.photoFilter === 'monochrome'
+            ? 2
+            : this.photoFilter === 'indigo'
+            ? 3
+            : 0
+          : 0;
     }
   }
 
@@ -1134,6 +1742,7 @@ export class GameEngine {
         photoMode: true,
         photoYawOffset: this.photoYawOffset,
       });
+      this.updateAtmosphere(realDt);
       return;
     }
 
@@ -1144,7 +1753,6 @@ export class GameEngine {
     this.elapsedSec += realDt;
     this.combat.update(realDt, this.save.upgrades);
 
-    // Hitstop freezes physics briefly while camera shake & hit markers still update
     if (this.combat.hitstopTimer > 0) {
       this.updateParticles(realDt * 0.25);
       return;
@@ -1153,11 +1761,19 @@ export class GameEngine {
     const timeScale = this.combat.focusActive ? 0.3 : 1.0;
     const simDt = realDt * timeScale;
 
-    const moveX = (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) - (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
-    const moveZ = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) - (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+    const moveX =
+      (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
+      (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+    const moveZ =
+      (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
+      (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
     const aiming = this.mouseDownRight || this.keys.has('KeyZ');
-    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    // Hold Shift >= 180ms activates Sprint cleanly (short tap triggers Dodge on keyup!)
+    const sprint =
+      this.shiftIsHeld && performance.now() - this.shiftDownAt >= 180 && !aiming;
     const crouch = this.keys.has('KeyC');
+
+    this.character.getLeftWristWorldPosition(_wristPos);
 
     this.traversal.update(
       simDt,
@@ -1173,7 +1789,8 @@ export class GameEngine {
         cameraYaw: this.cameraRig.yaw,
       },
       this.physics,
-      this.save.upgrades.grappleRange * 0.14
+      this.save.upgrades.grappleRange * 0.14,
+      _wristPos
     );
     this.jumpQueued = false;
     this.dodgeQueued = false;
@@ -1185,21 +1802,44 @@ export class GameEngine {
     this.puzzle.update(simDt, this.traversal.position, this.world, this.physics);
     this.scanner.update(realDt, this.world, this.save.settings.puzzleDifficulty);
 
-    const mult = getCombatMultipliers(this.save.settings.combatDifficulty, this.save.settings.ngPlus.glassCannon);
+    const mult = getCombatMultipliers(
+      this.save.settings.combatDifficulty,
+      this.save.settings.ngPlus.glassCannon
+    );
     const combatLevel = this.enemies.update(
       simDt,
       this.traversal.position,
       this.traversal.invulnTimer > 0,
       mult.enemyDmg,
-      this.zone
+      this.zone,
+      this.physics
     );
-    this.sound.updateAtmosphere(this.zone, combatLevel);
+
+    const enclosure = this.physics.queryOverheadEnclosure(
+      this.traversal.position.x,
+      this.traversal.position.y + 1.4,
+      this.traversal.position.z
+    );
+    this.sound.updateAtmosphere(this.zone, combatLevel, enclosure, realDt);
+    this.camera.getWorldDirection(_camDir);
+    this.sound.updateListener(this.camera.position, _camDir);
 
     this.updateCollectiblesAndInteractions(simDt);
     this.updateParticles(simDt);
     this.updateAtmosphere(realDt);
 
-    // Sync character rig
+    // Raycast height below Nadia for dynamic contact shadow scaling/fade
+    const groundDist = this.physics.raycastWallDistance(
+      this.traversal.position.x,
+      this.traversal.position.y + 0.25,
+      this.traversal.position.z,
+      0,
+      -1,
+      0,
+      6.0
+    );
+    const heightAbove = this.traversal.grounded ? 0 : Math.max(0, groundDist - 0.25);
+
     const hSpeed = Math.hypot(this.traversal.velocity.x, this.traversal.velocity.z);
     this.character.root.position.copy(this.traversal.position);
     this.character.root.rotation.y = this.traversal.yaw;
@@ -1212,7 +1852,12 @@ export class GameEngine {
       this.cameraRig.pitch,
       this.traversal.inWater,
       this.scanner.active,
-      this.combat.activeWeapon
+      this.combat.activeWeapon,
+      {
+        backflipProgress: this.traversal.backflipProgress,
+        reloading: this.combat.weapons[this.combat.activeWeapon].reloading,
+        groundHeightAbove: heightAbove,
+      }
     );
 
     this.cameraRig.updateGameplay(this.camera, this.traversal.position, this.physics, realDt, {
@@ -1239,7 +1884,7 @@ export class GameEngine {
             x: (_proj.x + 1) * 0.5,
             y: (1 - _proj.y) * 0.5,
             visible: true,
-            critical: e.kind === 'sentinel' ? e.exposedVents : true,
+            critical: e.kind === 'sentinel' ? e.exposedVents || e.state === 'stagger' : true,
           });
         }
       }
@@ -1259,6 +1904,7 @@ export class GameEngine {
       focusActive: this.combat.focusActive,
       focusCombo: this.combat.focusCombo,
       stamina: Math.round(this.traversal.stamina),
+      staminaExhausted: this.traversal.staminaExhausted,
       traversal: this.traversal.state,
       activeWeapon: this.combat.activeWeapon,
       weapons: {
@@ -1266,6 +1912,8 @@ export class GameEngine {
         bow: { ...this.combat.weapons.bow },
         scattergun: { ...this.combat.weapons.scattergun },
       },
+      reloadProgress: this.combat.getReloadProgress(),
+      weaponDrawTimer: this.combat.drawTimer,
       aiming: this.mouseDownRight || this.keys.has('KeyZ'),
       pointerLocked: this.pointerLocked,
       scannerActive: this.scanner.active,
@@ -1298,12 +1946,21 @@ export class GameEngine {
     this.onHudUpdate(snapshot);
   }
 
+  private renderFrame(): void {
+    if (this.composer && !this.isSoftwareGl) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
   private scheduleNextFrame(): void {
     if (this.disposed) return;
     if (this.isSoftwareGl) {
       this.isTimerId = true;
       const gl = this.renderer.getContext() as WebGL2RenderingContext;
-      const sync = typeof gl.fenceSync === 'function' ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+      const sync =
+        typeof gl.fenceSync === 'function' ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
       if (sync) gl.flush();
       const poll = () => {
         if (this.disposed) {
@@ -1337,10 +1994,10 @@ export class GameEngine {
       this.simAccum -= FIXED_DT;
     }
 
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
 
     this.hudEmitAccum += rawDt;
-    if (this.hudEmitAccum >= 0.095) {
+    if (this.hudEmitAccum >= 0.075) {
       this.hudEmitAccum = 0;
       this.emitHud();
     }
@@ -1354,10 +2011,20 @@ export class GameEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
   }
 
   private onKeyDown(e: KeyboardEvent): void {
-    if (e.code === 'Tab' || e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+    if (
+      e.code === 'Tab' ||
+      e.code === 'Space' ||
+      e.code === 'ArrowUp' ||
+      e.code === 'ArrowDown' ||
+      e.code === 'AltLeft' ||
+      e.code === 'AltRight'
+    ) {
       e.preventDefault();
     }
 
@@ -1369,8 +2036,11 @@ export class GameEngine {
     }
 
     if (e.code === 'Escape') {
-      if (this.mode === 'playing') this.setMode('paused');
-      else if (this.mode === 'paused' || this.mode === 'campfire' || this.mode === 'settings' || this.mode === 'relics' || this.mode === 'photo') {
+      if (this.mode === 'playing') {
+        this.setMode('paused');
+      } else if (this.mode === 'settings' || this.mode === 'relics') {
+        this.setMode(this.modalOrigin === 'title' ? 'title' : this.modalOrigin === 'paused' ? 'paused' : 'playing');
+      } else if (this.mode === 'paused' || this.mode === 'campfire' || this.mode === 'photo') {
         this.setMode('playing');
       }
       return;
@@ -1395,8 +2065,19 @@ export class GameEngine {
     this.keys.add(e.code);
 
     if (isFresh) {
-      if (e.code === 'Space') this.jumpQueued = true;
-      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') this.dodgeQueued = true;
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+        this.shiftDownAt = performance.now();
+        this.shiftIsHeld = true;
+      } else if (e.code === 'AltLeft' || e.code === 'AltRight') {
+        this.dodgeQueued = true;
+      } else if (e.code === 'Space') {
+        // Space while aiming performs acrobatic dodge/backflip cleanly!
+        if (this.mouseDownRight || this.keys.has('KeyZ')) {
+          this.dodgeQueued = true;
+        } else {
+          this.jumpQueued = true;
+        }
+      }
       if (e.code === 'KeyE') this.triggerInteract();
       if (e.code === 'KeyQ') this.cameraRig.toggleShoulder();
       if (e.code === 'KeyR') this.combat.startReload();
@@ -1410,6 +2091,14 @@ export class GameEngine {
 
   private onKeyUp(e: KeyboardEvent): void {
     this.keys.delete(e.code);
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      const heldMs = performance.now() - this.shiftDownAt;
+      this.shiftIsHeld = false;
+      // Short Shift tap (< 180ms) triggers dodge roll cleanly without conflicting with Sprint hold!
+      if (heldMs < 180 && this.mode === 'playing') {
+        this.dodgeQueued = true;
+      }
+    }
   }
 
   private onMouseMove(e: MouseEvent): void {
@@ -1422,7 +2111,11 @@ export class GameEngine {
       return;
     }
     this.cameraRig.yaw -= e.movementX * sens;
-    this.cameraRig.pitch = THREE.MathUtils.clamp(this.cameraRig.pitch - e.movementY * sens * inv, -1.05, 0.72);
+    this.cameraRig.pitch = THREE.MathUtils.clamp(
+      this.cameraRig.pitch - e.movementY * sens * inv,
+      -1.05,
+      0.72
+    );
   }
 
   private onMouseDown(e: MouseEvent): void {
@@ -1463,6 +2156,12 @@ export class GameEngine {
     window.removeEventListener('blur', this.handleBlurBound);
     document.removeEventListener('visibilitychange', this.handleVisibilityBound);
 
+    this.clearAmmoPickups();
+    this.pickupGeo.dispose();
+    this.pickupMatPistol.dispose();
+    this.pickupMatBow.dispose();
+    this.pickupMatSG.dispose();
+
     this.traversal.dispose();
     this.scanner.dispose();
     this.enemies.dispose();
@@ -1474,6 +2173,8 @@ export class GameEngine {
     (this.smokePoints.material as THREE.Material).dispose();
     this.emberPoints.geometry.dispose();
     (this.emberPoints.material as THREE.Material).dispose();
+    this.composer?.dispose();
+    this.envRenderTarget?.dispose();
     this.pmrem.dispose();
     this.sound.dispose();
     this.renderer.dispose();

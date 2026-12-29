@@ -7,19 +7,72 @@ export interface PhysicsStepResult {
   inWater: boolean;
   waterDepth: number;
   hitWall: boolean;
+  fatalFall: boolean;
   ledgeCandidate: {
     x: number;
     y: number;
     z: number;
     normalX: number;
     normalZ: number;
+    clearanceOk: boolean;
   } | null;
+}
+
+export interface RaycastHitResult {
+  dist: number;
+  hit: boolean;
+  surface: SurfaceType;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+const GRID_CELL = 8;
+
+function cellKey(cx: number, cz: number): number {
+  return ((cx + 512) << 10) ^ (cz + 512);
 }
 
 export class PhysicsWorld {
   public colliders: AABB[] = [];
   public waterVolumes: WaterVolume[] = [];
   public gateState: Map<string, boolean> = new Map();
+
+  private grid = new Map<number, number[]>();
+  private gridDirty = true;
+  private queryScratch: number[] = [];
+  private seenStamp = 1;
+  private seen = new Int32Array(256);
+
+  public rebuildSpatialGrid(): void {
+    this.grid.clear();
+    if (this.seen.length < this.colliders.length + 16) {
+      this.seen = new Int32Array(this.colliders.length + 64);
+    }
+    for (let i = 0; i < this.colliders.length; i++) {
+      const b = this.colliders[i];
+      const minCX = Math.floor(b.minX / GRID_CELL);
+      const maxCX = Math.floor(b.maxX / GRID_CELL);
+      const minCZ = Math.floor(b.minZ / GRID_CELL);
+      const maxCZ = Math.floor(b.maxZ / GRID_CELL);
+      for (let cx = minCX; cx <= maxCX; cx++) {
+        for (let cz = minCZ; cz <= maxCZ; cz++) {
+          const key = cellKey(cx, cz);
+          let bucket = this.grid.get(key);
+          if (!bucket) {
+            bucket = [];
+            this.grid.set(key, bucket);
+          }
+          bucket.push(i);
+        }
+      }
+    }
+    this.gridDirty = false;
+  }
+
+  public markDirty(): void {
+    this.gridDirty = true;
+  }
 
   public setGateOpen(gateId: string, open: boolean): void {
     this.gateState.set(gateId, open);
@@ -32,11 +85,46 @@ export class PhysicsWorld {
     return true;
   }
 
+  private collectNearby(minX: number, maxX: number, minZ: number, maxZ: number): number[] {
+    if (this.gridDirty || this.colliders.length !== this.seen.length && this.grid.size === 0) {
+      this.rebuildSpatialGrid();
+    }
+    if (this.seen.length < this.colliders.length + 4) {
+      this.seen = new Int32Array(this.colliders.length + 64);
+    }
+    this.queryScratch.length = 0;
+    this.seenStamp = (this.seenStamp + 1) & 0x3fffffff;
+    if (this.seenStamp === 0) {
+      this.seen.fill(0);
+      this.seenStamp = 1;
+    }
+    const stamp = this.seenStamp;
+    const minCX = Math.floor(minX / GRID_CELL);
+    const maxCX = Math.floor(maxX / GRID_CELL);
+    const minCZ = Math.floor(minZ / GRID_CELL);
+    const maxCZ = Math.floor(maxZ / GRID_CELL);
+    for (let cx = minCX; cx <= maxCX; cx++) {
+      for (let cz = minCZ; cz <= maxCZ; cz++) {
+        const bucket = this.grid.get(cellKey(cx, cz));
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const idx = bucket[k];
+          if (this.seen[idx] !== stamp) {
+            this.seen[idx] = stamp;
+            this.queryScratch.push(idx);
+          }
+        }
+      }
+    }
+    return this.queryScratch;
+  }
+
   public queryGroundHeight(x: number, z: number, maxFootY: number): { y: number; surface: SurfaceType } | null {
+    const candidates = this.collectNearby(x - 0.25, x + 0.25, z - 0.25, z + 0.25);
     let bestY = -Infinity;
     let bestSurface: SurfaceType = 'basalt';
-    for (let i = 0; i < this.colliders.length; i++) {
-      const box = this.colliders[i];
+    for (let c = 0; c < candidates.length; c++) {
+      const box = this.colliders[candidates[c]];
       if (!this.isColliderActive(box)) continue;
       if (x >= box.minX - 0.12 && x <= box.maxX + 0.12 && z >= box.minZ - 0.12 && z <= box.maxZ + 0.12) {
         if (box.maxY <= maxFootY + 0.45 && box.maxY > bestY) {
@@ -47,6 +135,12 @@ export class PhysicsWorld {
     }
     if (bestY === -Infinity) return null;
     return { y: bestY, surface: bestSurface };
+  }
+
+  public queryOverheadEnclosure(x: number, y: number, z: number): number {
+    const hit = this.raycastWallHit(x, y + 1.5, z, 0, 1, 0, 26);
+    if (!hit.hit) return 0; // open sky
+    return Math.max(0.35, Math.min(1.0, 1 - hit.dist / 28));
   }
 
   public queryWater(x: number, y: number, z: number): { inWater: boolean; depth: number; surfaceY: number } {
@@ -63,6 +157,73 @@ export class PhysicsWorld {
     return { inWater: false, depth: 0, surfaceY: -999 };
   }
 
+  public hasStandClearance(x: number, y: number, z: number, radius = 0.34, height = 1.65): boolean {
+    const candidates = this.collectNearby(x - radius, x + radius, z - radius, z + radius);
+    for (let c = 0; c < candidates.length; c++) {
+      const b = this.colliders[candidates[c]];
+      if (!this.isColliderActive(b)) continue;
+      if (y + height <= b.minY + 0.05 || y >= b.maxY - 0.05) continue;
+      const cx = Math.max(b.minX, Math.min(x, b.maxX));
+      const cz = Math.max(b.minZ, Math.min(z, b.maxZ));
+      if ((x - cx) ** 2 + (z - cz) ** 2 < radius * radius * 0.9) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Swept displacement helper: substeps large moves to eliminate tunneling through thin walls/gates.
+   */
+  public resolveActorSwept(
+    pos: Vec3Like,
+    prevPos: Vec3Like,
+    radius: number,
+    height: number,
+    forwardX: number,
+    forwardZ: number,
+    isAirborne: boolean
+  ): PhysicsStepResult {
+    const dx = pos.x - prevPos.x;
+    const dy = pos.y - prevPos.y;
+    const dz = pos.z - prevPos.z;
+    const moveDist = Math.hypot(dx, dy, dz);
+    const maxStep = Math.max(0.28, radius * 0.85);
+    const steps = Math.max(1, Math.min(6, Math.ceil(moveDist / maxStep)));
+
+    let result: PhysicsStepResult = {
+      grounded: false,
+      surface: 'sandstone',
+      inWater: false,
+      waterDepth: 0,
+      hitWall: false,
+      fatalFall: false,
+      ledgeCandidate: null,
+    };
+
+    const curX = pos.x;
+    const curY = pos.y;
+    const curZ = pos.z;
+
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      if (steps > 1) {
+        pos.x = prevPos.x + dx * t;
+        pos.y = prevPos.y + dy * t;
+        pos.z = prevPos.z + dz * t;
+      } else {
+        pos.x = curX;
+        pos.y = curY;
+        pos.z = curZ;
+      }
+      result = this.resolveActor(pos, radius, height, forwardX, forwardZ, isAirborne);
+      if (result.hitWall || result.grounded || result.fatalFall) {
+        if (s < steps && result.hitWall) break;
+      }
+    }
+    return result;
+  }
+
   public resolveActor(
     pos: Vec3Like,
     radius: number,
@@ -76,10 +237,12 @@ export class PhysicsWorld {
     let hitWall = false;
     let ledgeCandidate: PhysicsStepResult['ledgeCandidate'] = null;
 
-    // Two solver iterations for tight corner stability
-    for (let iter = 0; iter < 2; iter++) {
-      for (let i = 0; i < this.colliders.length; i++) {
-        const box = this.colliders[i];
+    const candidates = this.collectNearby(pos.x - radius - 0.5, pos.x + radius + 0.5, pos.z - radius - 0.5, pos.z + radius + 0.5);
+
+    // Four solver iterations for rock-solid corner & pillar stability
+    for (let iter = 0; iter < 4; iter++) {
+      for (let c = 0; c < candidates.length; c++) {
+        const box = this.colliders[candidates[c]];
         if (!this.isColliderActive(box)) continue;
 
         const res = resolveCylinderAABB(pos, radius, height, box);
@@ -93,18 +256,21 @@ export class PhysicsWorld {
         }
         if (res.hitWall) {
           hitWall = true;
-          // Detect climbable ledge lip when airborne near the top edge
-          if (isAirborne && box.climbable) {
+          if (iter === 0 && isAirborne && box.climbable) {
             const lipDiff = box.maxY - (pos.y + height * 0.72);
-            if (lipDiff >= -0.35 && lipDiff <= 0.75) {
+            if (lipDiff >= -0.35 && lipDiff <= 0.78) {
               const facingDot = -(res.normalX * forwardX + res.normalZ * forwardZ);
-              if (facingDot > 0.35) {
+              if (facingDot > 0.32) {
+                const mantleX = pos.x - res.normalX * 0.68;
+                const mantleZ = pos.z - res.normalZ * 0.68;
+                const clearanceOk = this.hasStandClearance(mantleX, box.maxY + 0.05, mantleZ, radius * 0.85, height);
                 ledgeCandidate = {
                   x: pos.x,
                   y: box.maxY,
                   z: pos.z,
                   normalX: res.normalX,
                   normalZ: res.normalZ,
+                  clearanceOk,
                 };
               }
             }
@@ -113,16 +279,13 @@ export class PhysicsWorld {
       }
     }
 
-    // Clamp to outer canyon safety bounds so player never falls into infinity
-    if (pos.y < -12) {
-      pos.y = -12;
-      grounded = true;
-    }
-
     const water = this.queryWater(pos.x, pos.y + 0.15, pos.z);
     if (water.inWater && water.depth < 0.75 && grounded) {
       surface = 'water';
     }
+
+    // True fatal chasm fall check (never clamp invisibly to y = -12)
+    const fatalFall = pos.y < -13.5 && !water.inWater;
 
     return {
       grounded,
@@ -130,8 +293,81 @@ export class PhysicsWorld {
       inWater: water.inWater,
       waterDepth: water.depth,
       hitWall,
+      fatalFall,
       ledgeCandidate,
     };
+  }
+
+  public raycastWallHit(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDist: number
+  ): RaycastHitResult {
+    const endX = ox + dx * maxDist;
+    const endZ = oz + dz * maxDist;
+    const candidates = this.collectNearby(
+      Math.min(ox, endX) - 0.25,
+      Math.max(ox, endX) + 0.25,
+      Math.min(oz, endZ) - 0.25,
+      Math.max(oz, endZ) + 0.25
+    );
+
+    let closest = maxDist;
+    let hit = false;
+    let surface: SurfaceType = 'basalt';
+    let nx = 0;
+    let ny = 1;
+    let nz = 0;
+
+    const invX = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
+    const invY = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
+    const invZ = Math.abs(dz) > 1e-6 ? 1 / dz : 1e9;
+
+    for (let c = 0; c < candidates.length; c++) {
+      const b = this.colliders[candidates[c]];
+      if (!this.isColliderActive(b)) continue;
+      // Ignore thin ground slabs when ray travels above them
+      if (b.maxY - b.minY < 0.35 && oy > b.maxY && dy >= -0.05) continue;
+
+      const t1 = (b.minX - ox) * invX;
+      const t2 = (b.maxX - ox) * invX;
+      const t3 = (b.minY - oy) * invY;
+      const t4 = (b.maxY - oy) * invY;
+      const t5 = (b.minZ - oz) * invZ;
+      const t6 = (b.maxZ - oz) * invZ;
+
+      const tminX = Math.min(t1, t2);
+      const tminY = Math.min(t3, t4);
+      const tminZ = Math.min(t5, t6);
+
+      const tmin = Math.max(tminX, tminY, tminZ);
+      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+
+      if (tmax >= 0 && tmin <= tmax && tmin > 0.12 && tmin < closest) {
+        closest = tmin;
+        hit = true;
+        surface = b.surface;
+        if (tmin === tminX) {
+          nx = dx > 0 ? -1 : 1;
+          ny = 0;
+          nz = 0;
+        } else if (tmin === tminY) {
+          nx = 0;
+          ny = dy > 0 ? -1 : 1;
+          nz = 0;
+        } else {
+          nx = 0;
+          ny = 0;
+          nz = dz > 0 ? -1 : 1;
+        }
+      }
+    }
+
+    return { dist: closest, hit, surface, nx, ny, nz };
   }
 
   public raycastWallDistance(
@@ -143,31 +379,6 @@ export class PhysicsWorld {
     dz: number,
     maxDist: number
   ): number {
-    let closest = maxDist;
-    const invX = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
-    const invY = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
-    const invZ = Math.abs(dz) > 1e-6 ? 1 / dz : 1e9;
-
-    for (let i = 0; i < this.colliders.length; i++) {
-      const b = this.colliders[i];
-      if (!this.isColliderActive(b)) continue;
-      // Ignore very thin ground slabs for camera pull-in unless directly hitting
-      if (b.maxY - b.minY < 0.45 && oy > b.maxY) continue;
-
-      const t1 = (b.minX - ox) * invX;
-      const t2 = (b.maxX - ox) * invX;
-      const t3 = (b.minY - oy) * invY;
-      const t4 = (b.maxY - oy) * invY;
-      const t5 = (b.minZ - oz) * invZ;
-      const t6 = (b.maxZ - oz) * invZ;
-
-      const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
-      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
-
-      if (tmax >= 0 && tmin <= tmax && tmin > 0.15 && tmin < closest) {
-        closest = tmin;
-      }
-    }
-    return closest;
+    return this.raycastWallHit(ox, oy, oz, dx, dy, dz, maxDist).dist;
   }
 }

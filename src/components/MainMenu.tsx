@@ -128,8 +128,8 @@ export default function MainMenu({ save, onPlay, onOpenSettings, onOpenRelics }:
             'linear-gradient(0deg, rgba(9,11,14,0.78) 0%, rgba(9,11,14,0.0) 100%)',
         }}
       >
-        <p className="text-[11px] tracking-[0.14em] text-[#ece1cd] font-medium" style={{ textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}>
-          WASD Move · Mouse Look · Space Jump · Shift Dodge · E Grapple &amp; Interact · F Focus · Tab Scanner · Esc Pause
+        <p className="text-[10.5px] tracking-[0.08em] text-[#ece1cd] font-medium whitespace-nowrap overflow-hidden text-ellipsis" style={{ textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}>
+          WASD Move · Mouse Look · Space Jump · Shift Sprint/Dodge · Alt Dodge · C Crouch · Q Shoulder · R Reload · 1–3 Weapons · E Interact · F Focus · Tab Scan · P Photo · Esc Pause
         </p>
       </div>
     </div>

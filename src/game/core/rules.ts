@@ -170,7 +170,7 @@ export const CHRONICLE_RELICS: ChronicleRelicDef[] = [
     zone: 'zone2',
     era: 'Pre-Bronze Dynasty II',
     inscription: 'Lower the dark basin before seeking the hanging brass ring.',
-    position: { x: 15.5, y: -3.2, z: -80 },
+    position: { x: -6.5, y: -3.05, z: -88.5 },
   },
   {
     id: 'relic_scribe_chisel',
@@ -551,3 +551,54 @@ export function getZoneFromZ(z: number): ZoneId {
   if (z > -106) return 'zone2';
   return 'zone3';
 }
+
+/**
+ * Pure 3D reflection helper: R = D - 2 * dot(D, N) * N (zero allocations).
+ */
+export function reflectDirection(
+  dx: number,
+  dy: number,
+  dz: number,
+  nx: number,
+  ny: number,
+  nz: number
+): { x: number; y: number; z: number } {
+  const dot = dx * nx + dy * ny + dz * nz;
+  return {
+    x: dx - 2 * dot * nx,
+    y: dy - 2 * dot * ny,
+    z: dz - 2 * dot * nz,
+  };
+}
+
+/**
+ * Closest hit distance along ray (origin + t * dir) against sphere, or null if missed.
+ */
+export function raySphereIntersect(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+  maxDist: number
+): number | null {
+  const lx = cx - ox;
+  const ly = cy - oy;
+  const lz = cz - oz;
+  const tca = lx * dx + ly * dy + lz * dz;
+  if (tca < 0) return null;
+  const d2 = lx * lx + ly * ly + lz * lz - tca * tca;
+  const r2 = radius * radius;
+  if (d2 > r2) return null;
+  const thc = Math.sqrt(r2 - d2);
+  let t0 = tca - thc;
+  if (t0 < 0.05) t0 = tca + thc;
+  if (t0 < 0.05 || t0 > maxDist) return null;
+  return t0;
+}
+

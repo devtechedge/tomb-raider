@@ -36,14 +36,16 @@ export interface WorldRefs {
   gate1Mesh: THREE.Group;
   gate2Mesh: THREE.Group;
   waterMesh: THREE.Mesh;
+  waterMat: THREE.ShaderMaterial;
   astrolabeRings: THREE.Mesh[];
   godRays: THREE.Mesh[];
   godRayMats: THREE.ShaderMaterial[];
   pennants: THREE.Mesh[];
   braziers: THREE.PointLight[];
-  birds: THREE.Mesh[];
+  birds: THREE.Group[];
   dustPoints: THREE.Points;
   crownAltar: THREE.Group;
+  crownBeam: THREE.Mesh;
   coverPillars: THREE.Mesh[];
   sunBeamCore: THREE.Mesh;
   scannableMeshes: { id: string; obj: THREE.Object3D; baseEmissive: number }[];
@@ -364,6 +366,34 @@ function buildCompositeArch(
   const cornice = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(lintelW + 1.0, 0.62, 4.25), lintelW + 1.0, 0.62, 4.25, 3.0), stoneMat);
   cornice.position.set(0, height + 2.6, 0);
   cornice.castShadow = true;
+
+  // Curved elliptical stone voussoir arch vault with true normal alignment
+  const archSpanR = (span - colW * 0.65) * 0.5;
+  const ellipseRatio = 0.52;
+  const voussoirCount = 15;
+  const archCenterY = height - archSpanR * ellipseRatio - 0.15;
+  for (let v = 0; v < voussoirCount; v++) {
+    const t = v / (voussoirCount - 1);
+    const theta = THREE.MathUtils.lerp(Math.PI * 0.04, Math.PI * 0.96, t);
+    const vx = Math.cos(theta) * archSpanR;
+    const vy = archCenterY + Math.sin(theta) * (archSpanR * ellipseRatio);
+    // Normal vector to ellipse (x/a)^2 + (y/b)^2 = 1 is (cos(t)/a, sin(t)/b)
+    const nx = Math.cos(theta);
+    const ny = Math.sin(theta) / ellipseRatio;
+    const normalAngle = Math.atan2(ny, nx);
+    const isKey = v === Math.floor(voussoirCount / 2);
+    const blockW = isKey ? 1.18 : 1.05;
+    const blockH = isKey ? 1.24 : 0.96;
+    const block = new THREE.Mesh(
+      scaleBoxUVs(new THREE.BoxGeometry(blockW, blockH, 3.28), blockW, blockH, 3.28, 2.0),
+      isKey ? trimMat : stoneMat
+    );
+    block.position.set(vx, vy, 0);
+    block.rotation.z = normalAngle - Math.PI * 0.5;
+    block.castShadow = true;
+    block.receiveShadow = true;
+    g.add(block);
+  }
 
   // Recessed bronze solar boss / keystone medallion
   const keystone = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(1.9, 2.75, 4.15), 1.9, 2.75, 4.15, 2.2), trimMat);
@@ -978,7 +1008,7 @@ export function buildWorld(
   const godRayMats: THREE.ShaderMaterial[] = [];
   const pennants: THREE.Mesh[] = [];
   const braziers: THREE.PointLight[] = [];
-  const birds: THREE.Mesh[] = [];
+  const birds: THREE.Group[] = [];
   const astrolabeRings: THREE.Mesh[] = [];
   const coverPillars: THREE.Mesh[] = [];
   const scannableMeshes: WorldRefs['scannableMeshes'] = [];
@@ -1146,10 +1176,9 @@ export function buildWorld(
   addBox(group, physics, 7, 2.2, 7, 13.5, 1.1, -24, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.5 });
   addBox(group, physics, 3.2, 1.0, 3.2, 9.2, 0.5, -24, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.2 });
 
-  // Collapsed Aqueduct chasm (z: -14 to -22)
+  // Collapsed Aqueduct chasm (z: -14 to -22) — genuine grapple or side stepping ledges required
   addBox(group, physics, 3.6, 3.6, 2.8, -4.5, -1.85, -17.5, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.4 });
   addBox(group, physics, 3.4, 3.4, 2.8, 3.5, -1.85, -18.5, travertineMat, 'sandstone', { climbable: true, tileMeters: 2.4 });
-  addBox(group, physics, 4.2, 3.5, 8.2, 0, -2.0, -18.0, mossyMat, 'basalt', { climbable: true, tileMeters: 2.8 });
 
   // Fallen broken fluted column drum resting beside chasm for archaeological depth
   const fallenCol = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.65, 3.2, 12), flutedMat);
@@ -1218,10 +1247,20 @@ export function buildWorld(
   grappleMeshes.set('grapple_z1_aqueduct', g1Mesh);
   scannableMeshes.push({ id: 'grapple_z1_aqueduct', obj: g1Mesh, baseEmissive: 0.35 });
 
-  // Overhead heavy weathered timber cross-beam anchored into canyon buttresses
+  // Overhead heavy weathered timber cross-beam anchored into canyon buttresses with knee-braces
   addBox(group, physics, 32.0, 0.92, 1.3, 0, 7.1, -18.0, timberMat, 'wood', { collider: false, tileMeters: 2.2 });
   addBox(group, physics, 1.4, 1.5, 1.7, -14.8, 6.9, -18.0, travertineMat, 'sandstone', { collider: false, tileMeters: 2.0 });
   addBox(group, physics, 1.4, 1.5, 1.7, 14.8, 6.9, -18.0, travertineMat, 'sandstone', { collider: false, tileMeters: 2.0 });
+  for (const side of [-1, 1]) {
+    const brace = new THREE.Mesh(new THREE.BoxGeometry(0.45, 3.2, 0.45), timberMat);
+    brace.position.set(side * 12.6, 5.85, -18.0);
+    brace.rotation.z = side * 0.72;
+    group.add(brace);
+  }
+  // Vertical bronze mounting rod connecting grapple ring flush into overhead timber beam
+  const g1Mount = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 0.95, 10), brassMat);
+  g1Mount.position.set(g1Pos.x, 6.72, g1Pos.z);
+  group.add(g1Mount);
 
   // Fluttering expedition pennants reacting to canyon breeze
   const pennantGeo = new THREE.PlaneGeometry(0.88, 2.7, 2, 6);
@@ -1241,16 +1280,36 @@ export function buildWorld(
     pennants.push(pMesh);
   }
 
-  // Soaring canyon birds circling overhead
-  const birdGeo = new THREE.ConeGeometry(0.26, 0.86, 3);
-  birdGeo.rotateX(Math.PI / 2);
-  const birdMat = new THREE.MeshBasicMaterial({ color: 0x261f19 });
+  // Articulated flapping canyon birds circling overhead
+  const birdMat = new THREE.MeshBasicMaterial({ color: 0x261f19, side: THREE.DoubleSide });
+  const bodyGeo = new THREE.ConeGeometry(0.14, 0.56, 5);
+  bodyGeo.rotateX(Math.PI / 2);
+  const wingGeo = new THREE.PlaneGeometry(0.68, 0.24);
+  wingGeo.rotateX(-Math.PI / 2);
   for (let i = 0; i < 7; i++) {
-    const b = new THREE.Mesh(birdGeo, birdMat);
-    b.position.set((i - 3) * 4, 15.5 + (i % 3) * 2.2, -16 - i * 4);
-    b.userData = { angle: i * 1.0, radius: 10.5 + (i % 3) * 4, height: 14.5 + (i % 2) * 3, centerZ: -20 };
-    group.add(b);
-    birds.push(b);
+    const bg = new THREE.Group();
+    const body = new THREE.Mesh(bodyGeo, birdMat);
+    const leftPivot = new THREE.Group();
+    const lWing = new THREE.Mesh(wingGeo, birdMat);
+    lWing.position.set(-0.34, 0, 0);
+    leftPivot.add(lWing);
+    leftPivot.name = 'leftWing';
+    const rightPivot = new THREE.Group();
+    const rWing = new THREE.Mesh(wingGeo, birdMat);
+    rWing.position.set(0.34, 0, 0);
+    rightPivot.add(rWing);
+    rightPivot.name = 'rightWing';
+    bg.add(body, leftPivot, rightPivot);
+    bg.position.set((i - 3) * 4, 15.5 + (i % 3) * 2.2, -16 - i * 4);
+    bg.userData = {
+      angle: i * 1.0,
+      radius: 10.5 + (i % 3) * 4,
+      height: 14.5 + (i % 2) * 3,
+      centerZ: -20,
+      flapPhase: i * 1.3,
+    };
+    group.add(bg);
+    birds.push(bg);
   }
 
   // Zone 1 Braziers, Expedition Camp & Campfire #1
@@ -1334,11 +1393,24 @@ export function buildWorld(
   addBox(group, physics, 12, 12.2, 2.4, -10, 6.1, -45.2, basaltMat, 'basalt', { tileMeters: 3.8 });
   addBox(group, physics, 12, 12.2, 2.4, 10, 6.1, -45.2, basaltMat, 'basalt', { tileMeters: 3.8 });
   addBox(group, physics, 8.8, 6.0, 2.6, 0, 9.2, -45.2, flutedMat, 'basalt', { collider: false, tileMeters: 2.8 });
-  // Twin decorative bronze counterweight cogwheels above gate lintel
-  for (const sx of [-4.6, 4.6]) {
-    const cog = new THREE.Mesh(new THREE.TorusGeometry(1.25, 0.16, 8, 16), brassMat);
-    cog.position.set(sx, 7.6, -43.9);
-    group.add(cog);
+  // Twin mounted bronze counterweight cogwheels bolted into the gate masonry jambs
+  for (const sx of [-4.9, 4.9]) {
+    const cogG = new THREE.Group();
+    cogG.position.set(sx, 7.6, -43.92);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.15, 8, 20), brassMat);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.36, 0.45, 12), verdigrisMat);
+    hub.rotation.x = Math.PI / 2;
+    const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.72, 10), brassMat);
+    axle.rotation.x = Math.PI / 2;
+    axle.position.z = -0.32;
+    cogG.add(rim, hub, axle);
+    for (let s = 0; s < 6; s++) {
+      const ang = (s / 6) * Math.PI * 2;
+      const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.24, 0.12), brassMat);
+      spoke.rotation.z = ang;
+      cogG.add(spoke);
+    }
+    group.add(cogG);
   }
   physics.colliders.push({
     minX: -4.0,
@@ -1417,17 +1489,71 @@ export function buildWorld(
   sunBeamCore.position.set(0, 8.2, -78);
   group.add(sunBeamCore);
 
-  // Turquoise reflective cistern water
-  const waterGeo = new THREE.PlaneGeometry(34, 44);
+  // Custom Fresnel turquoise cistern water shader (dual ripples, caustics, absorption, edge foam)
+  const waterGeo = new THREE.PlaneGeometry(34, 44, isSoftwareGl ? 8 : 24, isSoftwareGl ? 8 : 24);
   waterGeo.rotateX(-Math.PI / 2);
-  const waterMat = new THREE.MeshStandardMaterial({
-    color: 0x165f65,
-    normalMap: textures.waterNormal,
-    normalScale: new THREE.Vector2(0.55, 0.55),
-    roughness: 0.12,
-    metalness: 0.62,
+  const waterMat = new THREE.ShaderMaterial({
     transparent: true,
-    opacity: isSoftwareGl ? 0.72 : 0.82,
+    depthWrite: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uShallowColor: { value: new THREE.Color(0x2d9ba1) },
+      uDeepColor: { value: new THREE.Color(0x0b3640) },
+      uSkyColor: { value: new THREE.Color(0x7aaec2) },
+      uSunColor: { value: new THREE.Color(0xffeec4) },
+      uOpacity: { value: isSoftwareGl ? 0.78 : 0.84 },
+      uSplashPos: { value: new THREE.Vector2(0, -78) },
+      uSplashTime: { value: 10.0 },
+    },
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec2 uSplashPos;
+      uniform float uSplashTime;
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        float w1 = sin(wp.x * 0.65 + uTime * 1.4) * cos(wp.z * 0.55 - uTime * 1.1) * 0.032;
+        float w2 = sin(wp.x * 1.4 - uTime * 1.9 + wp.z * 1.1) * 0.015;
+        float sDist = distance(wp.xz, uSplashPos);
+        float splash = exp(-uSplashTime * 1.8) * exp(-abs(sDist - uSplashTime * 4.5) * 0.9) * sin((sDist - uSplashTime * 4.5) * 6.0) * 0.08;
+        wp.y += w1 + w2 + splash;
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uShallowColor;
+      uniform vec3 uDeepColor;
+      uniform vec3 uSkyColor;
+      uniform vec3 uSunColor;
+      uniform float uOpacity;
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      void main() {
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float rx = cos(vWorldPos.x * 1.8 + uTime * 1.5) * 0.08 + sin(vWorldPos.z * 2.4 - uTime * 1.1) * 0.06;
+        float rz = sin(vWorldPos.z * 1.7 + uTime * 1.3) * 0.08 + cos(vWorldPos.x * 2.2 - uTime * 1.6) * 0.06;
+        vec3 n = normalize(vec3(rx, 1.0, rz));
+        float fresnel = pow(1.0 - max(dot(viewDir, n), 0.0), 3.2);
+        // Subtle turquoise floor caustics
+        float c1 = sin(vWorldPos.x * 2.3 + uTime * 1.1) * sin(vWorldPos.z * 2.1 - uTime * 0.9);
+        float c2 = cos((vWorldPos.x - vWorldPos.z) * 1.7 + uTime * 1.35);
+        float caustics = smoothstep(0.32, 0.95, (c1 + c2) * 0.5 + 0.5) * 0.22;
+        // Edge foam rim near basin walls
+        float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+        float foam = (1.0 - smoothstep(0.0, 0.065, edgeDist)) * (0.45 + 0.3 * sin(vWorldPos.x * 3.0 + uTime * 2.0));
+        // Sun specular shimmer through oculus
+        vec3 sunDir = normalize(vec3(0.2, 0.95, 0.1));
+        vec3 halfVec = normalize(sunDir + viewDir);
+        float spec = pow(max(dot(n, halfVec), 0.0), 90.0) * 0.85;
+        vec3 baseCol = mix(uShallowColor, uDeepColor, clamp(edgeDist * 3.2, 0.0, 1.0));
+        vec3 col = mix(baseCol, uSkyColor, fresnel * 0.58) + uSunColor * (caustics * 0.35 + spec) + vec3(0.85, 0.95, 0.94) * foam * 0.48;
+        gl_FragColor = vec4(col, clamp(uOpacity + fresnel * 0.12 + foam * 0.14, 0.0, 0.95));
+      }
+    `,
   });
   const waterMesh = new THREE.Mesh(waterGeo, waterMat);
   waterMesh.position.set(0, -2.35, -78);
@@ -1456,7 +1582,10 @@ export function buildWorld(
   addLever('lever_z2_sluice', 'zone2', 11.5, -2.0, -60, 'Drain Cistern Sluice', 'sluice_wheel');
   addLever('lever_z2_reset', 'zone2', -11.5, -2.0, -60, 'Reset Prism Mirrors', 'puzzle_reset');
 
-  // Zone 2 Grapple Ring
+  // Zone 2 Overhead Bronze Truss anchoring Grapple Ring #2 (no floating hardware!)
+  addBox(group, physics, 36.0, 0.68, 1.0, 0, 5.65, -87.5, verdigrisMat, 'bronze', { collider: false, tileMeters: 2.2 });
+  addBox(group, physics, 1.3, 1.4, 1.5, -18.2, 5.5, -87.5, travertineMat, 'sandstone', { collider: false, tileMeters: 2.0 });
+  addBox(group, physics, 1.3, 1.4, 1.5, 18.2, 5.5, -87.5, travertineMat, 'sandstone', { collider: false, tileMeters: 2.0 });
   const g2Pos = { x: 0, y: 4.8, z: -87.5 };
   const g2Mesh = buildGrappleRingMesh(brassMat, grappleGlowMat);
   g2Mesh.position.set(g2Pos.x, g2Pos.y, g2Pos.z);
@@ -1464,6 +1593,25 @@ export function buildWorld(
   grappleAnchors.push({ id: 'grapple_z2_cistern', zone: 'zone2', position: g2Pos, radius: 22, label: 'Grapple Cistern', active: true });
   grappleMeshes.set('grapple_z2_cistern', g2Mesh);
   scannableMeshes.push({ id: 'grapple_z2_cistern', obj: g2Mesh, baseEmissive: 0.35 });
+
+  // Submerged Sluice Relic Anchor (unlocked once Zone 2 water drains low!)
+  const g2LowPos = { x: -6.5, y: 1.6, z: -88.5 };
+  const g2LowMesh = buildGrappleRingMesh(brassMat, grappleGlowMat);
+  g2LowMesh.position.set(g2LowPos.x, g2LowPos.y, g2LowPos.z);
+  const g2LowChain = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 4.1, 6), verdigrisMat);
+  g2LowChain.position.set(g2LowPos.x, g2LowPos.y + 2.1, g2LowPos.z);
+  group.add(g2LowMesh, g2LowChain);
+  grappleAnchors.push({
+    id: 'grapple_z2_low',
+    zone: 'zone2',
+    position: g2LowPos,
+    radius: 18,
+    label: 'Grapple Drained Alcove',
+    requiresWaterLow: true,
+    active: true,
+  });
+  grappleMeshes.set('grapple_z2_low', g2LowMesh);
+  scannableMeshes.push({ id: 'grapple_z2_low', obj: g2LowMesh, baseEmissive: 0.35 });
 
   // Three Rotatable Bronze Prism Mirrors
   const addMirror = (id: string, x: number, y: number, z: number, initialYaw: number, targetYaw: number, emitsToId: string | null, label: string) => {
@@ -1487,9 +1635,9 @@ export function buildWorld(
     scannableMeshes.push({ id, obj: mm, baseEmissive: 0 });
   };
 
-  addMirror('mirror_1', 0, -2.0, -78, 0.78, Math.PI * 0.5, 'mirror_2', 'Rotate Central Prism');
-  addMirror('mirror_2', 13.5, -2.0, -78, -0.45, Math.PI, 'mirror_3', 'Rotate East Prism');
-  addMirror('mirror_3', 13.5, -2.0, -96, 1.15, -Math.PI * 0.5, 'receptor', 'Rotate Vault Prism');
+  addMirror('mirror_1', 0, -2.0, -78, Math.PI / 8, Math.PI * 0.5, 'mirror_2', 'Rotate Central Prism');
+  addMirror('mirror_2', 13.5, -2.0, -78, -Math.PI, -Math.PI * 0.75, 'mirror_3', 'Rotate East Prism');
+  addMirror('mirror_3', 13.5, -2.0, -96, Math.atan2(-0.864, 0.504) - Math.PI / 4, Math.atan2(-0.864, 0.504), 'receptor', 'Rotate Vault Prism');
 
   const beamMat = new THREE.MeshBasicMaterial({
     color: 0xffe8a3,
@@ -1611,15 +1759,21 @@ export function buildWorld(
   godRays.push(zenithRay);
   godRayMats.push(zenithRayMat);
 
-  // Two high arena grapple anchors
+  // Two cantilevered vault wall grapple anchors (anchored solidly into basalt buttresses!)
   const bossGrapples = [
-    { id: 'grapple_z3_west', x: -13.5, y: 5.8, z: -134, label: 'Grapple West Ring' },
-    { id: 'grapple_z3_east', x: 13.5, y: 5.8, z: -134, label: 'Grapple East Ring' },
+    { id: 'grapple_z3_west', x: -13.5, y: 5.8, z: -134, side: -1, label: 'Grapple West Ring' },
+    { id: 'grapple_z3_east', x: 13.5, y: 5.8, z: -134, side: 1, label: 'Grapple East Ring' },
   ];
   for (const bg of bossGrapples) {
     const bm = buildGrappleRingMesh(brassMat, grappleGlowMat);
     bm.position.set(bg.x, bg.y, bg.z);
-    group.add(bm);
+    // Cantilevered bronze bracket arm bolted into side wall
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(9.2, 0.45, 0.65), verdigrisMat);
+    arm.position.set(bg.side * 18.0, bg.y + 0.72, bg.z);
+    const brace = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.32, 0.45), brassMat);
+    brace.position.set(bg.side * 19.2, bg.y - 0.65, bg.z);
+    brace.rotation.z = bg.side * -0.42;
+    group.add(bm, arm, brace);
     grappleAnchors.push({ id: bg.id, zone: 'zone3', position: { x: bg.x, y: bg.y, z: bg.z }, radius: 24, label: bg.label, active: true });
     grappleMeshes.set(bg.id, bm);
     scannableMeshes.push({ id: bg.id, obj: bm, baseEmissive: 0.35 });
@@ -1655,14 +1809,32 @@ export function buildWorld(
   crownAltar.add(altarStep, altarBase, altarCore, altarHalo);
   group.add(crownAltar);
 
-  // Zone 3 accent lights (6 PointLights total across entire world)
+  // Vertical Astrolabe energy beam emerging from Crown Altar as rings align
+  const crownBeam = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.45, 0.95, 22, 16, 1, true),
+    new THREE.MeshBasicMaterial({
+      color: 0xffd98a,
+      transparent: true,
+      opacity: 0.08,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  crownBeam.position.set(0, 9.0, -156);
+  group.add(crownBeam);
+
+  // Zone 3 physical bronze brazier pedestals housing accent lights & flames
+  buildBrazier(group, textures, -14, -2.0, -134, verdigrisMat, brassMat, flameMat, flameMeshes, smokeOrigins);
+  buildBrazier(group, textures, 14, -2.0, -134, verdigrisMat, brassMat, flameMat, flameMeshes, smokeOrigins);
+
   const b3L = new THREE.PointLight(0xffb466, 30, 32, 1.4);
-  b3L.position.set(-14, 4.5, -134);
+  b3L.position.set(-14, 0.6, -134);
   group.add(b3L);
   braziers.push(b3L);
 
-  const b3R = new THREE.PointLight(0x52c7c2, 26, 32, 1.5);
-  b3R.position.set(14, 4.5, -134);
+  const b3R = new THREE.PointLight(0xffb466, 28, 32, 1.5);
+  b3R.position.set(14, 0.6, -134);
   group.add(b3R);
   braziers.push(b3R);
 
@@ -1705,6 +1877,9 @@ export function buildWorld(
   const dustPoints = new THREE.Points(moteGeo, moteMat);
   group.add(dustPoints);
 
+  // Build spatial hash grid once all static world colliders are registered
+  physics.rebuildSpatialGrid();
+
   const dispose = () => {
     group.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Points) {
@@ -1738,6 +1913,7 @@ export function buildWorld(
     gate1Mesh,
     gate2Mesh,
     waterMesh,
+    waterMat,
     astrolabeRings,
     godRays,
     godRayMats,
@@ -1746,6 +1922,7 @@ export function buildWorld(
     birds,
     dustPoints,
     crownAltar,
+    crownBeam,
     coverPillars,
     sunBeamCore,
     scannableMeshes,

@@ -1,6 +1,19 @@
 import * as THREE from 'three';
+import type { PhysicsWorld } from '../core/Physics';
 import type { ProceduralTextureSet } from '../rendering/TextureFactory';
-import type { EnemyAIState, EnemyHudState, EnemyKind, ZoneId } from '../types';
+import type { EnemyAIState, EnemyHudState, EnemyKind, WeaponId, ZoneId } from '../types';
+
+export interface EnemyRigRefs {
+  leftLeg?: THREE.Object3D;
+  rightLeg?: THREE.Object3D;
+  leftArm?: THREE.Object3D;
+  rightArm?: THREE.Object3D;
+  rearLeftLeg?: THREE.Object3D;
+  rearRightLeg?: THREE.Object3D;
+  tail?: THREE.Object3D;
+  dorsalAnchor?: THREE.Object3D;
+  coreMat?: THREE.MeshStandardMaterial;
+}
 
 export interface EnemyEntity {
   id: string;
@@ -8,6 +21,7 @@ export interface EnemyEntity {
   kind: EnemyKind;
   zone: ZoneId;
   mesh: THREE.Group;
+  rig: EnemyRigRefs;
   weakpointMesh: THREE.Mesh;
   telegraphRing: THREE.Mesh;
   position: THREE.Vector3;
@@ -23,13 +37,22 @@ export interface EnemyEntity {
   deathTimer: number;
   phase: number;
   patrolAngle: number;
+  animPhase: number;
+  alerted: boolean;
   radius: number;
   height: number;
   weakpointRadius: number;
   exposedVents: boolean;
 }
 
-function addContactShadow(parent: THREE.Group, tex: THREE.Texture | undefined, radius: number, opacity = 0.58): void {
+const _dorsalWorldPos = new THREE.Vector3();
+
+function addContactShadow(
+  parent: THREE.Group,
+  tex: THREE.Texture | undefined,
+  radius: number,
+  opacity = 0.58
+): void {
   if (!tex) return;
   const geo = new THREE.PlaneGeometry(radius * 2, radius * 2);
   geo.rotateX(-Math.PI / 2);
@@ -45,7 +68,11 @@ function addContactShadow(parent: THREE.Group, tex: THREE.Texture | undefined, r
   parent.add(m);
 }
 
-function buildWolfMesh(textures?: ProceduralTextureSet): { group: THREE.Group; weakpoint: THREE.Mesh } {
+function buildWolfMesh(textures?: ProceduralTextureSet): {
+  group: THREE.Group;
+  weakpoint: THREE.Mesh;
+  rig: EnemyRigRefs;
+} {
   const g = new THREE.Group();
   addContactShadow(g, textures?.contactShadow, 0.72, 0.52);
 
@@ -65,19 +92,16 @@ function buildWolfMesh(textures?: ProceduralTextureSet): { group: THREE.Group; w
     emissiveIntensity: 0.95,
   });
 
-  // Contoured ribcage + tapered hindquarters
   const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.62, 6, 10), furMat);
   torso.rotation.x = Math.PI / 2;
   torso.position.set(0, 0.58, 0.02);
   torso.castShadow = true;
 
-  // Layered shoulder ruff
   const ruff = new THREE.Mesh(new THREE.SphereGeometry(0.26, 8, 8), darkFurMat);
   ruff.scale.set(1.05, 0.95, 0.9);
   ruff.position.set(0, 0.66, -0.34);
   ruff.castShadow = true;
 
-  // Sculpted neck, skull, tapered snout, nose & pointed ears
   const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 0.34, 8), furMat);
   neck.rotation.x = 0.68;
   neck.position.set(0, 0.71, -0.46);
@@ -88,7 +112,10 @@ function buildWolfMesh(textures?: ProceduralTextureSet): { group: THREE.Group; w
   const snout = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.34, 6), furMat);
   snout.rotation.x = -Math.PI / 2;
   snout.position.set(0, 0.74, -0.94);
-  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.036, 6, 6), new THREE.MeshStandardMaterial({ color: 0x151210, roughness: 0.25 }));
+  const nose = new THREE.Mesh(
+    new THREE.SphereGeometry(0.036, 6, 6),
+    new THREE.MeshStandardMaterial({ color: 0x151210, roughness: 0.25 })
+  );
   nose.position.set(0, 0.74, -1.1);
 
   for (const sx of [-0.095, 0.095]) {
@@ -100,33 +127,45 @@ function buildWolfMesh(textures?: ProceduralTextureSet): { group: THREE.Group; w
     g.add(ear, eye);
   }
 
-  // Articulated legs with upper haunches and lower paws
-  for (const [lx, lz, isRear] of [
-    [-0.17, -0.34, false],
-    [0.17, -0.34, false],
-    [-0.18, 0.34, true],
-    [0.18, 0.34, true],
-  ] as [number, number, boolean][]) {
-    const upper = new THREE.Mesh(new THREE.CapsuleGeometry(isRear ? 0.075 : 0.06, 0.22, 4, 8), furMat);
-    upper.position.set(lx, 0.42, lz);
+  const makeLeg = (lx: number, lz: number, isRear: boolean) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(lx, 0.52, lz);
+    const upper = new THREE.Mesh(
+      new THREE.CapsuleGeometry(isRear ? 0.075 : 0.06, 0.22, 4, 8),
+      furMat
+    );
+    upper.position.set(0, -0.1, 0);
     upper.rotation.x = isRear ? -0.22 : 0.1;
     const lower = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.036, 0.28, 7), darkFurMat);
-    lower.position.set(lx, 0.16, lz + (isRear ? 0.06 : -0.02));
+    lower.position.set(0, -0.34, isRear ? 0.06 : -0.02);
     const paw = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.05, 0.12), darkFurMat);
-    paw.position.set(lx, 0.025, lz + (isRear ? 0.03 : -0.05));
-    g.add(upper, lower, paw);
-  }
+    paw.position.set(0, -0.49, isRear ? 0.03 : -0.05);
+    pivot.add(upper, lower, paw);
+    g.add(pivot);
+    return pivot;
+  };
 
-  // Bushy angled tail
+  const leftLeg = makeLeg(-0.17, -0.34, false);
+  const rightLeg = makeLeg(0.17, -0.34, false);
+  const rearLeftLeg = makeLeg(-0.18, 0.34, true);
+  const rearRightLeg = makeLeg(0.18, 0.34, true);
+
   const tail = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.56, 7), darkFurMat);
   tail.rotation.x = Math.PI * 0.66;
   tail.position.set(0, 0.64, 0.72);
 
   g.add(torso, ruff, neck, head, snout, nose, tail);
-  return { group: g, weakpoint: head };
+  return {
+    group: g,
+    weakpoint: head,
+    rig: { leftLeg, rightLeg, rearLeftLeg, rearRightLeg, tail },
+  };
 }
 
-function buildHumanMercMesh(kind: EnemyKind, textures?: ProceduralTextureSet): { group: THREE.Group; weakpoint: THREE.Mesh } {
+function buildHumanMercMesh(
+  kind: EnemyKind,
+  textures?: ProceduralTextureSet
+): { group: THREE.Group; weakpoint: THREE.Mesh; rig: EnemyRigRefs } {
   const g = new THREE.Group();
   addContactShadow(g, textures?.contactShadow, 0.55, 0.56);
 
@@ -158,19 +197,23 @@ function buildHumanMercMesh(kind: EnemyKind, textures?: ProceduralTextureSet): {
     metalness: 0.4,
   });
 
-  // Grounded legs, kneepads & treaded combat boots
-  for (const sx of [-0.13, 0.13]) {
+  const makeLeg = (sx: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx, 0.88, 0);
     const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.56, 4, 8), suitMat);
-    leg.position.set(sx, 0.48, 0);
+    leg.position.set(0, -0.4, 0);
     leg.castShadow = true;
     const knee = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.1, 0.06), gearMat);
-    knee.position.set(sx, 0.46, -0.09);
+    knee.position.set(0, -0.42, -0.09);
     const boot = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.24), gearMat);
-    boot.position.set(sx, 0.06, -0.04);
-    g.add(leg, knee, boot);
-  }
+    boot.position.set(0, -0.82, -0.04);
+    pivot.add(leg, knee, boot);
+    g.add(pivot);
+    return pivot;
+  };
+  const leftLeg = makeLeg(-0.13);
+  const rightLeg = makeLeg(0.13);
 
-  // Torso, tactical plate carrier rig, utility belt & shoulder pauldrons
   const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.19, 0.34, 6, 10), suitMat);
   torso.scale.set(1.12, 1.0, 0.72);
   torso.position.y = 1.16;
@@ -186,17 +229,20 @@ function buildHumanMercMesh(kind: EnemyKind, textures?: ProceduralTextureSet): {
   const belt = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.09, 0.29), gearMat);
   belt.position.y = 0.94;
 
-  // Arms
-  for (const sx of [-0.26, 0.26]) {
+  const makeArm = (sx: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx, 1.38, 0);
     const pauldron = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), plateMat);
-    pauldron.position.set(sx, 1.38, 0);
     const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.36, 4, 8), suitMat);
-    arm.position.set(sx * 1.04, 1.14, sx > 0 ? -0.1 : -0.04);
+    arm.position.set(0, -0.24, sx > 0 ? -0.1 : -0.04);
     arm.rotation.x = sx > 0 ? 0.85 : 0.45;
-    g.add(pauldron, arm);
-  }
+    pivot.add(pauldron, arm);
+    g.add(pivot);
+    return pivot;
+  };
+  const leftArm = makeArm(-0.26);
+  const rightArm = makeArm(0.26);
 
-  // Beveled tactical helmet, chinstrap, comms antenna & illuminated amber visor
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.145, 12, 10), gearMat);
   head.scale.set(0.95, 1.08, 1.02);
   head.position.y = 1.62;
@@ -209,37 +255,46 @@ function buildHumanMercMesh(kind: EnemyKind, textures?: ProceduralTextureSet): {
   const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.012, 0.28, 5), gearMat);
   antenna.position.set(-0.13, 1.78, 0.06);
 
-  // Detailed rifle + optic scope (for sniper/scout)
+  // Rifle mounted in rightArm pivot so it moves naturally during recoil/aim
   const rifleLen = kind === 'sniper' ? 1.05 : 0.66;
   const rifle = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.095, rifleLen), gearMat);
-  rifle.position.set(0.24, 1.15, -0.36);
-  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, rifleLen * 0.65, 6), gearMat);
+  rifle.position.set(0, -0.23, -0.36);
+  const barrel = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.018, 0.022, rifleLen * 0.65, 6),
+    gearMat
+  );
   barrel.rotation.x = Math.PI / 2;
-  barrel.position.set(0.24, 1.17, -0.36 - rifleLen * 0.55);
-  g.add(torso, carrier, pack, belt, head, helmetRim, visor, antenna, rifle, barrel);
+  barrel.position.set(0, -0.21, -0.36 - rifleLen * 0.55);
+  rightArm.add(rifle, barrel);
 
   if (kind === 'sniper') {
     const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.024, 0.26, 8), gearMat);
     scope.rotation.x = Math.PI / 2;
-    scope.position.set(0.24, 1.24, -0.38);
-    g.add(scope);
+    scope.position.set(0, -0.14, -0.38);
+    rightArm.add(scope);
   }
 
   if (kind === 'breacher') {
-    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.72, 1.22, 0.08), plateMat);
-    shield.position.set(-0.3, 1.0, -0.3);
+    // Ballistic shield anchored to left arm facing forward (-Z)
+    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.76, 1.24, 0.08), plateMat);
+    shield.position.set(-0.04, -0.34, -0.32);
     shield.castShadow = true;
-    const shieldFrame = new THREE.Mesh(new THREE.BoxGeometry(0.76, 1.26, 0.05), gearMat);
-    shieldFrame.position.set(-0.3, 1.0, -0.28);
+    const shieldFrame = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.28, 0.05), gearMat);
+    shieldFrame.position.set(-0.04, -0.34, -0.3);
     const viewport = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.1, 0.11), visorMat);
-    viewport.position.set(-0.3, 1.38, -0.31);
-    g.add(shield, shieldFrame, viewport);
+    viewport.position.set(-0.04, 0.04, -0.33);
+    leftArm.add(shield, shieldFrame, viewport);
   }
 
-  return { group: g, weakpoint: head };
+  g.add(torso, carrier, pack, belt, head, helmetRim, visor, antenna);
+  return { group: g, weakpoint: head, rig: { leftLeg, rightLeg, leftArm, rightArm } };
 }
 
-function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THREE.Group; weakpoint: THREE.Mesh } {
+function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
+  group: THREE.Group;
+  weakpoint: THREE.Mesh;
+  rig: EnemyRigRefs;
+} {
   const g = new THREE.Group();
   addContactShadow(g, textures?.contactShadow, 2.8, 0.68);
 
@@ -266,35 +321,38 @@ function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THRE
   const coreMat = new THREE.MeshStandardMaterial({
     color: 0xffc05e,
     emissive: 0xff6e18,
-    emissiveIntensity: 1.8,
+    emissiveIntensity: 1.5,
     roughness: 0.16,
     metalness: 0.3,
   });
 
-  // Monumental hydraulic legs with ankle pistons & flared greaves
-  for (const sx of [-0.98, 0.98]) {
-    const foot = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.36, 1.48), ironMat);
-    foot.position.set(sx, 0.18, -0.06);
-    foot.castShadow = true;
-    const shin = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.45, 1.04), bronzeMat);
-    shin.position.set(sx, 1.02, 0.04);
-    shin.castShadow = true;
+  const makeLeg = (sx: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx, 2.9, 0);
+    const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.65, 0.86), bronzeMat);
+    thigh.position.set(0, -0.52, 0);
+    thigh.castShadow = true;
     const kneeCap = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.42, 0.96, 8), brassMat);
     kneeCap.rotation.z = Math.PI / 2;
-    kneeCap.position.set(sx, 1.75, -0.15);
-    const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.65, 0.86), bronzeMat);
-    thigh.position.set(sx, 2.38, 0);
-    thigh.castShadow = true;
+    kneeCap.position.set(0, -1.15, -0.15);
+    const shin = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.45, 1.04), bronzeMat);
+    shin.position.set(0, -1.88, 0.04);
+    shin.castShadow = true;
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.36, 1.48), ironMat);
+    foot.position.set(0, -2.72, -0.06);
+    foot.castShadow = true;
     const piston = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 1.5, 8), ironMat);
-    piston.position.set(sx * 1.15, 1.8, 0.48);
-    g.add(foot, shin, kneeCap, thigh, piston);
-  }
+    piston.position.set(sx > 0 ? 0.15 : -0.15, -1.1, 0.48);
+    pivot.add(thigh, kneeCap, shin, foot, piston);
+    g.add(pivot);
+    return pivot;
+  };
+  const leftLeg = makeLeg(-0.98);
+  const rightLeg = makeLeg(0.98);
 
-  // Pelvis waist gear housing
   const waist = new THREE.Mesh(new THREE.CylinderGeometry(1.05, 1.18, 0.72, 10), ironMat);
   waist.position.set(0, 3.05, 0);
 
-  // Monumental hydraulic chest chassis & riveted dorsal plates
   const chassis = new THREE.Mesh(new THREE.BoxGeometry(2.75, 2.35, 1.9), bronzeMat);
   chassis.position.set(0, 4.15, 0);
   chassis.castShadow = true;
@@ -304,7 +362,22 @@ function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THRE
   const backPack = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.95, 0.75), ironMat);
   backPack.position.set(0, 4.35, 1.1);
 
-  // Twin shoulder exhaust chimneys
+  // Dorsal magnetic grapple anchor ring mounted directly on back housing!
+  const dorsalAnchor = new THREE.Group();
+  dorsalAnchor.position.set(0, 5.55, 1.45);
+  const dRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.46, 0.085, 8, 20),
+    new THREE.MeshStandardMaterial({
+      color: 0xffd066,
+      emissive: 0xff9224,
+      emissiveIntensity: 0.9,
+      metalness: 0.9,
+      roughness: 0.2,
+    })
+  );
+  dorsalAnchor.add(dRing);
+  g.add(dorsalAnchor);
+
   for (const sx of [-0.72, 0.72]) {
     const stack = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 1.45, 8), ironMat);
     stack.position.set(sx, 5.65, 1.12);
@@ -314,7 +387,6 @@ function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THRE
     g.add(stack, lip);
   }
 
-  // Massive domed pauldrons
   for (const sx of [-1.85, 1.85]) {
     const pauldron = new THREE.Mesh(new THREE.SphereGeometry(0.88, 10, 8), bronzeMat);
     pauldron.scale.set(1.05, 0.85, 1.18);
@@ -326,7 +398,6 @@ function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THRE
     g.add(pauldron, band);
   }
 
-  // Spoked Astrolabe halo crown behind sentinel shoulders
   const crownOuter = new THREE.Mesh(new THREE.TorusGeometry(1.85, 0.14, 10, 32), brassMat);
   crownOuter.position.set(0, 5.55, 0.65);
   const crownInner = new THREE.Mesh(new THREE.TorusGeometry(1.32, 0.08, 8, 24), bronzeMat);
@@ -339,24 +410,27 @@ function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THRE
     g.add(spoke);
   }
 
-  // Armored head visor turret
   const head = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.56, 0.72, 8), ironMat);
   head.position.set(0, 5.65, -0.2);
   const eyeSlit = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.14, 0.25), coreMat);
   eyeSlit.position.set(0, 5.68, -0.58);
 
-  // Twin hydraulic pile-driver arms & fists
-  for (const sx of [-1.92, 1.92]) {
+  const makeArm = (sx: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx, 4.65, 0);
     const arm = new THREE.Mesh(new THREE.BoxGeometry(0.84, 2.25, 0.88), bronzeMat);
-    arm.position.set(sx, 3.25, -0.25);
+    arm.position.set(0, -1.4, -0.25);
     arm.castShadow = true;
     const fist = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.86, 1.12), brassMat);
-    fist.position.set(sx, 1.85, -0.42);
+    fist.position.set(0, -2.8, -0.42);
     fist.castShadow = true;
-    g.add(arm, fist);
-  }
+    pivot.add(arm, fist);
+    g.add(pivot);
+    return pivot;
+  };
+  const leftArm = makeArm(-1.92);
+  const rightArm = makeArm(1.92);
 
-  // Glowing thermal core weakpoint framed by brass cooling louver slats
   const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.66, 1), coreMat);
   core.position.set(0, 4.18, -1.02);
   core.name = 'sentinelCore';
@@ -364,7 +438,11 @@ function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): { group: THRE
   coreFrame.position.set(0, 4.18, -0.96);
 
   g.add(waist, chassis, breastTrim, backPack, crownOuter, crownInner, head, eyeSlit, core, coreFrame);
-  return { group: g, weakpoint: core };
+  return {
+    group: g,
+    weakpoint: core,
+    rig: { leftLeg, rightLeg, leftArm, rightArm, dorsalAnchor, coreMat },
+  };
 }
 
 export class EnemyManager {
@@ -374,9 +452,10 @@ export class EnemyManager {
   private readonly maxAttackTokens = 3;
   private textures?: ProceduralTextureSet;
 
-  public onPlayerHit?: (damage: number) => void;
+  public onPlayerHit?: (damage: number, sourcePos: THREE.Vector3) => void;
   public onBossTelegraph?: () => void;
   public onEnemyDefeated?: (enemy: EnemyEntity) => void;
+  public onSpawnAmmoPickup?: (pos: THREE.Vector3, weapon: WeaponId, amount: number) => void;
 
   constructor(scene: THREE.Scene, textures?: ProceduralTextureSet) {
     this.textures = textures;
@@ -419,7 +498,10 @@ export class EnemyManager {
       const radius = kind === 'sentinel' ? 1.9 : kind === 'wolf' ? 0.55 : 0.45;
       const height = kind === 'sentinel' ? 5.8 : kind === 'wolf' ? 1.0 : 1.78;
       const wpRadius = kind === 'sentinel' ? 0.92 : kind === 'wolf' ? 0.34 : 0.28;
-      const ring = makeRing(kind === 'sentinel' ? 4.4 : 1.15, kind === 'sentinel' ? 0xff5a2a : 0xff9a3c);
+      const ring = makeRing(
+        kind === 'sentinel' ? 4.4 : 1.15,
+        kind === 'sentinel' ? 0xff5a2a : 0xff9a3c
+      );
       ring.position.y = 0.06;
       built.group.add(ring);
       built.group.position.set(x, y, z);
@@ -432,6 +514,7 @@ export class EnemyManager {
         kind,
         zone,
         mesh: built.group,
+        rig: built.rig,
         weakpointMesh: built.weakpoint,
         telegraphRing: ring,
         position: new THREE.Vector3(x, y, z),
@@ -447,6 +530,8 @@ export class EnemyManager {
         deathTimer: 0,
         phase: 1,
         patrolAngle: Math.random() * Math.PI * 2,
+        animPhase: Math.random() * Math.PI * 2,
+        alerted: false,
         radius,
         height,
         weakpointRadius: wpRadius,
@@ -454,7 +539,7 @@ export class EnemyManager {
       });
     };
 
-    // Zone 1 — two Obsidian Charter Scouts patrolling north courtyard
+    // Zone 1 — Obsidian Charter Scouts patrolling north courtyard
     addEnemy('scout_z1_1', 'Charter Scout', 'scout', 'zone1', -5.2, 0, -29.5, 68);
     addEnemy('scout_z1_2', 'Charter Scout', 'scout', 'zone1', 5.2, 0, -32.5, 68);
 
@@ -487,11 +572,44 @@ export class EnemyManager {
     return Math.round((Math.max(0, boss.hp) / boss.maxHp) * 100);
   }
 
+  public getBossDorsalAnchor(): {
+    position: THREE.Vector3;
+    grappleable: boolean;
+  } | null {
+    const boss = this.enemies.find((e) => e.kind === 'sentinel' && e.state !== 'dead');
+    if (!boss || !boss.rig.dorsalAnchor) return null;
+    boss.rig.dorsalAnchor.getWorldPosition(_dorsalWorldPos);
+    const grappleable =
+      boss.exposedVents ||
+      boss.state === 'windup' ||
+      boss.state === 'attack' ||
+      boss.phase === 2;
+    return { position: _dorsalWorldPos.clone(), grappleable };
+  }
+
+  /**
+   * Returns true if a live, non-staggered Breacher blocks a shot from `shotOrigin` with his ballistic shield.
+   */
+  public checkShieldBlock(enemy: EnemyEntity, shotOrigin: THREE.Vector3): boolean {
+    if (enemy.kind !== 'breacher' || enemy.state === 'stagger' || enemy.state === 'dead') {
+      return false;
+    }
+    const toShooterX = shotOrigin.x - enemy.position.x;
+    const toShooterZ = shotOrigin.z - enemy.position.z;
+    const len = Math.hypot(toShooterX, toShooterZ);
+    if (len < 0.01) return false;
+    const fwdX = -Math.sin(enemy.yaw);
+    const fwdZ = -Math.cos(enemy.yaw);
+    const dot = (toShooterX * fwdX + toShooterZ * fwdZ) / len;
+    return dot > 0.52; // ~117° frontal ballistic shield coverage
+  }
+
   public applyDamage(enemy: EnemyEntity, dmg: number, staggerAmt: number): boolean {
     if (enemy.state === 'dead') return false;
     enemy.hp -= dmg;
     enemy.flashTimer = 0.08;
     enemy.stagger += staggerAmt;
+    enemy.alerted = true;
 
     const staggerThreshold = enemy.kind === 'sentinel' ? 115 : enemy.kind === 'breacher' ? 58 : 34;
     if (enemy.stagger >= staggerThreshold && enemy.state !== 'stagger') {
@@ -509,25 +627,76 @@ export class EnemyManager {
     if (enemy.hp <= 0) {
       enemy.hp = 0;
       enemy.state = 'dead';
-      enemy.deathTimer = 0.55;
+      enemy.deathTimer = 0.65;
       this.onEnemyDefeated?.(enemy);
+
+      // Mercenaries drop useful reserve ammo pickups / arrow quivers
+      if (enemy.kind === 'scout') {
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'pistols', 24);
+      } else if (enemy.kind === 'sniper') {
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 6);
+      } else if (enemy.kind === 'breacher') {
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'scattergun', 6);
+      }
       return true;
     }
     if (enemy.state === 'patrol') enemy.state = 'chase';
     return false;
   }
 
-  public staggerBossFromGrapple(): void {
+  public staggerBossFromGrapple(): boolean {
     const boss = this.enemies.find((e) => e.kind === 'sentinel' && e.state !== 'dead');
-    if (!boss) return;
+    if (!boss) return false;
     boss.state = 'stagger';
     boss.stateTimer = 3.8;
     boss.exposedVents = true;
     boss.hp = Math.max(1, boss.hp - 48);
     boss.flashTimer = 0.14;
+    return true;
   }
 
-  public update(dt: number, playerPos: THREE.Vector3, playerInvuln: boolean, enemyDmgMult: number, currentZone: ZoneId): number {
+  private hasLineOfSight(
+    enemy: EnemyEntity,
+    playerPos: THREE.Vector3,
+    physics: PhysicsWorld
+  ): boolean {
+    const eyeY = enemy.position.y + (enemy.kind === 'sentinel' ? 4.2 : enemy.kind === 'wolf' ? 0.72 : 1.52);
+    const tgtY = playerPos.y + 1.25;
+    const dx = playerPos.x - enemy.position.x;
+    const dy = tgtY - eyeY;
+    const dz = playerPos.z - enemy.position.z;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < 0.25) return true;
+    const wallDist = physics.raycastWallDistance(
+      enemy.position.x,
+      eyeY,
+      enemy.position.z,
+      dx / dist,
+      dy / dist,
+      dz / dist,
+      dist
+    );
+    return wallDist >= dist - 0.35;
+  }
+
+  private isInVisionCone(enemy: EnemyEntity, dx: number, dz: number): boolean {
+    if (enemy.alerted || enemy.kind === 'sentinel') return true;
+    const len = Math.hypot(dx, dz);
+    if (len < 3.6) return true; // hearing proximity
+    const fwdX = -Math.sin(enemy.yaw);
+    const fwdZ = -Math.cos(enemy.yaw);
+    const dot = (dx * fwdX + dz * fwdZ) / len;
+    return dot >= Math.cos((110 * Math.PI) / 360); // ~110° horizontal cone
+  }
+
+  public update(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerInvuln: boolean,
+    enemyDmgMult: number,
+    currentZone: ZoneId,
+    physics: PhysicsWorld
+  ): number {
     let combatLevel = 0;
     this.activeAttackTokens = 0;
     for (const e of this.enemies) {
@@ -538,16 +707,14 @@ export class EnemyManager {
       if (e.state === 'dead') {
         if (e.deathTimer > 0) {
           e.deathTimer -= dt;
-          const t = Math.max(0, 1 - e.deathTimer / 0.55);
-          e.mesh.rotation.x = t * 1.45;
-          e.mesh.position.y = e.homePos.y - t * 0.25;
-        } else {
-          e.mesh.visible = false;
+          const t = Math.max(0, 1 - e.deathTimer / 0.65);
+          const ease = t * t;
+          e.mesh.rotation.x = ease * 1.48;
+          e.mesh.position.y = e.position.y + ease * 0.14;
         }
         continue;
       }
 
-      // Flash decay on damage
       if (e.flashTimer > 0) {
         e.flashTimer -= dt;
         e.mesh.scale.setScalar(1.04);
@@ -555,7 +722,6 @@ export class EnemyManager {
         e.mesh.scale.setScalar(1.0);
       }
 
-      // Only actively simulate enemies in the player's zone
       if (e.zone !== currentZone) continue;
 
       const dx = playerPos.x - e.position.x;
@@ -565,11 +731,20 @@ export class EnemyManager {
 
       e.attackCooldown = Math.max(0, e.attackCooldown - dt);
       const ringMat = e.telegraphRing.material as THREE.MeshBasicMaterial;
+      let movingSpeed = 0;
+
+      // Pulse boss thermal core glow when vents exposed
+      if (e.kind === 'sentinel' && e.rig.coreMat) {
+        const pulse = e.exposedVents || e.state === 'stagger' ? 2.4 + Math.sin(performance.now() * 0.015) * 0.8 : 0.6;
+        e.rig.coreMat.emissiveIntensity = pulse;
+      }
 
       if (e.state === 'stagger') {
         e.stateTimer -= dt;
         e.mesh.rotation.x = Math.sin(e.stateTimer * 10) * 0.08;
         ringMat.opacity = 0.45;
+        if (e.rig.leftArm) e.rig.leftArm.rotation.x = 0.55;
+        if (e.rig.rightArm) e.rig.rightArm.rotation.x = -0.35;
         if (e.stateTimer <= 0) {
           e.mesh.rotation.x = 0;
           e.state = 'chase';
@@ -582,35 +757,62 @@ export class EnemyManager {
         e.patrolAngle += dt * 0.55;
         const tx = e.homePos.x + Math.cos(e.patrolAngle) * 2.2;
         const tz = e.homePos.z + Math.sin(e.patrolAngle) * 1.6;
+        const px = e.position.x;
+        const pz = e.position.z;
         e.position.x = THREE.MathUtils.damp(e.position.x, tx, 2.2, dt);
         e.position.z = THREE.MathUtils.damp(e.position.z, tz, 2.2, dt);
+        const mx = e.position.x - px;
+        const mz = e.position.z - pz;
+        movingSpeed = Math.hypot(mx, mz) / Math.max(0.001, dt);
+        if (movingSpeed > 0.15) {
+          e.yaw = Math.atan2(-mx, -mz);
+          e.mesh.rotation.y = e.yaw;
+        }
         ringMat.opacity = 0;
-        if (dist < detectRange) {
+
+        if (
+          dist < detectRange &&
+          this.isInVisionCone(e, dx, dz) &&
+          this.hasLineOfSight(e, playerPos, physics)
+        ) {
+          e.alerted = true;
           e.state = 'chase';
         }
       } else if (e.state === 'chase') {
+        const canSee = this.hasLineOfSight(e, playerPos, physics);
         combatLevel = Math.max(combatLevel, e.kind === 'sentinel' ? 1.0 : 0.72);
         const targetYaw = Math.atan2(-dx, -dz);
         e.yaw = targetYaw;
         e.mesh.rotation.y = targetYaw;
         ringMat.opacity = 0;
 
-        const preferredRange = e.kind === 'sniper' ? 15 : e.kind === 'scout' ? 8.5 : e.kind === 'sentinel' ? 6.5 : 2.2;
-        const moveSpeed = e.kind === 'wolf' ? 5.6 : e.kind === 'sentinel' ? (e.phase === 2 ? 4.4 : 3.2) : 2.8;
+        const preferredRange =
+          e.kind === 'sniper' ? 15 : e.kind === 'scout' ? 8.5 : e.kind === 'sentinel' ? 6.5 : 2.2;
+        const moveSpeed =
+          e.kind === 'wolf' ? 5.6 : e.kind === 'sentinel' ? (e.phase === 2 ? 4.4 : 3.2) : 2.8;
 
-        if (dist > preferredRange) {
+        if (dist > preferredRange || !canSee) {
           e.position.x += (dx / Math.max(0.1, dist)) * moveSpeed * dt;
           e.position.z += (dz / Math.max(0.1, dist)) * moveSpeed * dt;
+          movingSpeed = moveSpeed;
         } else if (e.kind === 'sniper' && dist < 8) {
           e.position.x -= (dx / Math.max(0.1, dist)) * moveSpeed * 0.8 * dt;
           e.position.z -= (dz / Math.max(0.1, dist)) * moveSpeed * 0.8 * dt;
+          movingSpeed = moveSpeed * 0.8;
         } else if (e.kind === 'scout') {
           e.position.x += (-dz / Math.max(0.1, dist)) * 1.7 * dt;
           e.position.z += (dx / Math.max(0.1, dist)) * 1.7 * dt;
+          movingSpeed = 1.7;
         }
 
-        const attackRange = e.kind === 'sniper' ? 24 : e.kind === 'scout' ? 15 : e.kind === 'sentinel' ? 9.5 : 3.4;
-        if (dist <= attackRange && e.attackCooldown <= 0 && this.activeAttackTokens < this.maxAttackTokens) {
+        const attackRange =
+          e.kind === 'sniper' ? 24 : e.kind === 'scout' ? 15 : e.kind === 'sentinel' ? 9.5 : 3.4;
+        if (
+          canSee &&
+          dist <= attackRange &&
+          e.attackCooldown <= 0 &&
+          this.activeAttackTokens < this.maxAttackTokens
+        ) {
           e.state = 'windup';
           e.stateTimer = e.kind === 'sentinel' ? 0.72 : e.kind === 'sniper' ? 0.65 : 0.45;
           this.activeAttackTokens++;
@@ -623,24 +825,67 @@ export class EnemyManager {
         e.mesh.rotation.y = e.yaw;
         ringMat.opacity = 0.75;
         e.telegraphRing.scale.setScalar(0.85 + Math.sin(e.stateTimer * 22) * 0.12);
+        if (e.rig.rightArm) e.rig.rightArm.rotation.x = THREE.MathUtils.damp(e.rig.rightArm.rotation.x, -1.25, 10, dt);
+        if (e.rig.leftArm && e.kind === 'sentinel') {
+          e.rig.leftArm.rotation.x = THREE.MathUtils.damp(e.rig.leftArm.rotation.x, -1.25, 10, dt);
+        }
+
         if (e.stateTimer <= 0) {
           e.state = 'attack';
-          e.stateTimer = 0.18;
-          if (!playerInvuln) {
-            const hitRange = e.kind === 'sentinel' ? 10.5 : e.kind === 'sniper' ? 28 : e.kind === 'scout' ? 17 : 3.6;
+          e.stateTimer = 0.22;
+          const canSee = this.hasLineOfSight(e, playerPos, physics);
+          if (!playerInvuln && canSee) {
+            const hitRange =
+              e.kind === 'sentinel' ? 10.5 : e.kind === 'sniper' ? 28 : e.kind === 'scout' ? 17 : 3.6;
             if (dist <= hitRange) {
-              const rawDmg = e.kind === 'sentinel' ? 24 : e.kind === 'sniper' ? 18 : e.kind === 'breacher' ? 16 : 12;
-              this.onPlayerHit?.(Math.round(rawDmg * enemyDmgMult));
+              const rawDmg =
+                e.kind === 'sentinel' ? 24 : e.kind === 'sniper' ? 18 : e.kind === 'breacher' ? 16 : 12;
+              this.onPlayerHit?.(Math.round(rawDmg * enemyDmgMult), e.position);
             }
           }
         }
       } else if (e.state === 'attack') {
         e.stateTimer -= dt;
         ringMat.opacity = 0.18;
+        if (e.rig.rightArm) e.rig.rightArm.rotation.x = THREE.MathUtils.damp(e.rig.rightArm.rotation.x, 0.85, 18, dt);
+        if (e.rig.leftArm && e.kind === 'sentinel') {
+          e.rig.leftArm.rotation.x = THREE.MathUtils.damp(e.rig.leftArm.rotation.x, 0.85, 18, dt);
+        }
         if (e.stateTimer <= 0) {
           e.state = 'chase';
-          e.attackCooldown = e.kind === 'sentinel' ? (e.phase === 2 ? 1.65 : 2.3) : e.kind === 'wolf' ? 1.3 : 1.9;
+          e.attackCooldown =
+            e.kind === 'sentinel' ? (e.phase === 2 ? 1.65 : 2.3) : e.kind === 'wolf' ? 1.3 : 1.9;
         }
+      }
+
+      // Enforce PhysicsWorld collision so enemies & boss cannot walk through walls, closed gates, or pillars
+      const col = physics.resolveActor(
+        e.position,
+        e.radius,
+        e.height,
+        -Math.sin(e.yaw),
+        -Math.cos(e.yaw),
+        false
+      );
+      e.position.y = Math.max(e.homePos.y, e.position.y);
+      if (!col.grounded && e.position.y > e.homePos.y) {
+        e.position.y = e.homePos.y;
+      }
+
+      // Articulated walk/lunge limb cycle
+      if (movingSpeed > 0.2) {
+        e.animPhase += dt * (e.kind === 'wolf' ? 12.5 : e.kind === 'sentinel' ? 3.8 : 7.5);
+        const swing = Math.sin(e.animPhase) * (e.kind === 'wolf' ? 0.55 : e.kind === 'sentinel' ? 0.32 : 0.45);
+        if (e.rig.leftLeg) e.rig.leftLeg.rotation.x = swing;
+        if (e.rig.rightLeg) e.rig.rightLeg.rotation.x = -swing;
+        if (e.rig.rearLeftLeg) e.rig.rearLeftLeg.rotation.x = -swing;
+        if (e.rig.rearRightLeg) e.rig.rearRightLeg.rotation.x = swing;
+        if (e.rig.tail) e.rig.tail.rotation.z = Math.sin(e.animPhase * 1.3) * 0.25;
+      } else {
+        if (e.rig.leftLeg) e.rig.leftLeg.rotation.x *= 0.85;
+        if (e.rig.rightLeg) e.rig.rightLeg.rotation.x *= 0.85;
+        if (e.rig.rearLeftLeg) e.rig.rearLeftLeg.rotation.x *= 0.85;
+        if (e.rig.rearRightLeg) e.rig.rearRightLeg.rotation.x *= 0.85;
       }
 
       e.mesh.position.copy(e.position);

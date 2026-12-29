@@ -262,6 +262,7 @@ export interface RunStats {
   isNewBestTime: boolean;
   combatDifficulty: CombatDifficulty;
   puzzleDifficulty: PuzzleDifficulty;
+  zoneSplits?: { zone1: number | null; zone2: number | null; zone3: number | null };
 }
 
 export interface HudSnapshot {
@@ -277,9 +278,12 @@ export interface HudSnapshot {
   focusActive: boolean;
   focusCombo: number;
   stamina: number;
+  staminaExhausted: boolean;
   traversal: TraversalState;
   activeWeapon: WeaponId;
   weapons: Record<WeaponId, WeaponRuntime>;
+  reloadProgress: number;
+  weaponDrawTimer: number;
   aiming: boolean;
   pointerLocked: boolean;
   scannerActive: boolean;

@@ -1,11 +1,13 @@
 'use client';
 
-import { X, Flame, Award, RotateCcw } from 'lucide-react';
+import { useState } from 'react';
+import { X, Flame, Award, RotateCcw, Camera, Trash2 } from 'lucide-react';
 import {
   canAffordUpgrade,
   CHRONICLE_RELICS,
   formatTime,
   getUpgradeCost,
+  TOTAL_SHARDS,
   UPGRADE_DEFS,
   ZONE_METADATA,
 } from '../game/core/rules';
@@ -193,12 +195,15 @@ export function CampfireModal({
 export function SettingsModal({
   save,
   onUpdate,
+  onResetSaveData,
   onClose,
 }: {
   save: SaveData;
   onUpdate: (partial: Partial<GameSettings>) => void;
+  onResetSaveData: () => void;
   onClose: () => void;
 }) {
+  const [confirmReset, setConfirmReset] = useState(false);
   const s = save.settings;
   const segBtn = (active: boolean) =>
     `px-3 py-1.5 text-xs tracking-wider uppercase cursor-pointer transition-colors whitespace-nowrap ${
@@ -388,7 +393,37 @@ export function SettingsModal({
           </div>
         </div>
 
-        <div className="mt-7 flex justify-end">
+        <div className="mt-7 flex flex-wrap items-center justify-between gap-3">
+          {!confirmReset ? (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              className="flex items-center gap-2 px-4 py-2 text-xs tracking-[0.14em] uppercase border border-[#cf523c]/45 text-[#e8a293] hover:border-[#cf523c] hover:text-[#f4ede0] cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Reset Save Data</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onResetSaveData();
+                  setConfirmReset(false);
+                }}
+                className="px-4 py-2 text-xs font-semibold tracking-[0.14em] uppercase bg-[#b83f2e] text-[#f4ede0] hover:bg-[#cf4c38] cursor-pointer"
+              >
+                Confirm Erase
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="px-3 py-2 text-xs tracking-[0.14em] uppercase text-[#cbbda4] hover:text-[#f4ede0] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -415,7 +450,7 @@ export function RelicsModal({ save, onClose }: { save: SaveData; onClose: () => 
               CHRONICLE RELICS
             </h2>
             <p className="text-xs font-mono tabular-nums text-[#d6b272] mt-1">
-              {save.discoveredRelics.length} / {CHRONICLE_RELICS.length} Recovered · {save.collectedShards.length} / 6 Shards
+              {save.discoveredRelics.length} / {CHRONICLE_RELICS.length} Recovered · {save.collectedShards.length} / {TOTAL_SHARDS} Shards
             </p>
           </div>
           <button
@@ -458,16 +493,18 @@ export function RelicsModal({ save, onClose }: { save: SaveData; onClose: () => 
 export function PhotoModeOverlay({
   filter,
   onSetFilter,
+  onCaptureScreenshot,
   onExit,
 }: {
   filter: HudSnapshot['photoFilter'];
   onSetFilter: (f: HudSnapshot['photoFilter']) => void;
+  onCaptureScreenshot: () => void;
   onExit: () => void;
 }) {
   return (
-    <div className="fixed inset-x-0 bottom-6 z-20 flex justify-center pointer-events-none">
-      <div className="flex items-center gap-3 px-4 py-2.5 bg-[#0d1014]/88 border border-[#d6b272]/40 pointer-events-auto">
-        <span className="text-[11px] tracking-[0.18em] uppercase text-[#d6b272] mr-2">Photo Mode</span>
+    <div className="fixed inset-x-0 bottom-6 z-20 flex justify-center pointer-events-none px-4">
+      <div className="flex flex-wrap items-center justify-center gap-2.5 px-4 py-2.5 bg-[#0d1014]/88 border border-[#d6b272]/40 pointer-events-auto">
+        <span className="text-[11px] tracking-[0.18em] uppercase text-[#d6b272] mr-1">Photo Mode</span>
         {(['natural', 'golden', 'monochrome', 'indigo'] as HudSnapshot['photoFilter'][]).map((f) => (
           <button
             key={f}
@@ -482,8 +519,16 @@ export function PhotoModeOverlay({
         ))}
         <button
           type="button"
+          onClick={onCaptureScreenshot}
+          className="ml-1 flex items-center gap-1.5 px-3 py-1 text-[10px] font-semibold tracking-wider uppercase bg-[#52c7c2] text-[#0d1014] hover:bg-[#6bd8d3] cursor-pointer"
+        >
+          <Camera className="w-3.5 h-3.5" />
+          <span>Capture</span>
+        </button>
+        <button
+          type="button"
           onClick={onExit}
-          className="ml-2 px-3 py-1 text-[10px] tracking-wider uppercase border border-[#f4ede0]/30 text-[#f4ede0] cursor-pointer"
+          className="px-3 py-1 text-[10px] tracking-wider uppercase border border-[#f4ede0]/30 text-[#f4ede0] cursor-pointer"
         >
           Exit (P)
         </button>
@@ -516,9 +561,11 @@ export function RunSummaryModal({
           {victory ? `${stats.medal.toUpperCase()} MEDAL` : 'FALLEN IN THE VAULT'}
         </h2>
 
-        <div className="grid grid-cols-3 gap-4 border-y border-[#f4ede0]/12 py-5 mb-6 font-mono tabular-nums">
+        <div className="grid grid-cols-3 gap-4 border-y border-[#f4ede0]/12 py-5 mb-5 font-mono tabular-nums">
           <div>
-            <div className="text-[10px] tracking-[0.16em] uppercase text-[#a89c87] mb-1">Time</div>
+            <div className="text-[10px] tracking-[0.16em] uppercase text-[#a89c87] mb-1">
+              Time {stats.isNewBestTime && <span className="text-[#f4cf78] ml-1">BEST</span>}
+            </div>
             <div className="text-lg text-[#f4ede0]">{formatTime(stats.clearTimeSec)}</div>
           </div>
           <div>
@@ -536,6 +583,23 @@ export function RunSummaryModal({
             </div>
           </div>
         </div>
+
+        {stats.zoneSplits && (stats.zoneSplits.zone1 !== null || stats.zoneSplits.zone2 !== null || stats.zoneSplits.zone3 !== null) && (
+          <div className="grid grid-cols-3 gap-3 pb-4 mb-4 border-b border-[#f4ede0]/10 font-mono tabular-nums text-xs">
+            <div>
+              <div className="text-[9px] tracking-[0.16em] uppercase text-[#8f8472]">Zone I</div>
+              <div className="text-[#e6d7be]">{stats.zoneSplits.zone1 !== null ? formatTime(stats.zoneSplits.zone1) : '—'}</div>
+            </div>
+            <div>
+              <div className="text-[9px] tracking-[0.16em] uppercase text-[#8f8472]">Zone II</div>
+              <div className="text-[#e6d7be]">{stats.zoneSplits.zone2 !== null ? formatTime(stats.zoneSplits.zone2) : '—'}</div>
+            </div>
+            <div>
+              <div className="text-[9px] tracking-[0.16em] uppercase text-[#8f8472]">Zone III</div>
+              <div className="text-[#e6d7be]">{stats.zoneSplits.zone3 !== null ? formatTime(stats.zoneSplits.zone3) : '—'}</div>
+            </div>
+          </div>
+        )}
 
         <div className="flex items-center justify-between text-xs text-[#b8ab96] mb-7">
           <span>Damage Taken: {stats.damageTaken}</span>

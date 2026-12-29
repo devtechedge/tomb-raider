@@ -1,6 +1,8 @@
 import { calculateFocusGain, computeDamage, WEAPON_DEFS } from '../core/rules';
 import type { UpgradeLevels, WeaponId, WeaponRuntime } from '../types';
 
+const DRAW_DURATION = 0.28;
+
 export class CombatSystem {
   public activeWeapon: WeaponId = 'pistols';
   public focus = 55;
@@ -12,8 +14,14 @@ export class CombatSystem {
   public hitMarkerTimer = 0;
   public critMarkerTimer = 0;
   public hitstopTimer = 0;
+  public drawTimer = 0;
+  public alternatingBarrel: 0 | 1 = 0;
 
   public weapons: Record<WeaponId, WeaponRuntime> = this.createInitialWeapons();
+
+  public onReloadComplete?: (weapon: WeaponId) => void;
+  public onEmptyClick?: (weapon: WeaponId) => void;
+  public onWeaponSwap?: (weapon: WeaponId) => void;
 
   private createInitialWeapons(): Record<WeaponId, WeaponRuntime> {
     return {
@@ -59,11 +67,45 @@ export class CombatSystem {
     this.hitMarkerTimer = 0;
     this.critMarkerTimer = 0;
     this.hitstopTimer = 0;
+    this.drawTimer = 0;
+    this.alternatingBarrel = 0;
+  }
+
+  public refillAll(): void {
+    this.weapons.pistols.reserve = Math.max(this.weapons.pistols.reserve, 180);
+    this.weapons.bow.reserve = Math.max(this.weapons.bow.reserve, 24);
+    this.weapons.scattergun.reserve = Math.max(this.weapons.scattergun.reserve, 30);
+    for (const id of Object.keys(this.weapons) as WeaponId[]) {
+      const w = this.weapons[id];
+      const def = WEAPON_DEFS[id];
+      w.ammo = def.magSize;
+      w.reloading = false;
+      w.reloadTimer = 0;
+    }
+  }
+
+  public addAmmoPickup(weapon: WeaponId, amount: number): void {
+    this.weapons[weapon].reserve += amount;
   }
 
   public switchWeapon(id: WeaponId): void {
-    if (!this.weapons[id].unlocked) return;
+    if (!this.weapons[id].unlocked || this.activeWeapon === id) return;
+    // Cancel active reload cleanly on weapon switch
+    const cur = this.weapons[this.activeWeapon];
+    if (cur.reloading) {
+      cur.reloading = false;
+      cur.reloadTimer = 0;
+    }
     this.activeWeapon = id;
+    this.drawTimer = DRAW_DURATION;
+    this.onWeaponSwap?.(id);
+  }
+
+  public getReloadProgress(): number {
+    const w = this.weapons[this.activeWeapon];
+    if (!w.reloading) return 0;
+    const def = WEAPON_DEFS[this.activeWeapon];
+    return Math.max(0, Math.min(1, 1 - w.reloadTimer / def.reloadTime));
   }
 
   public toggleFocus(): boolean {
@@ -95,26 +137,64 @@ export class CombatSystem {
   public startReload(): boolean {
     const w = this.weapons[this.activeWeapon];
     const def = WEAPON_DEFS[this.activeWeapon];
-    if (w.reloading || w.ammo >= def.magSize || w.reserve <= 0) return false;
+    if (w.reloading || w.ammo >= def.magSize || w.reserve <= 0 || this.drawTimer > 0) {
+      return false;
+    }
     w.reloading = true;
     w.reloadTimer = def.reloadTime;
     return true;
   }
 
-  public tryFire(upgrades: UpgradeLevels): { fired: boolean; weapon: WeaponId; pellets: number; spread: number; range: number; stagger: number } {
+  public tryFire(
+    upgrades: UpgradeLevels
+  ): {
+    fired: boolean;
+    weapon: WeaponId;
+    pellets: number;
+    spread: number;
+    range: number;
+    stagger: number;
+    barrelIndex: 0 | 1;
+  } {
     const w = this.weapons[this.activeWeapon];
     const def = WEAPON_DEFS[this.activeWeapon];
-    if (w.reloading || w.fireCooldown > 0) {
-      return { fired: false, weapon: this.activeWeapon, pellets: 0, spread: 0, range: 0, stagger: 0 };
+    if (w.reloading || w.fireCooldown > 0 || this.drawTimer > 0) {
+      return {
+        fired: false,
+        weapon: this.activeWeapon,
+        pellets: 0,
+        spread: 0,
+        range: 0,
+        stagger: 0,
+        barrelIndex: this.alternatingBarrel,
+      };
     }
     if (w.ammo <= 0) {
-      this.startReload();
-      return { fired: false, weapon: this.activeWeapon, pellets: 0, spread: 0, range: 0, stagger: 0 };
+      if (w.reserve > 0) {
+        this.startReload();
+      } else {
+        this.onEmptyClick?.(this.activeWeapon);
+        w.fireCooldown = 0.25;
+      }
+      return {
+        fired: false,
+        weapon: this.activeWeapon,
+        pellets: 0,
+        spread: 0,
+        range: 0,
+        stagger: 0,
+        barrelIndex: this.alternatingBarrel,
+      };
     }
 
     w.ammo -= 1;
     const drawFactor = this.activeWeapon === 'bow' ? 1 - upgrades.bowDrawSpeed * 0.16 : 1;
     w.fireCooldown = def.fireRate * drawFactor;
+
+    const barrelIndex = this.alternatingBarrel;
+    if (this.activeWeapon === 'pistols') {
+      this.alternatingBarrel = this.alternatingBarrel === 0 ? 1 : 0;
+    }
 
     if (w.ammo === 0 && w.reserve > 0) {
       this.startReload();
@@ -128,10 +208,15 @@ export class CombatSystem {
       spread,
       range: def.range,
       stagger: def.stagger,
+      barrelIndex,
     };
   }
 
-  public computeShotDamage(weapon: WeaponId, isWeakpoint: boolean, upgrades: UpgradeLevels): number {
+  public computeShotDamage(
+    weapon: WeaponId,
+    isWeakpoint: boolean,
+    upgrades: UpgradeLevels
+  ): number {
     return computeDamage({
       baseDamage: WEAPON_DEFS[weapon].damage,
       isWeakpoint,
@@ -157,6 +242,7 @@ export class CombatSystem {
     this.hitMarkerTimer = Math.max(0, this.hitMarkerTimer - realDt);
     this.critMarkerTimer = Math.max(0, this.critMarkerTimer - realDt);
     this.hitstopTimer = Math.max(0, this.hitstopTimer - realDt);
+    this.drawTimer = Math.max(0, this.drawTimer - realDt);
 
     if (this.comboDecayTimer > 0) {
       this.comboDecayTimer -= realDt;
@@ -172,25 +258,28 @@ export class CombatSystem {
         this.focusActive = false;
       }
     } else {
-      // Gentle baseline trickle
       this.focus = Math.min(this.maxFocus, this.focus + realDt * 2.2);
     }
 
-    // Update weapon cooldowns & reloads
+    // Tick cooldowns for all weapons, reload timer ONLY for active weapon
     for (const id of Object.keys(this.weapons) as WeaponId[]) {
       const w = this.weapons[id];
-      const def = WEAPON_DEFS[id];
       w.fireCooldown = Math.max(0, w.fireCooldown - realDt);
-      if (w.reloading) {
-        const speedMult = id === 'bow' ? 1 + upgrades.bowDrawSpeed * 0.18 : 1;
-        w.reloadTimer -= realDt * speedMult;
-        if (w.reloadTimer <= 0) {
-          w.reloading = false;
-          const needed = def.magSize - w.ammo;
-          const loaded = Math.min(needed, w.reserve);
-          w.ammo += loaded;
-          w.reserve -= loaded;
-        }
+    }
+
+    const active = this.weapons[this.activeWeapon];
+    if (active.reloading) {
+      const def = WEAPON_DEFS[this.activeWeapon];
+      const speedMult = this.activeWeapon === 'bow' ? 1 + upgrades.bowDrawSpeed * 0.18 : 1;
+      active.reloadTimer -= realDt * speedMult;
+      if (active.reloadTimer <= 0) {
+        active.reloading = false;
+        active.reloadTimer = 0;
+        const needed = def.magSize - active.ammo;
+        const loaded = Math.min(needed, active.reserve);
+        active.ammo += loaded;
+        active.reserve -= loaded;
+        this.onReloadComplete?.(this.activeWeapon);
       }
     }
   }

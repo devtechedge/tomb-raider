@@ -1,5 +1,6 @@
 'use client';
 
+import { useRef } from 'react';
 import { Pause, RotateCcw, Volume2, VolumeX, Camera } from 'lucide-react';
 import { formatTime, WEAPON_DEFS } from '../game/core/rules';
 import type { HudSnapshot, WeaponId } from '../game/types';
@@ -13,7 +14,8 @@ interface GameHUDProps {
   onToggleMute: () => void;
   onPhotoMode: () => void;
   onSelectWeapon: (id: WeaponId) => void;
-  onTouchAction: (action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus') => void;
+  onTouchLook: (dx: number, dy: number) => void;
+  onTouchAction: (action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus' | 'reload') => void;
 }
 
 export default function GameHUD({
@@ -25,8 +27,14 @@ export default function GameHUD({
   onToggleMute,
   onPhotoMode,
   onSelectWeapon,
+  onTouchLook,
   onTouchAction,
 }: GameHUDProps) {
+  const touchLastRef = useRef<{ x: number; y: number; id: number } | null>(null);
+  const staminaPct = Math.max(0, Math.min(100, hud.stamina));
+  const scannerRingRadius = 10;
+  const scannerRingCirc = 2 * Math.PI * scannerRingRadius;
+  const scannerRingOffset = scannerRingCirc * (1 - Math.max(0, Math.min(1, hud.scannerCooldownPct)));
   const hpPct = Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100));
   const ghostPct = Math.max(hpPct, Math.min(100, (hud.ghostHp / hud.maxHp) * 100));
   const focusPct = Math.max(0, Math.min(100, (hud.focus / hud.maxFocus) * 100));
@@ -106,15 +114,15 @@ export default function GameHUD({
       )}
 
       {/* Cluster 1 (Top-Left): Zone heading + optional Split Timer + Objective progress */}
-      <div className="fixed top-5 left-6 flex flex-col gap-1">
+      <div className="fixed top-4 sm:top-5 left-3.5 sm:left-6 max-w-[175px] sm:max-w-none flex flex-col gap-0.5 sm:gap-1">
         <div
-          className="text-xs font-semibold tracking-[0.22em] text-[#f4ede0] uppercase"
+          className="text-[10px] sm:text-xs font-semibold tracking-[0.16em] sm:tracking-[0.22em] text-[#f4ede0] uppercase leading-tight truncate sm:overflow-visible"
           style={{ fontFamily: 'var(--font-display), serif', textShadow: '0 1px 4px rgba(0,0,0,0.85)' }}
         >
           {hud.zoneTitle}
         </div>
         <div
-          className="flex items-center gap-2.5 text-[11px] font-mono tabular-nums text-[#d6b272]"
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] font-mono tabular-nums text-[#d6b272]"
           style={{ textShadow: '0 1px 3px rgba(0,0,0,0.85)' }}
         >
           {showTimer && <span>{formatTime(hud.elapsedSec)}</span>}
@@ -142,54 +150,50 @@ export default function GameHUD({
       </div>
 
       {/* Cluster 2 (Top-Right): Compact square utility icon buttons */}
-      <div className="fixed top-5 right-6 flex items-center gap-2 pointer-events-auto">
+      <div className="fixed top-4 sm:top-5 right-3 sm:right-6 flex items-center gap-1.5 sm:gap-2 pointer-events-auto">
         <button
           type="button"
-          tabIndex={-1}
           aria-label="Photo Mode"
           onClick={(e) => {
             e.currentTarget.blur();
             onPhotoMode();
           }}
-          className="w-9 h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
+          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
         >
-          <Camera className="w-4 h-4" />
+          <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
         </button>
         <button
           type="button"
-          tabIndex={-1}
           aria-label={muted ? 'Unmute audio' : 'Mute audio'}
           onClick={(e) => {
             e.currentTarget.blur();
             onToggleMute();
           }}
-          className="w-9 h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
+          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
         >
-          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+          {muted ? <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
         </button>
         <button
           type="button"
-          tabIndex={-1}
           aria-label="Restart expedition"
           onClick={(e) => {
             e.currentTarget.blur();
             onRestart();
           }}
-          className="w-9 h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
+          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
         >
-          <RotateCcw className="w-4 h-4" />
+          <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
         </button>
         <button
           type="button"
-          tabIndex={-1}
           aria-label="Pause game"
           onClick={(e) => {
             e.currentTarget.blur();
             onPause();
           }}
-          className="w-9 h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
+          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center bg-[#0d1014]/75 border border-[#d6b272]/30 text-[#f4ede0] hover:border-[#d6b272] transition-colors cursor-pointer"
         >
-          <Pause className="w-4 h-4" />
+          <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
         </button>
       </div>
 
@@ -218,11 +222,11 @@ export default function GameHUD({
 
       {/* Subtle Diegetic Toast Notification */}
       {hud.toast && (
-        <div className="fixed top-24 left-1/2 -translate-x-1/2 pointer-events-none">
+        <div className="fixed top-20 sm:top-24 inset-x-0 flex justify-center px-3 pointer-events-none">
           <div
-            className="px-4 py-1.5 text-xs tracking-[0.14em] font-medium whitespace-nowrap"
+            className="max-w-[92vw] px-3.5 sm:px-4 py-1.5 text-[11px] sm:text-xs tracking-[0.1em] sm:tracking-[0.14em] font-medium text-center leading-snug whitespace-normal sm:whitespace-nowrap"
             style={{
-              backgroundColor: 'rgba(11, 14, 18, 0.82)',
+              backgroundColor: 'rgba(11, 14, 18, 0.84)',
               borderBottom: `1px solid ${hud.toast.tone === 'gold' ? '#d6b272' : hud.toast.tone === 'warning' ? '#d66842' : 'rgba(244,237,224,0.35)'}`,
               color: hud.toast.tone === 'gold' ? '#f4d38c' : hud.toast.tone === 'warning' ? '#f4a288' : '#f4ede0',
             }}
@@ -265,11 +269,11 @@ export default function GameHUD({
       />
 
       {/* Cluster 3 (Bottom-Left): Vitality Bar with delayed ghost trail + Focus Gauge */}
-      <div className="fixed bottom-8 left-16 sm:left-14 w-56 flex flex-col gap-2">
+      <div className="fixed bottom-14 sm:bottom-8 left-3 sm:left-14 w-[150px] sm:w-56 flex flex-col gap-1.5 sm:gap-2">
         <div className="flex items-end justify-between">
-          <div className="flex items-baseline gap-2">
-            <span className="text-[10px] font-semibold tracking-[0.2em] uppercase text-[#e6d7be]">HP</span>
-            <span className="text-2xl font-semibold leading-none font-mono tabular-nums text-[#f4ede0]" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.92)' }}>
+          <div className="flex items-baseline gap-1.5 sm:gap-2">
+            <span className="text-[9px] sm:text-[10px] font-semibold tracking-[0.18em] uppercase text-[#e6d7be]">HP</span>
+            <span className="text-xl sm:text-2xl font-semibold leading-none font-mono tabular-nums text-[#f4ede0]" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.92)' }}>
               {hud.hp}
             </span>
           </div>
@@ -304,21 +308,62 @@ export default function GameHUD({
               }}
             />
           </div>
-          <span className="text-[10px] font-mono tabular-nums text-[#e6d7be]">F</span>
+          <span className="text-[10px] font-mono tabular-nums text-[#e6d7be] w-4 text-right">F</span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span
+            className="text-[10px] font-semibold tracking-[0.16em] uppercase w-12"
+            style={{ color: hud.staminaExhausted ? '#e87d5a' : '#d6b272' }}
+          >
+            Stam
+          </span>
+          <div className="flex-1 h-1 bg-[#0b0e11]/90 border border-[#d6b272]/30 overflow-hidden">
+            <div
+              className="h-full transition-colors duration-150"
+              style={{
+                width: `${staminaPct}%`,
+                backgroundColor: hud.staminaExhausted ? '#cf523c' : '#d6b272',
+              }}
+            />
+          </div>
+          <div className="relative w-5 h-5 flex items-center justify-center shrink-0" title="Scanner Cooldown (Tab)">
+            <svg viewBox="0 0 24 24" className="w-5 h-5 -rotate-90">
+              <circle cx="12" cy="12" r={scannerRingRadius} fill="none" stroke="rgba(244,237,224,0.16)" strokeWidth="2" />
+              <circle
+                cx="12"
+                cy="12"
+                r={scannerRingRadius}
+                fill="none"
+                stroke={hud.scannerCooldownPct >= 0.99 ? '#52c7c2' : '#d6b272'}
+                strokeWidth="2"
+                strokeDasharray={scannerRingCirc}
+                strokeDashoffset={scannerRingOffset}
+              />
+            </svg>
+          </div>
         </div>
       </div>
 
-      {/* Cluster 4 (Bottom-Right): Active Weapon Micro-Counter & Slot Keys */}
-      <div className="fixed bottom-8 right-6 flex flex-col items-end gap-1.5">
-        <div className="flex items-baseline gap-2" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.92)' }}>
-          <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-[#e6d7be]">
+      {/* Cluster 4 (Bottom-Right): Active Weapon Micro-Counter, Reload Bar & Slot Keys */}
+      <div className="fixed bottom-14 sm:bottom-8 right-3 sm:right-6 flex flex-col items-end gap-1 sm:gap-1.5">
+        <div className="flex items-baseline gap-1.5 sm:gap-2" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.92)' }}>
+          <span className="hidden sm:inline text-[11px] font-medium tracking-[0.14em] uppercase text-[#e6d7be]">
             {activeWeaponDef.name}
           </span>
-          <span className="text-2xl font-semibold leading-none font-mono tabular-nums text-[#f4ede0]">
+          <span className="text-xl sm:text-2xl font-semibold leading-none font-mono tabular-nums text-[#f4ede0]">
             {activeWeaponState.reloading ? 'RLD' : activeWeaponState.ammo}
           </span>
-          <span className="text-xs font-mono tabular-nums text-[#e6bf78]">/{activeWeaponState.reserve}</span>
+          <span className="text-[11px] sm:text-xs font-mono tabular-nums text-[#e6bf78]">/{activeWeaponState.reserve}</span>
         </div>
+        {activeWeaponState.reloading && (
+          <div className="w-36 h-1 bg-[#0b0e11]/90 border border-[#d6b272]/40 overflow-hidden">
+            <div
+              className="h-full bg-[#d6b272]"
+              style={{ width: `${Math.max(0, Math.min(100, hud.reloadProgress * 100))}%` }}
+            />
+          </div>
+        )}
         <div className="flex items-center gap-1.5 pointer-events-auto">
           {(['pistols', 'bow', 'scattergun'] as WeaponId[]).map((wid, idx) => {
             const active = hud.activeWeapon === wid;
@@ -326,7 +371,6 @@ export default function GameHUD({
               <button
                 key={wid}
                 type="button"
-                tabIndex={-1}
                 onClick={(e) => {
                   e.currentTarget.blur();
                   onSelectWeapon(wid);
@@ -344,29 +388,82 @@ export default function GameHUD({
         </div>
       </div>
 
+      {/* Touch-only look drag pad on narrow viewports */}
+      <div
+        aria-hidden="true"
+        className="fixed inset-y-20 right-0 w-1/2 sm:hidden pointer-events-auto touch-none"
+        onTouchStart={(e) => {
+          const t = e.changedTouches[0];
+          if (t) touchLastRef.current = { x: t.clientX, y: t.clientY, id: t.identifier };
+        }}
+        onTouchMove={(e) => {
+          const prev = touchLastRef.current;
+          if (!prev) return;
+          const t = Array.from(e.changedTouches).find((item) => item.identifier === prev.id);
+          if (!t) return;
+          const dx = t.clientX - prev.x;
+          const dy = t.clientY - prev.y;
+          touchLastRef.current = { x: t.clientX, y: t.clientY, id: t.identifier };
+          onTouchLook(dx, dy);
+        }}
+        onTouchEnd={() => {
+          touchLastRef.current = null;
+        }}
+        onTouchCancel={() => {
+          touchLastRef.current = null;
+        }}
+      />
+
       {/* Touch-only compact fallback controls on narrow viewports */}
-      <div className="fixed bottom-20 right-4 flex sm:hidden flex-col gap-2 pointer-events-auto">
-        <button
-          type="button"
-          onClick={() => onTouchAction('interact')}
-          className="px-3 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#d6b272]/60 text-[#f4ede0]"
-        >
-          E
-        </button>
-        <button
-          type="button"
-          onClick={() => onTouchAction('jump')}
-          className="px-3 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#f4ede0]/40 text-[#f4ede0]"
-        >
-          JMP
-        </button>
-        <button
-          type="button"
-          onClick={() => onTouchAction('fire')}
-          className="px-3 py-2 text-xs font-mono bg-[#d6b272] text-[#0b0e11] font-semibold"
-        >
-          FIRE
-        </button>
+      <div className="fixed bottom-32 right-3 flex sm:hidden flex-col gap-1.5 pointer-events-auto">
+        <div className="flex gap-1.5 justify-end">
+          <button
+            type="button"
+            onClick={() => onTouchAction('scan')}
+            className="px-2.5 py-1.5 text-[11px] font-mono bg-[#0b0e11]/85 border border-[#52c7c2]/50 text-[#76e0d4]"
+          >
+            SCAN
+          </button>
+          <button
+            type="button"
+            onClick={() => onTouchAction('reload')}
+            className="px-2.5 py-1.5 text-[11px] font-mono bg-[#0b0e11]/85 border border-[#d6b272]/45 text-[#f4ede0]"
+          >
+            RLD
+          </button>
+        </div>
+        <div className="flex gap-1.5 justify-end">
+          <button
+            type="button"
+            onClick={() => onTouchAction('interact')}
+            className="px-3 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#d6b272]/60 text-[#f4ede0]"
+          >
+            E
+          </button>
+          <button
+            type="button"
+            onClick={() => onTouchAction('dodge')}
+            className="px-2.5 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#f4ede0]/35 text-[#f4ede0]"
+          >
+            DDG
+          </button>
+        </div>
+        <div className="flex gap-1.5 justify-end">
+          <button
+            type="button"
+            onClick={() => onTouchAction('jump')}
+            className="px-3 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#f4ede0]/40 text-[#f4ede0]"
+          >
+            JMP
+          </button>
+          <button
+            type="button"
+            onClick={() => onTouchAction('fire')}
+            className="px-3 py-2 text-xs font-mono bg-[#d6b272] text-[#0b0e11] font-semibold"
+          >
+            FIRE
+          </button>
+        </div>
       </div>
     </div>
   );
