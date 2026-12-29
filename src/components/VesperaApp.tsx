@@ -32,9 +32,9 @@ const INITIAL_HUD: HudSnapshot = {
   traversal: 'idle',
   activeWeapon: 'pistols',
   weapons: {
-    pistols: { id: 'pistols', ammo: 18, reserve: 180, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
-    bow: { id: 'bow', ammo: 1, reserve: 24, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
-    scattergun: { id: 'scattergun', ammo: 6, reserve: 30, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
+    pistols: { id: 'pistols', ammo: 18, reserve: 90, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
+    bow: { id: 'bow', ammo: 1, reserve: 14, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
+    scattergun: { id: 'scattergun', ammo: 6, reserve: 16, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
   },
   reloadProgress: 0,
   weaponDrawTimer: 0,
@@ -65,6 +65,12 @@ const INITIAL_HUD: HudSnapshot = {
   zone3RingsAligned: 0,
   runStats: null,
   hasCompletedOnce: false,
+  bandages: 3,
+  maxBandages: 4,
+  bandageProgress: 0,
+  stealthState: 'clear',
+  inCover: false,
+  distractionCooldownPct: 1,
 };
 
 export default function VesperaApp() {

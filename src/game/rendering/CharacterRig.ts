@@ -71,6 +71,9 @@ export class CharacterRig {
   private braidVelX = 0;
   private braidAngleZ = 0;
   private braidVelZ = 0;
+  private bankAngle = 0;
+  private prevYaw = 0;
+  private readonly looseHairCards: THREE.Mesh[] = [];
   private lastWeapon: WeaponId = 'pistols';
 
   constructor(textures: ProceduralTextureSet) {
@@ -381,6 +384,34 @@ export class CharacterRig {
       lock.position.set(sx, -0.01, -0.038);
       lock.rotation.x = 0.18;
       this.head.add(lock);
+    }
+
+    // Loose tapered temple & nape hair cards with wind-coupled secondary sway
+    const hairCardMat = new THREE.MeshStandardMaterial({
+      color: 0x3b2418,
+      roughness: 0.48,
+      metalness: 0.08,
+      side: THREE.DoubleSide,
+    });
+    const strandGeo = new THREE.ConeGeometry(0.012, 0.115, 3);
+    strandGeo.scale(1.2, 1.0, 0.25);
+    strandGeo.rotateX(Math.PI);
+    strandGeo.translate(0, -0.056, 0);
+    const strandSpecs: [number, number, number, number, number][] = [
+      [-0.082, 0.012, -0.028, 0.1, -0.1],
+      [0.082, 0.012, -0.028, 0.1, 0.1],
+      [-0.056, -0.042, 0.076, -0.14, -0.06],
+      [0.056, -0.042, 0.076, -0.14, 0.06],
+      [-0.024, -0.052, 0.086, -0.12, -0.03],
+      [0.024, -0.052, 0.086, -0.12, 0.03],
+    ];
+    for (const [hx, hy, hz, rx, rz] of strandSpecs) {
+      const card = new THREE.Mesh(strandGeo, hairCardMat);
+      card.position.set(hx, hy, hz);
+      card.rotation.set(rx, 0, rz);
+      card.userData = { baseRx: rx, baseRz: rz };
+      this.head.add(card);
+      this.looseHairCards.push(card);
     }
 
     // 5-segment articulated dark braid chain with brass cuffs
@@ -722,6 +753,11 @@ export class CharacterRig {
       backflipProgress?: number;
       reloading?: boolean;
       groundHeightAbove?: number;
+      yaw?: number;
+      cameraYaw?: number;
+      windX?: number;
+      windZ?: number;
+      bandaging?: boolean;
     }
   ): void {
     this.setWeaponVisible(weapon);
@@ -968,7 +1004,16 @@ export class CharacterRig {
     lShinX += this.landDip * 2.2;
     rShinX += this.landDip * 2.2;
 
-    if (options?.reloading && state !== 'dead') {
+    if (options?.bandaging && state !== 'dead') {
+      // Field Bandage wrap animation: draw both forearms across torso
+      const wrapPulse = Math.sin(time * 9.5) * 0.12;
+      spineRotX = 0.18;
+      headRotX = 0.28;
+      lArmX = -0.82;
+      rArmX = -0.86;
+      lForeX = -1.15 + wrapPulse;
+      rForeX = -1.12 - wrapPulse;
+    } else if (options?.reloading && state !== 'dead') {
       rArmX = -0.65;
       rForeX = -0.85;
       lArmX = -0.68;
@@ -997,15 +1042,37 @@ export class CharacterRig {
       }
     }
 
+    // Locomotion banking lean when turning hard while moving + subtle head-turn anticipation
+    const curYaw = options?.yaw ?? this.root.rotation.y;
+    let yawDelta = curYaw - this.prevYaw;
+    while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+    while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+    this.prevYaw = curYaw;
+    const turnRate = dt > 0.0005 ? yawDelta / dt : 0;
+    const targetBank =
+      state === 'dead'
+        ? 0
+        : THREE.MathUtils.clamp(turnRate * Math.min(1, speed / 5.5) * 0.045, -0.18, 0.18);
+    this.bankAngle = THREE.MathUtils.damp(this.bankAngle, targetBank, 10, dt);
+
+    if (!aiming && state !== 'dead' && options?.cameraYaw !== undefined) {
+      let lookDiff = options.cameraYaw - curYaw;
+      while (lookDiff > Math.PI) lookDiff -= Math.PI * 2;
+      while (lookDiff < -Math.PI) lookDiff += Math.PI * 2;
+      headRotY += THREE.MathUtils.clamp(lookDiff * 0.35, -0.45, 0.45);
+    }
+
     const dampK = 14;
     this.pelvis.position.y = THREE.MathUtils.damp(this.pelvis.position.y, pelvisY, dampK, dt);
     this.pelvis.rotation.y = THREE.MathUtils.damp(this.pelvis.rotation.y, pelvisRotY, dampK, dt);
+    this.pelvis.rotation.z = THREE.MathUtils.damp(this.pelvis.rotation.z, this.bankAngle * 0.6, dampK, dt);
     this.pelvis.rotation.x =
       state === 'backflip'
         ? rootSpinX
         : THREE.MathUtils.damp(this.pelvis.rotation.x, rootSpinX, 12, dt);
     this.spine.rotation.x = THREE.MathUtils.damp(this.spine.rotation.x, spineRotX, dampK, dt);
     this.spine.rotation.y = THREE.MathUtils.damp(this.spine.rotation.y, spineRotY, dampK, dt);
+    this.spine.rotation.z = THREE.MathUtils.damp(this.spine.rotation.z, this.bankAngle, dampK, dt);
     this.head.rotation.x = THREE.MathUtils.damp(this.head.rotation.x, headRotX, dampK, dt);
     this.head.rotation.y = THREE.MathUtils.damp(this.head.rotation.y, headRotY, dampK, dt);
     this.leftLeg.rotation.x = THREE.MathUtils.damp(this.leftLeg.rotation.x, lLegX, dampK, dt);
@@ -1017,9 +1084,17 @@ export class CharacterRig {
     this.leftForearm.rotation.x = THREE.MathUtils.damp(this.leftForearm.rotation.x, lForeX, 18, dt);
     this.rightForearm.rotation.x = THREE.MathUtils.damp(this.rightForearm.rotation.x, rForeX, 18, dt);
 
-    // True spring-damper 5-link braid physics
-    const targetBraidX = 0.16 + Math.min(0.75, speed * 0.09) + Math.sin(time * 2.5) * 0.04;
-    const targetBraidZ = Math.sin(this.gaitPhase) * 0.08 * blend;
+    // True spring-damper 5-link braid physics coupled to unified canyon breeze
+    const windX = options?.windX ?? 0.78;
+    const windZ = options?.windZ ?? -0.62;
+    const cosY = Math.cos(-curYaw);
+    const sinY = Math.sin(-curYaw);
+    const localWindX = windX * cosY - windZ * sinY;
+    const localWindZ = windX * sinY + windZ * cosY;
+
+    const breezeGust = 0.75 + Math.sin(time * 2.1) * 0.25;
+    const targetBraidX = 0.16 + Math.min(0.75, speed * 0.09) + Math.max(0, localWindZ) * 0.09 * breezeGust + Math.sin(time * 2.5) * 0.04;
+    const targetBraidZ = Math.sin(this.gaitPhase) * 0.08 * blend + localWindX * 0.11 * breezeGust - this.bankAngle * 0.85;
     const stiff = 64;
     const damp = 8.5;
     this.braidVelX += ((targetBraidX - this.braidAngleX) * stiff - this.braidVelX * damp) * dt;
@@ -1030,6 +1105,16 @@ export class CharacterRig {
     for (let i = 0; i < this.braidSegments.length; i++) {
       this.braidSegments[i].rotation.x = this.braidAngleX * (i === 0 ? 1 : 0.34);
       this.braidSegments[i].rotation.z = this.braidAngleZ * (0.45 + i * 0.24);
+    }
+
+    // Wind-driven temple & nape hair card sway
+    for (let i = 0; i < this.looseHairCards.length; i++) {
+      const card = this.looseHairCards[i];
+      const baseRx = (card.userData.baseRx as number) ?? 0;
+      const baseRz = (card.userData.baseRz as number) ?? 0;
+      const flutter = Math.sin(time * 5.2 + i * 1.4) * (0.04 + speed * 0.016);
+      card.rotation.x = baseRx + flutter + Math.min(0.22, speed * 0.025);
+      card.rotation.z = baseRz + localWindX * 0.08 * breezeGust + flutter * 0.65;
     }
   }
 }

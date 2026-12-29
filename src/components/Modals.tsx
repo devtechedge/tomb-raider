@@ -601,11 +601,23 @@ export function RunSummaryModal({
           </div>
         )}
 
-        <div className="flex items-center justify-between text-xs text-[#b8ab96] mb-7">
+        <div className="flex items-center justify-between text-xs text-[#b8ab96] mb-3">
           <span>Damage Taken: {stats.damageTaken}</span>
           <span>Defeated: {stats.enemiesDefeated}</span>
           <span className="capitalize">{stats.combatDifficulty} · {stats.puzzleDifficulty}</span>
         </div>
+
+        {((stats.silentTakedowns ?? 0) > 0 ||
+          (stats.trapKills ?? 0) > 0 ||
+          (stats.pillarStaggers ?? 0) > 0 ||
+          (stats.arrowsRecovered ?? 0) > 0) && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[#d6b272] mb-6">
+            {(stats.silentTakedowns ?? 0) > 0 && <span>Silent: {stats.silentTakedowns}</span>}
+            {(stats.trapKills ?? 0) > 0 && <span>Traps: {stats.trapKills}</span>}
+            {(stats.pillarStaggers ?? 0) > 0 && <span>Pillars: {stats.pillarStaggers}</span>}
+            {(stats.arrowsRecovered ?? 0) > 0 && <span>Arrows: {stats.arrowsRecovered}</span>}
+          </div>
+        )}
 
         <div className="flex items-center gap-3">
           <button

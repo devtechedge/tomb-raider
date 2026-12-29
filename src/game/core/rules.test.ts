@@ -5,11 +5,16 @@ import {
   calculateMasteryMedal,
   canAffordUpgrade,
   computeDamage,
+  computeStealthFillRate,
   createDefaultSaveData,
   formatTime,
+  getBossPhase,
   getCombatMultipliers,
   getZoneFromZ,
+  isBossFinisherReady,
+  isCrumblingLedgeSolid,
   isMirrorAligned,
+  isSteamVentActive,
   raySphereIntersect,
   reflectDirection,
   resolveCylinderAABB,
@@ -144,4 +149,42 @@ test('3D reflection and ray-sphere intersection accurately drive Zone 2 optical 
 
   const offAxisMiss = raySphereIntersect(0, 0, 0, 1, 0, 0, 10, 2.5, 0, 1.0, 20);
   assert.equal(offAxisMiss, null);
+});
+
+test('stealth detection rate reduces sharply when crouching, in cover, and in darkness', () => {
+  const standingOpen = computeStealthFillRate({
+    distance: 10,
+    maxDetectRange: 20,
+    crouching: false,
+    inCover: false,
+    darkness: false,
+  });
+  const crouchedHiddenDark = computeStealthFillRate({
+    distance: 10,
+    maxDetectRange: 20,
+    crouching: true,
+    inCover: true,
+    darkness: true,
+  });
+  assert.ok(standingOpen > 0.8);
+  assert.ok(crouchedHiddenDark < standingOpen * 0.25);
+});
+
+test('boss phases, finisher readiness, steam vent cycle, and crumbling ledges obey rules', () => {
+  assert.equal(getBossPhase(620, 620), 1);
+  assert.equal(getBossPhase(400, 620), 2);
+  assert.equal(getBossPhase(180, 620), 3);
+
+  assert.equal(isBossFinisherReady(50, 620, true), true);
+  assert.equal(isBossFinisherReady(50, 620, false), false);
+  assert.equal(isBossFinisherReady(200, 620, true), false);
+  assert.equal(isBossFinisherReady(0, 620, true), false);
+
+  assert.equal(isSteamVentActive(0, 10, 0), false);
+  assert.equal(isSteamVentActive(6.5, 10, 0), true);
+  assert.equal(isSteamVentActive(1.5, 10, 5), true);
+
+  assert.equal(isCrumblingLedgeSolid('solid'), true);
+  assert.equal(isCrumblingLedgeSolid('shaking'), true);
+  assert.equal(isCrumblingLedgeSolid('fallen'), false);
 });

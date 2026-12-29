@@ -1,7 +1,16 @@
 import * as THREE from 'three';
 import type { PhysicsWorld } from '../core/Physics';
 import type { ProceduralTextureSet } from '../rendering/TextureFactory';
-import type { EnemyAIState, EnemyHudState, EnemyKind, WeaponId, ZoneId } from '../types';
+import { computeStealthFillRate, getBossPhase, isBossFinisherReady } from '../core/rules';
+import type {
+  DestructiblePillarDef,
+  EnemyAIState,
+  EnemyHudState,
+  EnemyKind,
+  StealthState,
+  WeaponId,
+  ZoneId,
+} from '../types';
 
 export interface EnemyRigRefs {
   leftLeg?: THREE.Object3D;
@@ -34,25 +43,33 @@ export interface EnemyEntity {
   rig: EnemyRigRefs;
   weakpointMesh: THREE.Mesh;
   telegraphRing: THREE.Mesh;
+  suspicionArc: THREE.Mesh;
+  sniperLaser?: THREE.Mesh;
   position: THREE.Vector3;
   homePos: THREE.Vector3;
+  investigatePos: THREE.Vector3 | null;
+  chargeDirX: number;
+  chargeDirZ: number;
   yaw: number;
   hp: number;
   maxHp: number;
   stagger: number;
+  suspicion: number; // 0..1 diegetic gauge (white -> amber -> crimson)
   state: EnemyAIState;
   stateTimer: number;
   attackCooldown: number;
   flashTimer: number;
   deathTimer: number;
-  phase: number;
+  phase: 1 | 2 | 3;
   patrolAngle: number;
   animPhase: number;
   alerted: boolean;
+  flankSide: number;
   radius: number;
   height: number;
   weakpointRadius: number;
   exposedVents: boolean;
+  arrowRecoverable: boolean;
 }
 
 const _dorsalWorldPos = new THREE.Vector3();
@@ -764,8 +781,11 @@ export class EnemyManager {
 
   public onPlayerHit?: (damage: number, sourcePos: THREE.Vector3) => void;
   public onBossTelegraph?: () => void;
-  public onEnemyDefeated?: (enemy: EnemyEntity) => void;
+  public onEnemyDefeated?: (enemy: EnemyEntity, source?: 'combat' | 'stealth' | 'trap') => void;
   public onSpawnAmmoPickup?: (pos: THREE.Vector3, weapon: WeaponId, amount: number) => void;
+  public onPillarShatter?: (pillarIndex: number, pos: THREE.Vector3) => void;
+  public onCeilingDebris?: (zone: ZoneId, x: number, z: number) => void;
+  public onShockwave?: (pos: THREE.Vector3, radius: number, damage: number) => void;
 
   constructor(scene: THREE.Scene, textures?: ProceduralTextureSet) {
     this.textures = textures;
@@ -816,6 +836,39 @@ export class EnemyManager {
       );
       ring.position.y = 0.06;
       built.group.add(ring);
+
+      // Diegetic suspicion chevron arc floating above non-boss enemies
+      const arcGeo = new THREE.RingGeometry(0.14, 0.22, 16, 1, 0, Math.PI);
+      const arcMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const suspicionArc = new THREE.Mesh(arcGeo, arcMat);
+      suspicionArc.position.y = height + 0.36;
+      built.group.add(suspicionArc);
+
+      // Visible crimson laser sight beam for Charter Marksman snipers
+      let sniperLaser: THREE.Mesh | undefined;
+      if (kind === 'sniper') {
+        const laserGeo = new THREE.CylinderGeometry(0.012, 0.012, 1, 4);
+        laserGeo.rotateX(Math.PI / 2);
+        laserGeo.translate(0, 0, -0.5);
+        const laserMat = new THREE.MeshBasicMaterial({
+          color: 0xff2b24,
+          transparent: true,
+          opacity: 0.78,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        sniperLaser = new THREE.Mesh(laserGeo, laserMat);
+        sniperLaser.position.set(0, 1.38, -0.3);
+        sniperLaser.visible = false;
+        built.group.add(sniperLaser);
+      }
+
       built.group.position.set(x, y, z);
       this.group.add(built.group);
 
@@ -829,12 +882,18 @@ export class EnemyManager {
         rig: built.rig,
         weakpointMesh: built.weakpoint,
         telegraphRing: ring,
+        suspicionArc,
+        sniperLaser,
         position: new THREE.Vector3(x, y, z),
         homePos: new THREE.Vector3(x, y, z),
+        investigatePos: null,
+        chargeDirX: 0,
+        chargeDirZ: 1,
         yaw: 0,
         hp: maxHp,
         maxHp,
         stagger: 0,
+        suspicion: 0,
         state: 'patrol',
         stateTimer: 0,
         attackCooldown: 1.0 + Math.random() * 1.2,
@@ -844,10 +903,12 @@ export class EnemyManager {
         patrolAngle: Math.random() * Math.PI * 2,
         animPhase: Math.random() * Math.PI * 2,
         alerted: false,
+        flankSide: variantIdx % 2 === 0 ? 1 : -1,
         radius,
         height,
         weakpointRadius: wpRadius,
         exposedVents: false,
+        arrowRecoverable: false,
       });
     };
 
@@ -875,6 +936,7 @@ export class EnemyManager {
       staggered: boss.state === 'stagger',
       phase: boss.phase,
       exposedVents: boss.exposedVents || boss.state === 'stagger',
+      finisherReady: isBossFinisherReady(boss.hp, boss.maxHp, boss.state === 'stagger'),
     };
   }
 
@@ -884,19 +946,113 @@ export class EnemyManager {
     return Math.round((Math.max(0, boss.hp) / boss.maxHp) * 100);
   }
 
+  public getStealthState(zone: ZoneId): StealthState {
+    let anyCaution = false;
+    for (const e of this.enemies) {
+      if (e.state === 'dead' || e.zone !== zone) continue;
+      if (
+        e.state === 'chase' ||
+        e.state === 'windup' ||
+        e.state === 'attack' ||
+        e.state === 'charge' ||
+        e.state === 'slam' ||
+        e.state === 'sweep'
+      ) {
+        return 'combat';
+      }
+      if (e.state === 'investigate' || e.suspicion > 0.15) anyCaution = true;
+    }
+    return anyCaution ? 'caution' : 'clear';
+  }
+
+  public notifySound(x: number, z: number, radius: number, currentZone: ZoneId): void {
+    for (const e of this.enemies) {
+      if (e.state === 'dead' || e.zone !== currentZone || e.kind === 'sentinel') continue;
+      const d = Math.hypot(e.position.x - x, e.position.z - z);
+      if (d <= radius && (e.state === 'patrol' || e.state === 'investigate')) {
+        e.investigatePos = new THREE.Vector3(x, e.position.y, z);
+        e.state = 'investigate';
+        e.stateTimer = 5.5;
+        e.suspicion = Math.max(e.suspicion, 0.55);
+      }
+    }
+  }
+
+  public findTakedownTarget(
+    playerPos: THREE.Vector3,
+    isCrouching: boolean,
+    isAirborne: boolean
+  ): { enemy: EnemyEntity; aerial: boolean } | null {
+    for (const e of this.enemies) {
+      if (e.state === 'dead' || e.kind === 'sentinel') continue;
+      if (e.alerted && e.state !== 'investigate' && !isAirborne) continue;
+      const dx = e.position.x - playerPos.x;
+      const dz = e.position.z - playerPos.z;
+      const hDist = Math.hypot(dx, dz);
+      const dy = playerPos.y - e.position.y;
+      if (isAirborne && dy >= 1.4 && dy <= 5.5 && hDist <= 2.9) {
+        return { enemy: e, aerial: true };
+      }
+      if ((isCrouching || !e.alerted) && hDist <= 2.45 && Math.abs(dy) < 1.2) {
+        return { enemy: e, aerial: false };
+      }
+    }
+    return null;
+  }
+
+  public executeTakedown(enemy: EnemyEntity): boolean {
+    if (enemy.state === 'dead') return false;
+    enemy.hp = 0;
+    enemy.state = 'dead';
+    enemy.deathTimer = 0.65;
+    enemy.suspicion = 0;
+    this.onEnemyDefeated?.(enemy, 'stealth');
+    if (enemy.arrowRecoverable) {
+      this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 1);
+      enemy.arrowRecoverable = false;
+    }
+    if (enemy.kind === 'scout') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'pistols', 18);
+    else if (enemy.kind === 'sniper') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 3);
+    else if (enemy.kind === 'breacher') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'scattergun', 4);
+    return true;
+  }
+
+  public executeBossFinisher(): boolean {
+    const boss = this.enemies.find((e) => e.kind === 'sentinel' && e.state !== 'dead');
+    if (!boss || !isBossFinisherReady(boss.hp, boss.maxHp, boss.state === 'stagger')) return false;
+    boss.hp = 0;
+    boss.state = 'dead';
+    boss.deathTimer = 1.2;
+    this.onEnemyDefeated?.(boss, 'combat');
+    return true;
+  }
+
+  public pulseRingStun(zone: ZoneId): void {
+    for (const e of this.enemies) {
+      if (e.state === 'dead' || e.zone !== zone) continue;
+      e.state = 'stagger';
+      e.stateTimer = e.kind === 'sentinel' ? 4.2 : 2.6;
+      e.exposedVents = true;
+      e.flashTimer = 0.16;
+    }
+  }
+
   public getBossDorsalAnchor(): {
     position: THREE.Vector3;
     grappleable: boolean;
+    finisherReady: boolean;
   } | null {
     const boss = this.enemies.find((e) => e.kind === 'sentinel' && e.state !== 'dead');
     if (!boss || !boss.rig.dorsalAnchor) return null;
     boss.rig.dorsalAnchor.getWorldPosition(_dorsalWorldPos);
+    const finisherReady = isBossFinisherReady(boss.hp, boss.maxHp, boss.state === 'stagger');
     const grappleable =
+      finisherReady ||
       boss.exposedVents ||
       boss.state === 'windup' ||
       boss.state === 'attack' ||
-      boss.phase === 2;
-    return { position: _dorsalWorldPos.clone(), grappleable };
+      boss.phase >= 2;
+    return { position: _dorsalWorldPos.clone(), grappleable, finisherReady };
   }
 
   /**
@@ -916,43 +1072,59 @@ export class EnemyManager {
     return dot > 0.52; // ~117° frontal ballistic shield coverage
   }
 
-  public applyDamage(enemy: EnemyEntity, dmg: number, staggerAmt: number): boolean {
+  public applyDamage(
+    enemy: EnemyEntity,
+    dmg: number,
+    staggerAmt: number,
+    source: 'combat' | 'trap' = 'combat',
+    fromBow = false
+  ): boolean {
     if (enemy.state === 'dead') return false;
     enemy.hp -= dmg;
     enemy.flashTimer = 0.08;
     enemy.stagger += staggerAmt;
     enemy.alerted = true;
+    enemy.suspicion = 1;
+    if (fromBow && enemy.kind !== 'sentinel') enemy.arrowRecoverable = true;
 
     const staggerThreshold = enemy.kind === 'sentinel' ? 115 : enemy.kind === 'breacher' ? 58 : 34;
     if (enemy.stagger >= staggerThreshold && enemy.state !== 'stagger') {
       enemy.stagger = 0;
       enemy.state = 'stagger';
-      enemy.stateTimer = enemy.kind === 'sentinel' ? 3.2 : 1.1;
+      enemy.stateTimer = enemy.kind === 'sentinel' ? 3.6 : 1.2;
       enemy.exposedVents = true;
     }
 
-    if (enemy.kind === 'sentinel' && enemy.hp < enemy.maxHp * 0.5 && enemy.phase === 1) {
-      enemy.phase = 2;
-      enemy.exposedVents = true;
+    if (enemy.kind === 'sentinel') {
+      const nextPhase = getBossPhase(enemy.hp, enemy.maxHp);
+      if (nextPhase > enemy.phase) {
+        enemy.phase = nextPhase;
+        enemy.exposedVents = true;
+        enemy.state = 'stagger';
+        enemy.stateTimer = 2.6;
+      }
     }
 
     if (enemy.hp <= 0) {
       enemy.hp = 0;
       enemy.state = 'dead';
       enemy.deathTimer = 0.65;
-      this.onEnemyDefeated?.(enemy);
+      this.onEnemyDefeated?.(enemy, source);
 
-      // Mercenaries drop useful reserve ammo pickups / arrow quivers
+      if (enemy.arrowRecoverable) {
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 1);
+        enemy.arrowRecoverable = false;
+      }
       if (enemy.kind === 'scout') {
-        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'pistols', 24);
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'pistols', 18);
       } else if (enemy.kind === 'sniper') {
-        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 6);
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 3);
       } else if (enemy.kind === 'breacher') {
-        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'scattergun', 6);
+        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'scattergun', 4);
       }
       return true;
     }
-    if (enemy.state === 'patrol') enemy.state = 'chase';
+    if (enemy.state === 'patrol' || enemy.state === 'investigate') enemy.state = 'chase';
     return false;
   }
 
@@ -1007,16 +1179,35 @@ export class EnemyManager {
     playerInvuln: boolean,
     enemyDmgMult: number,
     currentZone: ZoneId,
-    physics: PhysicsWorld
+    physics: PhysicsWorld,
+    stealthCtx?: {
+      crouching: boolean;
+      inCover: boolean;
+      darkness: boolean;
+      cameraPos: THREE.Vector3;
+      destructiblePillars?: DestructiblePillarDef[];
+    }
   ): number {
     let combatLevel = 0;
     this.activeAttackTokens = 0;
     for (const e of this.enemies) {
-      if (e.state === 'windup' || e.state === 'attack') this.activeAttackTokens++;
+      if (
+        e.state === 'windup' ||
+        e.state === 'attack' ||
+        e.state === 'charge' ||
+        e.state === 'slam' ||
+        e.state === 'sweep'
+      ) {
+        this.activeAttackTokens++;
+      }
     }
+
+    const nowSec = performance.now() * 0.001;
 
     for (const e of this.enemies) {
       if (e.state === 'dead') {
+        (e.suspicionArc.material as THREE.MeshBasicMaterial).opacity = 0;
+        if (e.sniperLaser) e.sniperLaser.visible = false;
         if (e.deathTimer > 0) {
           e.deathTimer -= dt;
           const t = Math.max(0, 1 - e.deathTimer / 0.65);
@@ -1040,12 +1231,33 @@ export class EnemyManager {
       const dx = playerPos.x - e.position.x;
       const dz = playerPos.z - e.position.z;
       const dist = Math.hypot(dx, dz);
-      const detectRange = e.kind === 'sentinel' ? 32 : e.kind === 'sniper' ? 28 : 19;
+      const crouching = stealthCtx?.crouching ?? false;
+      const inCover = stealthCtx?.inCover ?? false;
+      const baseDetect = e.kind === 'sentinel' ? 32 : e.kind === 'sniper' ? 28 : 19;
+      const detectRange = inCover && crouching ? baseDetect * 0.42 : crouching ? baseDetect * 0.68 : baseDetect;
 
       e.attackCooldown = Math.max(0, e.attackCooldown - dt);
       const ringMat = e.telegraphRing.material as THREE.MeshBasicMaterial;
       let movingSpeed = 0;
-      const nowSec = performance.now() * 0.001;
+
+      // Update diegetic suspicion arc billboard (white -> amber -> crimson)
+      if (e.kind !== 'sentinel') {
+        const arcMat = e.suspicionArc.material as THREE.MeshBasicMaterial;
+        if (e.suspicion > 0.05 && e.state !== 'chase' && e.state !== 'windup' && e.state !== 'attack') {
+          arcMat.opacity = Math.min(0.9, e.suspicion * 1.25);
+          if (e.suspicion > 0.72) arcMat.color.setHex(0xef4444);
+          else if (e.suspicion > 0.35) arcMat.color.setHex(0xf59e0b);
+          else arcMat.color.setHex(0xf8fafc);
+          e.suspicionArc.scale.setScalar(0.85 + e.suspicion * 0.35);
+          if (stealthCtx) e.suspicionArc.lookAt(stealthCtx.cameraPos);
+        } else {
+          arcMat.opacity = 0;
+        }
+      }
+
+      if (e.sniperLaser && e.state !== 'windup') {
+        e.sniperLaser.visible = false;
+      }
 
       // Pulse boss thermal core, rotating astrolabe crown & steam vent puffs
       if (e.kind === 'sentinel') {
@@ -1053,21 +1265,23 @@ export class EnemyManager {
           const pulse =
             e.exposedVents || e.state === 'stagger'
               ? 2.4 + Math.sin(nowSec * 15) * 0.8
+              : e.phase === 3
+              ? 1.65 + Math.sin(nowSec * 9) * 0.45
               : 0.65 + Math.sin(nowSec * 3.5) * 0.15;
           e.rig.coreMat.emissiveIntensity = pulse;
         }
-        const crownSpeed = e.phase === 2 ? 1.15 : 0.48;
+        const crownSpeed = e.phase === 3 ? 1.85 : e.phase === 2 ? 1.15 : 0.48;
         if (e.rig.crownOuter) e.rig.crownOuter.rotation.z += dt * crownSpeed;
         if (e.rig.crownInner) e.rig.crownInner.rotation.z -= dt * crownSpeed * 1.65;
         if (e.rig.steamPuffs) {
-          const venting = e.exposedVents || e.state === 'windup' || e.state === 'stagger' || e.phase === 2;
+          const venting = e.exposedVents || e.state === 'windup' || e.state === 'stagger' || e.phase >= 2;
           for (const puff of e.rig.steamPuffs) {
-            const cycle = (nowSec * (venting ? 1.1 : 0.42) + (puff.userData.offset as number)) % 1;
+            const cycle = (nowSec * (venting ? 1.25 : 0.42) + (puff.userData.offset as number)) % 1;
             const sx = puff.userData.stackX as number;
             puff.position.set(sx + Math.sin(cycle * 5 + sx) * 0.18, 6.45 + cycle * 2.2, 1.12 + cycle * 0.35);
             puff.scale.setScalar(0.55 + cycle * 1.75);
             (puff.material as THREE.MeshBasicMaterial).opacity =
-              Math.sin(cycle * Math.PI) * (venting ? 0.36 : 0.12);
+              Math.sin(cycle * Math.PI) * (venting ? 0.38 : 0.12);
           }
         }
       }
@@ -1108,8 +1322,110 @@ export class EnemyManager {
           this.isInVisionCone(e, dx, dz) &&
           this.hasLineOfSight(e, playerPos, physics)
         ) {
-          e.alerted = true;
+          if (e.kind === 'sentinel') {
+            e.alerted = true;
+            e.state = 'chase';
+          } else {
+            const fill = computeStealthFillRate({
+              distance: dist,
+              maxDetectRange: detectRange,
+              crouching,
+              inCover,
+              darkness: stealthCtx?.darkness ?? false,
+            });
+            e.suspicion = Math.min(1, e.suspicion + dt * fill * 1.15);
+            if (e.suspicion >= 1) {
+              e.alerted = true;
+              e.state = 'chase';
+              // Alert nearby squadmates within 12m in line of sight
+              this.notifySound(e.position.x, e.position.z, 12.0, currentZone);
+            }
+          }
+        } else {
+          e.suspicion = Math.max(0, e.suspicion - dt * 0.25);
+        }
+      } else if (e.state === 'investigate') {
+        combatLevel = Math.max(combatLevel, 0.35);
+        e.stateTimer -= dt;
+        const tgt = e.investigatePos ?? e.homePos;
+        const idx = tgt.x - e.position.x;
+        const idz = tgt.z - e.position.z;
+        const idist = Math.hypot(idx, idz);
+        if (idist > 0.9) {
+          const sp = 2.1;
+          e.position.x += (idx / idist) * sp * dt;
+          e.position.z += (idz / idist) * sp * dt;
+          e.yaw = Math.atan2(-idx, -idz);
+          e.mesh.rotation.y = e.yaw;
+          movingSpeed = sp;
+        } else {
+          e.yaw += dt * 1.15;
+          e.mesh.rotation.y = e.yaw;
+        }
+        if (
+          dist < detectRange &&
+          this.isInVisionCone(e, dx, dz) &&
+          this.hasLineOfSight(e, playerPos, physics)
+        ) {
+          e.suspicion = Math.min(1, e.suspicion + dt * 1.4);
+          if (e.suspicion >= 1) {
+            e.alerted = true;
+            e.state = 'chase';
+          }
+        }
+        if (e.stateTimer <= 0) {
+          e.state = 'patrol';
+          e.investigatePos = null;
+          e.suspicion = 0;
+        }
+      } else if (e.state === 'charge' && e.kind === 'sentinel') {
+        combatLevel = 1.0;
+        e.stateTimer -= dt;
+        const chargeSpeed = e.phase === 3 ? 13.5 : 10.8;
+        e.position.x += e.chargeDirX * chargeSpeed * dt;
+        e.position.z += e.chargeDirZ * chargeSpeed * dt;
+        movingSpeed = chargeSpeed;
+        ringMat.opacity = 0.72;
+        e.telegraphRing.scale.setScalar(1.25);
+
+        // Baiting Sentinel charge into intact cover pillar shatters pillar & triggers heavy stagger!
+        if (stealthCtx?.destructiblePillars) {
+          for (let pi = 0; pi < stealthCtx.destructiblePillars.length; pi++) {
+            const dp = stealthCtx.destructiblePillars[pi];
+            if (dp.broken) continue;
+            if (Math.hypot(e.position.x - dp.position.x, e.position.z - dp.position.z) < 2.85) {
+              dp.broken = true;
+              e.state = 'stagger';
+              e.stateTimer = 4.2;
+              e.exposedVents = true;
+              e.hp = Math.max(1, e.hp - 36);
+              this.onPillarShatter?.(pi, new THREE.Vector3(dp.position.x, dp.position.y + 1.5, dp.position.z));
+              break;
+            }
+          }
+        }
+        if (!playerInvuln && dist < 3.1 && e.state === 'charge') {
+          this.onPlayerHit?.(Math.round(28 * enemyDmgMult), e.position);
           e.state = 'chase';
+          e.attackCooldown = e.phase === 3 ? 1.4 : 2.1;
+        } else if (e.stateTimer <= 0 && e.state === 'charge') {
+          e.state = 'chase';
+          e.attackCooldown = e.phase === 3 ? 1.5 : 2.2;
+        }
+      } else if (e.state === 'slam' && e.kind === 'sentinel') {
+        combatLevel = 1.0;
+        e.stateTimer -= dt;
+        ringMat.opacity = 0.85;
+        e.telegraphRing.scale.setScalar(1.0 + (0.65 - e.stateTimer) * 2.2);
+        if (e.stateTimer <= 0) {
+          this.onShockwave?.(e.position.clone(), 12.5, Math.round(22 * enemyDmgMult));
+          if (e.phase === 3) {
+            // Phase 3 falling ceiling masonry debris with red ground rings!
+            this.onCeilingDebris?.(currentZone, playerPos.x + (Math.random() - 0.5) * 4, playerPos.z + (Math.random() - 0.5) * 4);
+            this.onCeilingDebris?.(currentZone, playerPos.x + (Math.random() - 0.5) * 8, playerPos.z + (Math.random() - 0.5) * 8);
+          }
+          e.state = 'chase';
+          e.attackCooldown = e.phase === 3 ? 1.35 : 2.2;
         }
       } else if (e.state === 'chase') {
         const canSee = this.hasLineOfSight(e, playerPos, physics);
@@ -1122,7 +1438,7 @@ export class EnemyManager {
         const preferredRange =
           e.kind === 'sniper' ? 15 : e.kind === 'scout' ? 8.5 : e.kind === 'sentinel' ? 6.5 : 2.2;
         const moveSpeed =
-          e.kind === 'wolf' ? 5.6 : e.kind === 'sentinel' ? (e.phase === 2 ? 4.4 : 3.2) : 2.8;
+          e.kind === 'wolf' ? 5.8 : e.kind === 'sentinel' ? (e.phase === 3 ? 5.0 : e.phase === 2 ? 4.3 : 3.2) : 2.9;
 
         if (dist > preferredRange || !canSee) {
           e.position.x += (dx / Math.max(0.1, dist)) * moveSpeed * dt;
@@ -1132,24 +1448,41 @@ export class EnemyManager {
           e.position.x -= (dx / Math.max(0.1, dist)) * moveSpeed * 0.8 * dt;
           e.position.z -= (dz / Math.max(0.1, dist)) * moveSpeed * 0.8 * dt;
           movingSpeed = moveSpeed * 0.8;
-        } else if (e.kind === 'scout') {
-          e.position.x += (-dz / Math.max(0.1, dist)) * 1.7 * dt;
-          e.position.z += (dx / Math.max(0.1, dist)) * 1.7 * dt;
-          movingSpeed = 1.7;
+        } else if (e.kind === 'scout' || e.kind === 'wolf') {
+          // Flanking Scouts & pack-circling Wolves strafe around target angle
+          e.position.x += (-dz / Math.max(0.1, dist)) * e.flankSide * (e.kind === 'wolf' ? 2.6 : 1.9) * dt;
+          e.position.z += (dx / Math.max(0.1, dist)) * e.flankSide * (e.kind === 'wolf' ? 2.6 : 1.9) * dt;
+          movingSpeed = e.kind === 'wolf' ? 2.6 : 1.9;
         }
 
         const attackRange =
-          e.kind === 'sniper' ? 24 : e.kind === 'scout' ? 15 : e.kind === 'sentinel' ? 9.5 : 3.4;
+          e.kind === 'sniper' ? 25 : e.kind === 'scout' ? 16 : e.kind === 'sentinel' ? 14.5 : 3.6;
         if (
           canSee &&
           dist <= attackRange &&
           e.attackCooldown <= 0 &&
           this.activeAttackTokens < this.maxAttackTokens
         ) {
-          e.state = 'windup';
-          e.stateTimer = e.kind === 'sentinel' ? 0.72 : e.kind === 'sniper' ? 0.65 : 0.45;
+          if (e.kind === 'sentinel') {
+            this.onBossTelegraph?.();
+            if (dist > 8.5) {
+              e.state = 'charge';
+              e.stateTimer = 1.15;
+              const inv = 1 / Math.max(0.1, dist);
+              e.chargeDirX = dx * inv;
+              e.chargeDirZ = dz * inv;
+            } else if (Math.random() < 0.52) {
+              e.state = 'slam';
+              e.stateTimer = 0.65;
+            } else {
+              e.state = 'windup';
+              e.stateTimer = e.phase === 3 ? 0.55 : 0.72;
+            }
+          } else {
+            e.state = 'windup';
+            e.stateTimer = e.kind === 'sniper' ? 1.2 : 0.45;
+          }
           this.activeAttackTokens++;
-          if (e.kind === 'sentinel') this.onBossTelegraph?.();
         }
       } else if (e.state === 'windup') {
         combatLevel = 1.0;
@@ -1158,6 +1491,10 @@ export class EnemyManager {
         e.mesh.rotation.y = e.yaw;
         ringMat.opacity = 0.75;
         e.telegraphRing.scale.setScalar(0.85 + Math.sin(e.stateTimer * 22) * 0.12);
+        if (e.sniperLaser) {
+          e.sniperLaser.visible = true;
+          e.sniperLaser.scale.z = Math.max(1, dist);
+        }
         if (e.rig.rightArm) e.rig.rightArm.rotation.x = THREE.MathUtils.damp(e.rig.rightArm.rotation.x, -1.25, 10, dt);
         if (e.rig.leftArm && e.kind === 'sentinel') {
           e.rig.leftArm.rotation.x = THREE.MathUtils.damp(e.rig.leftArm.rotation.x, -1.25, 10, dt);
@@ -1166,13 +1503,14 @@ export class EnemyManager {
         if (e.stateTimer <= 0) {
           e.state = 'attack';
           e.stateTimer = 0.22;
+          if (e.sniperLaser) e.sniperLaser.visible = false;
           const canSee = this.hasLineOfSight(e, playerPos, physics);
           if (!playerInvuln && canSee) {
             const hitRange =
               e.kind === 'sentinel' ? 10.5 : e.kind === 'sniper' ? 28 : e.kind === 'scout' ? 17 : 3.6;
             if (dist <= hitRange) {
               const rawDmg =
-                e.kind === 'sentinel' ? 24 : e.kind === 'sniper' ? 18 : e.kind === 'breacher' ? 16 : 12;
+                e.kind === 'sentinel' ? 24 : e.kind === 'sniper' ? 24 : e.kind === 'breacher' ? 16 : 12;
               this.onPlayerHit?.(Math.round(rawDmg * enemyDmgMult), e.position);
             }
           }
@@ -1187,7 +1525,7 @@ export class EnemyManager {
         if (e.stateTimer <= 0) {
           e.state = 'chase';
           e.attackCooldown =
-            e.kind === 'sentinel' ? (e.phase === 2 ? 1.65 : 2.3) : e.kind === 'wolf' ? 1.3 : 1.9;
+            e.kind === 'sentinel' ? (e.phase === 3 ? 1.15 : e.phase === 2 ? 1.55 : 2.2) : e.kind === 'wolf' ? 1.25 : 1.85;
         }
       }
 

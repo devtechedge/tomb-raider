@@ -4,10 +4,16 @@ import type { PhysicsWorld } from '../core/Physics';
 import type {
   AABB,
   CampfireSpot,
+  CounterweightBlockDef,
+  CrumblingLedgeDef,
+  DartTrapDef,
+  DestructiblePillarDef,
   GrappleAnchor,
   LeverSwitch,
   MirrorContraption,
+  PendulumTrapDef,
   PressurePlate,
+  SteamVentDef,
   SurfaceType,
   ZoneId,
 } from '../types';
@@ -48,6 +54,23 @@ export interface WorldRefs {
   crownAltar: THREE.Group;
   crownBeam: THREE.Mesh;
   coverPillars: THREE.Mesh[];
+  destructiblePillars: DestructiblePillarDef[];
+  crumblingLedges: CrumblingLedgeDef[];
+  crumblingMeshes: Map<string, THREE.Mesh>;
+  pendulums: PendulumTrapDef[];
+  pendulumMeshes: Map<string, THREE.Group>;
+  dartTraps: DartTrapDef[];
+  dartMeshes: Map<string, THREE.Mesh>;
+  steamVents: SteamVentDef[];
+  steamVentMeshes: Map<string, THREE.Mesh[]>;
+  counterweightBlocks: CounterweightBlockDef[];
+  counterweightMeshes: Map<string, THREE.Mesh>;
+  buoyantRaft: THREE.Group;
+  buoyantRaftColliderIndex: number;
+  reedCoverSpots: { x: number; z: number; radius: number }[];
+  dustSheets: THREE.Mesh[];
+  heatShimmers: THREE.Mesh[];
+  lizards: THREE.Group[];
   sunBeamCore: THREE.Mesh;
   scannableMeshes: { id: string; obj: THREE.Object3D; baseEmissive: number }[];
   dispose: () => void;
@@ -791,43 +814,111 @@ function buildLeverMesh(bronzeMat: THREE.Material, brassMat: THREE.Material, sha
   return g;
 }
 
-function buildRelicMesh(brassMat: THREE.Material, variantIdx: number, sparkTex: THREE.Texture): THREE.Group {
+interface SharedCollectibleAssets {
+  goldMat: THREE.MeshStandardMaterial;
+  jadeMat: THREE.MeshStandardMaterial;
+  relicGlintMat: THREE.SpriteMaterial;
+  shardCrystalMat: THREE.MeshPhysicalMaterial;
+  shardCoreMat: THREE.MeshBasicMaterial;
+  shardRingMat: THREE.MeshStandardMaterial;
+  shardGlintMat: THREE.SpriteMaterial;
+  shardCrystalGeo: THREE.BufferGeometry;
+  shardCoreGeo: THREE.BufferGeometry;
+  shardRingGeo: THREE.BufferGeometry;
+}
+
+function createSharedCollectibleAssets(sparkTex: THREE.Texture): SharedCollectibleAssets {
+  const shardCrystalGeo = new THREE.OctahedronGeometry(0.24, 1);
+  shardCrystalGeo.scale(0.68, 1.52, 0.68);
+  const shardCoreGeo = new THREE.OctahedronGeometry(0.09, 0);
+  shardCoreGeo.scale(0.65, 1.35, 0.65);
+  const shardRingGeo = new THREE.TorusGeometry(0.3, 0.018, 6, 20);
+  return {
+    goldMat: new THREE.MeshStandardMaterial({
+      color: 0xf4cf78,
+      emissive: 0xc98c2c,
+      emissiveIntensity: 0.42,
+      metalness: 0.94,
+      roughness: 0.16,
+    }),
+    jadeMat: new THREE.MeshStandardMaterial({
+      color: 0x3b8f7e,
+      emissive: 0x164a42,
+      emissiveIntensity: 0.25,
+      roughness: 0.22,
+      metalness: 0.18,
+    }),
+    relicGlintMat: new THREE.SpriteMaterial({
+      map: sparkTex,
+      color: 0xffe49c,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    }),
+    // Zero-extra-pass iridescent Fresnel gemstone (replaces expensive full-scene transmission pass!)
+    shardCrystalMat: new THREE.MeshPhysicalMaterial({
+      color: 0x7ceae2,
+      emissive: 0x1f8e88,
+      emissiveIntensity: 0.52,
+      roughness: 0.06,
+      metalness: 0.14,
+      transparent: true,
+      opacity: 0.86,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      iridescence: 0.85,
+      iridescenceIOR: 1.52,
+      envMapIntensity: 2.2,
+    }),
+    shardCoreMat: new THREE.MeshBasicMaterial({
+      color: 0xe6fffc,
+      transparent: true,
+      opacity: 0.92,
+    }),
+    shardRingMat: new THREE.MeshStandardMaterial({
+      color: 0xe6c37a,
+      metalness: 0.92,
+      roughness: 0.22,
+    }),
+    shardGlintMat: new THREE.SpriteMaterial({
+      map: sparkTex,
+      color: 0x9cf7f0,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    }),
+    shardCrystalGeo,
+    shardCoreGeo,
+    shardRingGeo,
+  };
+}
+
+function buildRelicMesh(
+  brassMat: THREE.Material,
+  variantIdx: number,
+  shared: SharedCollectibleAssets
+): THREE.Group {
   const g = new THREE.Group();
-  const goldMat = new THREE.MeshStandardMaterial({
-    color: 0xf4cf78,
-    emissive: 0xc98c2c,
-    emissiveIntensity: 0.42,
-    metalness: 0.94,
-    roughness: 0.16,
-  });
-  const jadeMat = new THREE.MeshStandardMaterial({
-    color: 0x3b8f7e,
-    emissive: 0x164a42,
-    emissiveIntensity: 0.25,
-    roughness: 0.22,
-    metalness: 0.18,
-  });
   const mode = variantIdx % 3;
   if (mode === 0) {
-    // Engraved golden astrolabe armillary disc
     const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.04, 20), brassMat);
     disc.rotation.x = Math.PI / 2;
-    const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.032, 8, 28), goldMat);
+    const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.032, 8, 28), shared.goldMat);
     const meridian = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.02, 8, 24), brassMat);
     meridian.rotation.y = Math.PI / 2;
-    const pointer = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.56, 6), goldMat);
+    const pointer = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.56, 6), shared.goldMat);
     pointer.rotation.z = 0.45;
     g.add(disc, outerRing, meridian, pointer);
   } else if (mode === 1) {
-    // Carved jade & gold-inlaid scarab/talisman medallion
-    const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.042, 8, 18), goldMat);
-    const stone = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 1), jadeMat);
+    const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.042, 8, 18), shared.goldMat);
+    const stone = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 1), shared.jadeMat);
     stone.scale.set(0.85, 1.15, 0.48);
     const crown = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.018, 6, 12), brassMat);
     crown.position.y = 0.28;
     g.add(bezel, stone, crown);
   } else {
-    // Ceremonial banded golden vessel / tablet relic
     const pts = [
       new THREE.Vector2(0.0, -0.26),
       new THREE.Vector2(0.12, -0.24),
@@ -837,79 +928,29 @@ function buildRelicMesh(brassMat: THREE.Material, variantIdx: number, sparkTex: 
       new THREE.Vector2(0.14, 0.3),
     ];
     const vase = new THREE.Mesh(new THREE.LatheGeometry(pts, 18), brassMat);
-    const band = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.022, 6, 20), goldMat);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.022, 6, 20), shared.goldMat);
     band.rotation.x = Math.PI / 2;
     band.position.y = -0.04;
-    const halo = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.018, 6, 22), goldMat);
+    const halo = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.018, 6, 22), shared.goldMat);
     halo.rotation.x = Math.PI / 3;
     g.add(vase, band, halo);
   }
-  const glint = new THREE.Sprite(
-    new THREE.SpriteMaterial({
-      map: sparkTex,
-      color: 0xffe49c,
-      transparent: true,
-      opacity: 0.72,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    })
-  );
+  const glint = new THREE.Sprite(shared.relicGlintMat);
   glint.scale.set(0.9, 0.9, 1);
   g.add(glint);
   return g;
 }
 
-function buildShardMesh(isSoftwareGl: boolean, sparkTex: THREE.Texture): THREE.Group {
+function buildShardMesh(shared: SharedCollectibleAssets): THREE.Group {
   const g = new THREE.Group();
-  // Multi-faceted quartz/diamond bipyramid with physical refraction on GPU
-  const crystalMat = new THREE.MeshPhysicalMaterial({
-    color: 0x8ef0e8,
-    emissive: 0x269b94,
-    emissiveIntensity: 0.45,
-    roughness: 0.08,
-    metalness: 0.05,
-    ior: 2.08,
-    thickness: 0.65,
-    transmission: isSoftwareGl ? 0 : 0.88,
-    transparent: true,
-    opacity: isSoftwareGl ? 0.78 : 1.0,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
-    iridescence: 0.68,
-    iridescenceIOR: 1.45,
-    attenuationColor: new THREE.Color(0x28b8b0),
-    attenuationDistance: 0.75,
-  });
-  const crystalGeo = new THREE.OctahedronGeometry(0.24, 1);
-  crystalGeo.scale(0.68, 1.52, 0.68);
-  const crystal = new THREE.Mesh(crystalGeo, crystalMat);
+  const crystal = new THREE.Mesh(shared.shardCrystalGeo, shared.shardCrystalMat);
   crystal.castShadow = true;
 
-  // Inner luminous mineral core visible through transmissive facets
-  const coreMat = new THREE.MeshBasicMaterial({
-    color: 0xd8fff9,
-    transparent: true,
-    opacity: 0.85,
-  });
-  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), coreMat);
-  core.scale.set(0.65, 1.35, 0.65);
-
-  const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(0.3, 0.018, 6, 20),
-    new THREE.MeshStandardMaterial({ color: 0xe6c37a, metalness: 0.92, roughness: 0.22 })
-  );
+  const core = new THREE.Mesh(shared.shardCoreGeo, shared.shardCoreMat);
+  const ring = new THREE.Mesh(shared.shardRingGeo, shared.shardRingMat);
   ring.rotation.x = Math.PI / 2;
 
-  const glint = new THREE.Sprite(
-    new THREE.SpriteMaterial({
-      map: sparkTex,
-      color: 0x9cf7f0,
-      transparent: true,
-      opacity: 0.88,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    })
-  );
+  const glint = new THREE.Sprite(shared.shardGlintMat);
   glint.scale.set(0.75, 0.75, 1);
   glint.position.y = 0.08;
 
@@ -1221,6 +1262,21 @@ export function buildWorld(
   const birds: THREE.Group[] = [];
   const astrolabeRings: THREE.Mesh[] = [];
   const coverPillars: THREE.Mesh[] = [];
+  const destructiblePillars: DestructiblePillarDef[] = [];
+  const crumblingLedges: CrumblingLedgeDef[] = [];
+  const crumblingMeshes = new Map<string, THREE.Mesh>();
+  const pendulums: PendulumTrapDef[] = [];
+  const pendulumMeshes = new Map<string, THREE.Group>();
+  const dartTraps: DartTrapDef[] = [];
+  const dartMeshes = new Map<string, THREE.Mesh>();
+  const steamVents: SteamVentDef[] = [];
+  const steamVentMeshes = new Map<string, THREE.Mesh[]>();
+  const counterweightBlocks: CounterweightBlockDef[] = [];
+  const counterweightMeshes = new Map<string, THREE.Mesh>();
+  const reedCoverSpots: { x: number; z: number; radius: number }[] = [];
+  const dustSheets: THREE.Mesh[] = [];
+  const heatShimmers: THREE.Mesh[] = [];
+  const lizards: THREE.Group[] = [];
   const scannableMeshes: WorldRefs['scannableMeshes'] = [];
 
   // =========================================================================
@@ -1602,6 +1658,99 @@ export function buildWorld(
   addPlate('plate_z1_left', 'zone1', -6.0, 0, -37.5);
   addPlate('plate_z1_right', 'zone1', 6.0, 0, -37.5);
 
+  // Zone 1 movable counterweight blocks (push or grapple-pull onto stone plates; stepping also works!)
+  const blockDefs = [
+    { id: 'block_z1_left', x: -8.6, z: -34.2 },
+    { id: 'block_z1_right', x: 8.6, z: -34.2 },
+  ];
+  for (const bd of blockDefs) {
+    const colliderIndex = physics.colliders.length;
+    const bMesh = addBox(group, physics, 1.35, 1.25, 1.35, bd.x, 0.625, bd.z, verdigrisMat, 'bronze', { tileMeters: 1.4 });
+    const band = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.14, 1.42), brassMat);
+    band.position.y = 0.25;
+    bMesh.add(band);
+    counterweightBlocks.push({
+      id: bd.id,
+      zone: 'zone1',
+      homePosition: { x: bd.x, y: 0.625, z: bd.z },
+      position: { x: bd.x, y: 0.625, z: bd.z },
+      size: 1.35,
+      colliderIndex,
+      latchedPlateId: null,
+    });
+    counterweightMeshes.set(bd.id, bMesh);
+    scannableMeshes.push({ id: bd.id, obj: bMesh, baseEmissive: 0 });
+  }
+
+  // Zone 1 crumbling travertine shortcut ledges (1.15s collapse after tremble)
+  const addCrumblingLedge = (id: string, zone: ZoneId, x: number, y: number, z: number, w: number, h: number, d: number) => {
+    const colliderIndex = physics.colliders.length;
+    const mat = travertineMat.clone();
+    const mesh = addBox(group, physics, w, h, d, x, y, z, mat, 'sandstone', { climbable: true, tileMeters: 2.0 });
+    crumblingLedges.push({
+      id,
+      zone,
+      position: { x, y, z },
+      size: { x: w, y: h, z: d },
+      colliderIndex,
+      state: 'solid',
+      timer: 0,
+    });
+    crumblingMeshes.set(id, mesh);
+  };
+  addCrumblingLedge('crumble_z1_center', 'zone1', -0.4, -0.22, -16.8, 2.9, 0.44, 2.4);
+  addCrumblingLedge('crumble_z1_far', 'zone1', 0.4, -0.22, -19.8, 2.7, 0.44, 2.3);
+
+  // Recessed Dart Pressure Strips (0.35s click telegraph, crouch/roll under)
+  const addDartTrap = (id: string, zone: ZoneId, x: number, y: number, z: number, dirX: number, dirZ: number, length: number) => {
+    const stripGeo = scaleBoxUVs(new THREE.BoxGeometry(1.1, 0.08, 3.6), 1.1, 0.08, 3.6, 1.5);
+    const stripMat = new THREE.MeshStandardMaterial({ color: 0x6f553b, roughness: 0.78, metalness: 0.28, emissive: 0x8a3a18, emissiveIntensity: 0 });
+    const strip = new THREE.Mesh(stripGeo, stripMat);
+    strip.position.set(x, y + 0.04, z);
+    if (Math.abs(dirZ) > 0.5) strip.rotation.y = Math.PI / 2;
+    group.add(strip);
+    dartTraps.push({ id, zone, position: { x, y, z }, dirX, dirZ, halfWidth: 1.55, length, state: 'armed', timer: 0 });
+    dartMeshes.set(id, strip);
+  };
+  addDartTrap('dart_z1_1', 'zone1', 0, 0, -30.5, 1, 0, 7.2);
+  addDartTrap('dart_z2_1', 'zone2', 0, -2.0, -66.5, 1, 0, 6.2);
+
+  // Zone 1 wind-driven ground dust sheet planes
+  const dustSheetMat = new THREE.MeshBasicMaterial({
+    map: textures.smokeSprite,
+    color: 0xe6c391,
+    transparent: true,
+    opacity: 0.14,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  for (let i = 0; i < 6; i++) {
+    const ds = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 3.2), dustSheetMat);
+    ds.rotation.x = -Math.PI / 2;
+    ds.position.set((i % 2 === 0 ? -1 : 1) * (3 + i * 0.9), 0.12 + (i % 2) * 0.06, -4 - i * 6.8);
+    ds.userData = { baseX: ds.position.x, baseZ: ds.position.z, phase: i * 1.1 };
+    group.add(ds);
+    dustSheets.push(ds);
+  }
+
+  // Tiny scurrying desert lizards/scarabs for living micro-world storytelling
+  const lizardMat = new THREE.MeshStandardMaterial({ color: 0x5c4732, roughness: 0.72 });
+  for (let i = 0; i < 6; i++) {
+    const lg = new THREE.Group();
+    const lBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.032, 0.11, 3, 6), lizardMat);
+    lBody.rotation.x = Math.PI / 2;
+    const lTail = new THREE.Mesh(new THREE.ConeGeometry(0.018, 0.14, 4), lizardMat);
+    lTail.rotation.x = Math.PI / 2;
+    lTail.position.z = 0.12;
+    lg.add(lBody, lTail);
+    const lx = (i % 2 === 0 ? -1 : 1) * (4.5 + (i % 3) * 1.9);
+    const lz = -3.5 - i * 5.8;
+    lg.position.set(lx, 0.04, lz);
+    lg.userData = { cx: lx, cz: lz, radius: 1.4 + (i % 3) * 0.5, angle: i * 1.3, speed: 1.4 + (i % 2) * 0.8 };
+    group.add(lg);
+    lizards.push(lg);
+  }
+
   const addLever = (
     id: string,
     zone: ZoneId,
@@ -1725,7 +1874,7 @@ export function buildWorld(
       foliageGroups.push(buildHangingVine(group, vineMat, Math.cos(a) * 6.3, 17.0, -78 + Math.sin(a) * 6.3, 4.8 + (i % 3) * 1.4, i * 1.4));
     }
   }
-  // Lush reeds flanking Zone 2 cistern water edges
+  // Lush reeds flanking Zone 2 cistern water edges (provide crouch stealth concealment!)
   for (const [rx, rz, rseed] of [
     [-10.2, -64.5, 0.5],
     [-10.4, -71.0, 1.4],
@@ -1737,7 +1886,83 @@ export function buildWorld(
     [10.3, -95.0, 3.7],
   ]) {
     foliageGroups.push(buildCisternReeds(group, vineMat, rx, -3.55, rz, rseed));
+    reedCoverSpots.push({ x: rx, z: rz, radius: 2.3 });
   }
+  // Stealth reed clumps flanking Zone 1 courtyard edges
+  for (const [rx, rz, rseed] of [
+    [-8.8, -26.5, 0.4],
+    [8.8, -29.0, 1.6],
+    [-8.5, -33.2, 2.7],
+    [8.5, -32.2, 3.2],
+  ]) {
+    foliageGroups.push(buildCisternReeds(group, vineMat, rx, -0.05, rz, rseed));
+    reedCoverSpots.push({ x: rx, z: rz, radius: 2.1 });
+  }
+
+  // Zone 2 darkened water-drip streaks beneath cistern overhangs
+  const dripMat = new THREE.MeshBasicMaterial({
+    color: 0x0d1e24,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+  });
+  for (let i = 0; i < 8; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const streak = new THREE.Mesh(new THREE.PlaneGeometry(0.95 + (i % 3) * 0.35, 6.5), dripMat);
+    streak.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2;
+    streak.position.set(side * 18.42, 4.2, -62 - i * 4.5);
+    group.add(streak);
+  }
+
+  // Zone 2 swinging bronze pendulum blades/counterweights
+  const addPendulum = (id: string, px: number, py: number, pz: number, length: number, phase: number, speed: number) => {
+    const pivotG = new THREE.Group();
+    pivotG.position.set(px, py, pz);
+    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, length, 8), verdigrisMat);
+    arm.position.y = -length * 0.5;
+    const blade = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.15, 0.14, 16, 1, false, 0, Math.PI), brassMat);
+    blade.rotation.x = Math.PI / 2;
+    blade.rotation.z = -Math.PI / 2;
+    blade.position.y = -length;
+    blade.castShadow = true;
+    pivotG.add(arm, blade);
+    group.add(pivotG);
+    pendulums.push({ id, zone: 'zone2', pivot: { x: px, y: py, z: pz }, length, phase, speed, maxAngle: 0.72, hitCooldown: 0 });
+    pendulumMeshes.set(id, pivotG);
+  };
+  addPendulum('pend_z2_1', 0, 5.4, -71.5, 6.6, 0.0, 1.9);
+  addPendulum('pend_z2_2', 0, 5.4, -84.5, 6.6, Math.PI * 0.8, 2.05);
+
+  // Zone 2 buoyant wooden raft tied to cistern water level
+  const buoyantRaft = new THREE.Group();
+  for (let i = -2; i <= 2; i++) {
+    const log = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(0.62, 0.28, 3.8), 0.62, 0.28, 3.8, 1.4), timberMat);
+    log.position.set(i * 0.66, 0, 0);
+    log.castShadow = true;
+    log.receiveShadow = true;
+    buoyantRaft.add(log);
+  }
+  const cross1 = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.14, 0.35), leatherMat);
+  cross1.position.set(0, 0.18, -1.2);
+  const cross2 = cross1.clone();
+  cross2.position.z = 1.2;
+  buoyantRaft.add(cross1, cross2);
+  buoyantRaft.position.set(6.5, -2.2, -70.5);
+  group.add(buoyantRaft);
+  const buoyantRaftColliderIndex = physics.colliders.length;
+  physics.colliders.push({
+    minX: 6.5 - 1.7,
+    maxX: 6.5 + 1.7,
+    minY: -2.5,
+    maxY: -2.02,
+    minZ: -70.5 - 1.9,
+    maxZ: -70.5 + 1.9,
+    surface: 'wood',
+    climbable: true,
+  });
+
+  // Crumbling ledge in Zone 2 cistern crossing
+  addCrumblingLedge('crumble_z2_east', 'zone2', 11.4, -2.08, -74.2, 2.6, 0.42, 2.4);
 
   // Soft Fresnel Volumetric Oculus god-ray piercing the cistern
   const oculusRayMat = createGodRayMaterial(0xe3f6f2, 0.24);
@@ -1976,23 +2201,70 @@ export function buildWorld(
   addBox(group, physics, 5, 28, 60, 25, 10, -134, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
   addBox(group, physics, 54, 28, 5, 0, 10, -163, basaltMat, 'basalt', { castShadow: false, tileMeters: 4.8 });
 
-  // Four fluted stone cover pillars with bronze capitals for the Bronze Sentinel encounter
+  // Four fluted stone cover pillars with bronze capitals (destructible by Sentinel shield-ram charge!)
   const pillarCoords = [
     [-9.5, -124],
     [9.5, -124],
     [-9.5, -144],
     [9.5, -144],
   ];
-  for (const [px, pz] of pillarCoords) {
+  for (let pi = 0; pi < pillarCoords.length; pi++) {
+    const [px, pz] = pillarCoords[pi];
     addContactShadow(group, textures.contactShadow, 2.3, px, -2.0, pz, 0.58);
+    const colliderIndex = physics.colliders.length;
     const pMesh = addBox(group, physics, 2.8, 7.2, 2.8, px, 1.6, pz, flutedMat, 'sandstone', { climbable: true, tileMeters: 2.6 });
+    const cap = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(3.45, 0.72, 3.45), 3.45, 0.72, 3.45, 2.2), verdigrisMat);
+    cap.position.set(0, 3.8, 0);
+    pMesh.add(cap);
+    const pBase = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(3.35, 0.65, 3.35), 3.35, 0.65, 3.35, 2.2), travertineMat);
+    pBase.position.set(0, -3.28, 0);
+    pMesh.add(pBase);
     coverPillars.push(pMesh);
-    const cap = new THREE.Mesh(new THREE.BoxGeometry(3.45, 0.72, 3.45), verdigrisMat);
-    cap.position.set(px, 5.4, pz);
-    group.add(cap);
-    const pBase = new THREE.Mesh(new THREE.BoxGeometry(3.35, 0.65, 3.35), travertineMat);
-    pBase.position.set(px, -1.68, pz);
-    group.add(pBase);
+    destructiblePillars.push({
+      id: `pillar_z3_${pi}`,
+      position: { x: px, y: -2.0, z: pz },
+      colliderIndex,
+      broken: false,
+    });
+  }
+
+  // Zone 3 thermal aquifer steam vents (damages/staggers BOTH player & Sentinel/reinforcements!)
+  const ventCoords = [
+    { id: 'vent_z3_nw', x: -13.2, z: -130.5, period: 7.2, offset: 0.0 },
+    { id: 'vent_z3_ne', x: 13.2, z: -130.5, period: 7.2, offset: 2.4 },
+    { id: 'vent_z3_sw', x: -12.5, z: -140.5, period: 7.8, offset: 4.5 },
+    { id: 'vent_z3_se', x: 12.5, z: -140.5, period: 7.8, offset: 1.2 },
+  ];
+  const ventPuffGeo = new THREE.SphereGeometry(0.62, 8, 6);
+  for (const vc of ventCoords) {
+    const grate = new THREE.Mesh(new THREE.CylinderGeometry(1.3, 1.5, 0.14, 12), verdigrisMat);
+    grate.position.set(vc.x, -1.94, vc.z);
+    group.add(grate);
+    const puffs: THREE.Mesh[] = [];
+    for (let k = 0; k < 4; k++) {
+      const pMat = new THREE.MeshBasicMaterial({
+        color: 0xe6f0ef,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const pm = new THREE.Mesh(ventPuffGeo, pMat);
+      pm.position.set(vc.x, -1.5 + k * 0.9, vc.z);
+      pm.userData = { offset: k * 0.25 };
+      group.add(pm);
+      puffs.push(pm);
+    }
+    steamVents.push({
+      id: vc.id,
+      zone: 'zone3',
+      position: { x: vc.x, y: -2.0, z: vc.z },
+      radius: 2.15,
+      cyclePeriod: vc.period,
+      phaseOffset: vc.offset,
+      active: false,
+      hitCooldown: 0,
+    });
+    steamVentMeshes.set(vc.id, puffs);
   }
 
   // Colossal counter-rotating brass celestial rings with degree plates & planetary orbs
@@ -2104,19 +2376,38 @@ export function buildWorld(
   group.add(b3R);
   braziers.push(b3R);
 
+  // Subtle heat-shimmer cards floating above campfires
+  const shimmerMat = new THREE.MeshBasicMaterial({
+    map: textures.smokeSprite,
+    color: 0xffd79c,
+    transparent: true,
+    opacity: 0.08,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  for (const cf of campfireOrigins) {
+    const sh = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 2.4), shimmerMat);
+    sh.position.set(cf.x, cf.y + 1.9, cf.z);
+    sh.userData = { baseY: sh.position.y, phase: cf.x * 1.3 + cf.z };
+    group.add(sh);
+    heatShimmers.push(sh);
+  }
+
   // =========================================================================
-  // COLLECTIBLES: 9 Chronicle Relics & 6 Orrery Shards
+  // COLLECTIBLES: 9 Chronicle Relics & 6 Orrery Shards (SHARED materials!)
   // =========================================================================
+  const sharedCollectibles = createSharedCollectibleAssets(textures.sparkSprite);
   for (let i = 0; i < CHRONICLE_RELICS.length; i++) {
     const r = CHRONICLE_RELICS[i];
-    const rm = buildRelicMesh(brassMat, i, textures.sparkSprite);
+    const rm = buildRelicMesh(brassMat, i, sharedCollectibles);
     rm.position.set(r.position.x, r.position.y, r.position.z);
     group.add(rm);
     relicMeshes.set(r.id, rm);
     scannableMeshes.push({ id: r.id, obj: rm, baseEmissive: 0.75 });
   }
   for (const s of ORRERY_SHARDS) {
-    const sm = buildShardMesh(isSoftwareGl, textures.sparkSprite);
+    const sm = buildShardMesh(sharedCollectibles);
     sm.position.set(s.position.x, s.position.y, s.position.z);
     group.add(sm);
     shardMeshes.set(s.id, sm);
@@ -2147,12 +2438,32 @@ export function buildWorld(
   // Build spatial hash grid once all static world colliders are registered
   physics.rebuildSpatialGrid();
 
+  // Deduplicated disposal prevents double-disposing shared collectible/world materials & geometries
   const dispose = () => {
+    const disposedGeos = new Set<THREE.BufferGeometry>();
+    const disposedMats = new Set<THREE.Material>();
     group.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Points) {
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-        else obj.material.dispose();
+        if (!disposedGeos.has(obj.geometry)) {
+          disposedGeos.add(obj.geometry);
+          obj.geometry.dispose();
+        }
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => {
+            if (!disposedMats.has(m)) {
+              disposedMats.add(m);
+              m.dispose();
+            }
+          });
+        } else if (!disposedMats.has(obj.material)) {
+          disposedMats.add(obj.material);
+          obj.material.dispose();
+        }
+      } else if (obj instanceof THREE.Sprite) {
+        if (!disposedMats.has(obj.material)) {
+          disposedMats.add(obj.material);
+          obj.material.dispose();
+        }
       }
     });
   };
@@ -2192,6 +2503,23 @@ export function buildWorld(
     crownAltar,
     crownBeam,
     coverPillars,
+    destructiblePillars,
+    crumblingLedges,
+    crumblingMeshes,
+    pendulums,
+    pendulumMeshes,
+    dartTraps,
+    dartMeshes,
+    steamVents,
+    steamVentMeshes,
+    counterweightBlocks,
+    counterweightMeshes,
+    buoyantRaft,
+    buoyantRaftColliderIndex,
+    reedCoverSpots,
+    dustSheets,
+    heatShimmers,
+    lizards,
     sunBeamCore,
     scannableMeshes,
     dispose,

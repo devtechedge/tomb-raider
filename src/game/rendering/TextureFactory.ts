@@ -727,6 +727,13 @@ export function createProceduralTextureSet(
   const smokeSprite = buildSoftSprite('rgba(165,152,138,0.42)', 'rgba(130,118,104,0.16)');
 
   const dispose = () => {
+    const seen = new Set<THREE.Texture>();
+    const safeDispose = (t: THREE.Texture) => {
+      if (!seen.has(t)) {
+        seen.add(t);
+        t.dispose();
+      }
+    };
     const sets = [
       basalt,
       sandstone,
@@ -736,6 +743,7 @@ export function createProceduralTextureSet(
       verdigrisBronze,
       polishedBrass,
       timber,
+      fabric,
       ripstop,
       twill,
       ribbedCotton,
@@ -743,15 +751,15 @@ export function createProceduralTextureSet(
       leather,
     ];
     for (const s of sets) {
-      s.map.dispose();
-      s.normalMap.dispose();
-      s.roughnessMap.dispose();
+      safeDispose(s.map);
+      safeDispose(s.normalMap);
+      safeDispose(s.roughnessMap);
     }
-    inscriptions.dispose();
-    waterNormal.dispose();
-    contactShadow.dispose();
-    sparkSprite.dispose();
-    smokeSprite.dispose();
+    safeDispose(inscriptions);
+    safeDispose(waterNormal);
+    safeDispose(contactShadow);
+    safeDispose(sparkSprite);
+    safeDispose(smokeSprite);
   };
 
   return {

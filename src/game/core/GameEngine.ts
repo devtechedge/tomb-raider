@@ -21,6 +21,7 @@ import type {
   InteractionPrompt,
   RunStats,
   SaveData,
+  StealthState,
   UpgradeId,
   WeaponId,
   WeakpointScreenMarker,
@@ -29,6 +30,7 @@ import type {
 import { CameraRig } from './CameraRig';
 import { PhysicsWorld } from './Physics';
 import {
+  BANDAGE_HEAL_AMOUNT,
   calculateMasteryMedal,
   canAffordUpgrade,
   CHRONICLE_RELICS,
@@ -37,10 +39,12 @@ import {
   getCombatMultipliers,
   getUpgradeCost,
   getZoneFromZ,
+  isSteamVentActive,
   medalRank,
   ORRERY_SHARDS,
   TOTAL_RELICS,
   TOTAL_SHARDS,
+  WIND_DIR,
   ZONE_METADATA,
 } from './rules';
 
@@ -50,6 +54,7 @@ export interface ProjectionFrame {
   campfireBearing: number | null;
   prompt: { sx: number; sy: number; visible: boolean } | null;
   weakpoints: WeakpointScreenMarker[];
+  weakpointCount: number;
 }
 
 // Zero-GC scratch objects outside render loop
@@ -223,12 +228,57 @@ export class GameEngine {
   }[] = [];
   private shellCursor = 0;
 
-  // 60 FPS RAF projection callback (bypasses 13 Hz React HUD throttle)
+  // 60 FPS RAF projection callback (bypasses 13 Hz React HUD throttle) — zero-alloc pool
   private onProjectionFrame: ((frame: ProjectionFrame) => void) | null = null;
   private promptWorldPos: THREE.Vector3 | null = new THREE.Vector3();
   private hasPromptWorldPos = false;
   private virtualSprint = false;
   private particleCursor = 0;
+  private readonly weakpointPool: WeakpointScreenMarker[] = Array.from({ length: 12 }, () => ({
+    id: '',
+    x: 0,
+    y: 0,
+    visible: false,
+    critical: false,
+  }));
+  private campfireBearingAccum = 1;
+  private cachedCampfireBearing: number | null = null;
+
+  // Temporary wet boot footprint decals (~6s after leaving Zone 2 cistern)
+  private readonly footprintCount = 24;
+  private readonly footprintMesh: THREE.InstancedMesh;
+  private readonly footprints: {
+    active: boolean;
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    side: number;
+    life: number;
+    maxLife: number;
+  }[] = [];
+  private footprintCursor = 0;
+  private footprintSide = 1;
+
+  // Active boss shockwaves & ceiling debris telegraphs
+  private readonly shockwaveGeo = new THREE.TorusGeometry(1, 0.14, 8, 36);
+  private readonly debrisRingGeo = new THREE.RingGeometry(0.45, 2.35, 24);
+  private readonly shockwaves: {
+    mesh: THREE.Mesh;
+    pos: THREE.Vector3;
+    radius: number;
+    maxRadius: number;
+    damage: number;
+    hitPlayer: boolean;
+  }[] = [];
+  private readonly fallingDebris: {
+    mesh: THREE.Mesh;
+    zone: ZoneId;
+    x: number;
+    z: number;
+    timer: number;
+    maxTimer: number;
+  }[] = [];
 
   // Dropped ammo pickups
   private readonly ammoPickups: AmmoPickup[] = [];
@@ -288,6 +338,14 @@ export class GameEngine {
   private damageFlash = 0;
   private damageTaken = 0;
   private enemiesDefeated = 0;
+  private silentTakedowns = 0;
+  private trapKills = 0;
+  private pillarStaggers = 0;
+  private arrowsRecovered = 0;
+  private wetBootsTimer = 0;
+  private wasInWater = false;
+  private inCover = false;
+  private stealthState: StealthState = 'clear';
   private elapsedSec = 0;
   private zoneSplits: { zone1: number | null; zone2: number | null; zone3: number | null } = {
     zone1: null,
@@ -525,6 +583,27 @@ export class GameEngine {
     this.shellMesh.instanceMatrix.needsUpdate = true;
     if (this.shellMesh.instanceColor) this.shellMesh.instanceColor.needsUpdate = true;
 
+    // Pooled wet boot footprint decals + shared boss hazard geometries
+    this.shockwaveGeo.rotateX(Math.PI / 2);
+    this.debrisRingGeo.rotateX(-Math.PI / 2);
+    const fpGeo = new THREE.PlaneGeometry(0.14, 0.28);
+    fpGeo.rotateX(-Math.PI / 2);
+    const fpMat = new THREE.MeshBasicMaterial({
+      color: 0x241d17,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    });
+    this.footprintMesh = new THREE.InstancedMesh(fpGeo, fpMat, this.footprintCount);
+    this.footprintMesh.frustumCulled = false;
+    this.scene.add(this.footprintMesh);
+    for (let i = 0; i < this.footprintCount; i++) {
+      this.footprints.push({ active: false, x: 0, y: -100, z: 0, yaw: 0, side: 1, life: 0, maxLife: 6 });
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.footprintMesh.setMatrixAt(i, _dummyMat);
+    }
+    this.footprintMesh.instanceMatrix.needsUpdate = true;
+
     // Continuous rising campfire & brazier smoke plumes
     const smokeOrigins = this.world.smokeOrigins.length
       ? this.world.smokeOrigins
@@ -659,15 +738,16 @@ export class GameEngine {
   private wireSystemCallbacks(): void {
     this.traversal.onFootstep = (surface, intensity) => {
       this.sound.playFootstep(surface, intensity);
+      const p = this.traversal.position;
       if (surface === 'water') {
-        this.spawnBurst(
-          this.traversal.position.x,
-          this.traversal.position.y + 0.15,
-          this.traversal.position.z,
-          5,
-          3.2,
-          0xa6e8eb
-        );
+        this.spawnBurst(p.x, p.y + 0.15, p.z, 5, 3.2, 0xa6e8eb);
+      } else if (this.traversal.state === 'sprint') {
+        // Subtle sand/pebble kick burst behind heels when sprinting
+        this.spawnBurst(p.x, p.y + 0.08, p.z, 3, 2.2, surface === 'basalt' ? 0x6f675f : 0xcab084);
+        this.enemies.notifySound(p.x, p.z, 11.5, this.zone);
+      }
+      if (this.wetBootsTimer > 0 && !this.traversal.inWater && this.traversal.grounded) {
+        this.spawnWetFootprint(p.x, p.y + 0.025, p.z, this.traversal.yaw);
       }
     };
     this.traversal.onLand = (impactSpeed, surface) => {
@@ -681,6 +761,9 @@ export class GameEngine {
         3.8,
         0xc8ae84
       );
+      if (impactSpeed > 6.5) {
+        this.enemies.notifySound(this.traversal.position.x, this.traversal.position.z, 12.0, this.zone);
+      }
     };
     this.traversal.onJump = (fromWater) => {
       if (fromWater) this.sound.playWaterSplash(0.75);
@@ -727,6 +810,11 @@ export class GameEngine {
     this.combat.onReloadComplete = () => this.sound.playReloadClick();
     this.combat.onEmptyClick = () => this.sound.playEmptyClick();
     this.combat.onWeaponSwap = () => this.sound.playWeaponSwap();
+    this.combat.onBandageComplete = () => {
+      this.hp = Math.min(this.maxHp, this.hp + BANDAGE_HEAL_AMOUNT);
+      this.sound.playChime(587.33);
+      this.showToast(`Bandage applied · +${BANDAGE_HEAL_AMOUNT} HP`, 'gold');
+    };
 
     this.puzzle.onMechanismTrigger = (text, tone) => this.showToast(text, tone);
     this.puzzle.onPlayStone = () => {
@@ -734,9 +822,16 @@ export class GameEngine {
       this.cameraRig.addShake(0.28);
     };
     this.puzzle.onPlayChime = (pitch) => this.sound.playChime(pitch);
+    this.puzzle.onRingAlignmentPulse = () => {
+      this.enemies.pulseRingStun(this.zone);
+      this.cameraRig.addShake(0.35);
+      this.spawnBurst(0, 2.5, -138, 22, 8.0, 0xffd27a);
+      this.sound.playChime(783.99);
+    };
 
     this.enemies.onPlayerHit = (dmg, srcPos) => {
       if (this.mode !== 'playing' || this.hp <= 0) return;
+      this.combat.cancelBandage();
       this.hp = Math.max(0, this.hp - dmg);
       this.damageTaken += dmg;
       this.damageFlash = 0.72;
@@ -754,8 +849,10 @@ export class GameEngine {
       const boss = this.enemies.enemies.find((e) => e.kind === 'sentinel');
       this.sound.playBossTelegraph(boss?.position);
     };
-    this.enemies.onEnemyDefeated = (enemy) => {
+    this.enemies.onEnemyDefeated = (enemy, source) => {
       this.enemiesDefeated++;
+      if (source === 'stealth') this.silentTakedowns++;
+      else if (source === 'trap') this.trapKills++;
       const mult = getCombatMultipliers(
         this.save.settings.combatDifficulty,
         this.save.settings.ngPlus.glassCannon
@@ -765,7 +862,56 @@ export class GameEngine {
       if (enemy.kind === 'sentinel') {
         this.sound.playChime(523.25);
         this.showToast('The Bronze Sentinel falls — claim the Crown of Vespera!', 'gold');
+      } else if (source === 'stealth') {
+        this.showToast('Silent Takedown · +Focus', 'gold');
+      } else if (source === 'trap') {
+        this.showToast('Thermal Trap Kill!', 'gold');
       }
+    };
+    this.enemies.onPillarShatter = (pillarIndex, pos) => {
+      const pm = this.world.coverPillars[pillarIndex];
+      if (pm) pm.visible = false;
+      const dp = this.world.destructiblePillars[pillarIndex];
+      if (dp) {
+        dp.broken = true;
+        const col = this.physics.colliders[dp.colliderIndex];
+        if (col) {
+          col.minY = -999;
+          col.maxY = -998;
+          this.physics.markDirty();
+        }
+      }
+      this.pillarStaggers++;
+      this.cameraRig.addShake(0.55);
+      this.sound.playMechanismStone();
+      this.spawnBurst(pos.x, pos.y + 2.0, pos.z, 24, 7.5, 0xb89c78);
+      this.showToast('Pillar shattered — Sentinel exposed!', 'gold');
+    };
+    this.enemies.onShockwave = (pos, maxRadius, damage) => {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xff8a3c,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.shockwaveGeo, mat);
+      mesh.position.set(pos.x, pos.y + 0.16, pos.z);
+      mesh.scale.set(0.5, 0.5, 1);
+      this.scene.add(mesh);
+      this.shockwaves.push({ mesh, pos: pos.clone(), radius: 0.8, maxRadius, damage, hitPlayer: false });
+      this.cameraRig.addShake(0.32);
+    };
+    this.enemies.onCeilingDebris = (zone, x, z) => {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xd93829,
+        transparent: true,
+        opacity: 0.45,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.debrisRingGeo, mat);
+      mesh.position.set(x, -1.92, z);
+      this.scene.add(mesh);
+      this.fallingDebris.push({ mesh, zone, x, z, timer: 1.15, maxTimer: 1.15 });
     };
     this.enemies.onSpawnAmmoPickup = (pos, weapon, amount) => {
       const mat =
@@ -806,6 +952,25 @@ export class GameEngine {
     this.ammoPickups.length = 0;
   }
 
+  private clearHazards(): void {
+    for (const sw of this.shockwaves) {
+      this.scene.remove(sw.mesh);
+      (sw.mesh.material as THREE.Material).dispose();
+    }
+    this.shockwaves.length = 0;
+    for (const db of this.fallingDebris) {
+      this.scene.remove(db.mesh);
+      (db.mesh.material as THREE.Material).dispose();
+    }
+    this.fallingDebris.length = 0;
+    for (const fp of this.footprints) fp.active = false;
+    for (let i = 0; i < this.footprintCount; i++) {
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.footprintMesh.setMatrixAt(i, _dummyMat);
+    }
+    this.footprintMesh.instanceMatrix.needsUpdate = true;
+  }
+
   private resetRunState(): void {
     this.zone = 'zone1';
     this.hp = this.maxHp;
@@ -813,6 +978,14 @@ export class GameEngine {
     this.damageFlash = 0;
     this.damageTaken = 0;
     this.enemiesDefeated = 0;
+    this.silentTakedowns = 0;
+    this.trapKills = 0;
+    this.pillarStaggers = 0;
+    this.arrowsRecovered = 0;
+    this.wetBootsTimer = 0;
+    this.wasInWater = false;
+    this.inCover = false;
+    this.stealthState = 'clear';
     this.elapsedSec = 0;
     this.zoneSplits = { zone1: null, zone2: null, zone3: null };
     this.runStats = null;
@@ -822,6 +995,7 @@ export class GameEngine {
     this.bossDorsalActive = false;
 
     this.clearAmmoPickups();
+    this.clearHazards();
     this.traversal.reset();
     this.cameraRig.resetBehindPlayer(0);
     this.puzzle.reset(this.world, this.physics);
@@ -1012,6 +1186,30 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public triggerBandage(): void {
+    if (this.mode !== 'playing') return;
+    if (this.combat.startBandage(this.hp, this.maxHp)) {
+      this.sound.playReloadClick();
+      this.showToast('Wrapping field bandage...', 'neutral');
+      this.emitHud();
+    } else if (this.combat.bandages <= 0) {
+      this.showToast('No field bandages left', 'warning');
+    }
+  }
+
+  public triggerDistraction(): void {
+    if (this.mode !== 'playing') return;
+    if (!this.combat.triggerDistraction()) return;
+    this.cameraRig.getAimForward(_aimDir);
+    const tx = this.traversal.position.x + _aimDir.x * 11;
+    const tz = this.traversal.position.z + _aimDir.z * 11;
+    this.spawnBurst(tx, this.traversal.position.y + 0.15, tz, 9, 3.6, 0xd4c29a);
+    this.sound.playFootstep('sandstone', 0.9);
+    this.enemies.notifySound(tx, tz, 16, this.zone);
+    this.showToast('Pebble tossed — guards alerted', 'neutral');
+    this.emitHud();
+  }
+
   public setProjectionCallback(cb: ((frame: ProjectionFrame) => void) | null): void {
     this.onProjectionFrame = cb;
   }
@@ -1092,6 +1290,7 @@ export class GameEngine {
     this.character.triggerMuzzleFlash(shot.weapon, shot.barrelIndex);
     if (shot.weapon === 'pistols' || shot.weapon === 'scattergun') {
       this.ejectShellCasing(shot.weapon, shot.barrelIndex);
+      this.enemies.notifySound(this.traversal.position.x, this.traversal.position.z, 24, this.zone);
     }
     this.sound.playWeaponFire(shot.weapon, this.combat.focusActive);
     this.cameraRig.addRecoil(
@@ -1195,7 +1394,9 @@ export class GameEngine {
         const killed = this.enemies.applyDamage(
           bestEnemy,
           dmg,
-          shot.stagger * (isCrit ? 1.5 : 1)
+          shot.stagger * (isCrit ? 1.5 : 1),
+          'combat',
+          shot.weapon === 'bow'
         );
         if (killed) killedAny = true;
         if (isCrit) {
@@ -1290,6 +1491,10 @@ export class GameEngine {
       combatDifficulty: this.save.settings.combatDifficulty,
       puzzleDifficulty: this.save.settings.puzzleDifficulty,
       zoneSplits: { ...this.zoneSplits },
+      silentTakedowns: this.silentTakedowns,
+      trapKills: this.trapKills,
+      pillarStaggers: this.pillarStaggers,
+      arrowsRecovered: this.arrowsRecovered,
     };
 
     this.setMode('gameover');
@@ -1305,6 +1510,7 @@ export class GameEngine {
       pk.mesh.position.y = pk.position.y + Math.sin(this.totalTime * 3.5 + i) * 0.08;
       if (Math.hypot(p.x - pk.position.x, p.z - pk.position.z) < 1.8) {
         this.combat.addAmmoPickup(pk.weapon, pk.amount);
+        if (pk.weapon === 'bow') this.arrowsRecovered += pk.amount;
         this.scene.remove(pk.mesh);
         this.ammoPickups.splice(i, 1);
         this.sound.playReloadClick();
@@ -1479,11 +1685,84 @@ export class GameEngine {
       }
     }
 
-    // 5. Check Bronze Sentinel dorsal grapple anchor (strictly within 14m when exposed/recovering)
+    // 4b. Check Silent / Aerial Takedown targets
+    const td = this.enemies.findTakedownTarget(p, this.keys.has('KeyC'), !this.traversal.grounded);
+    if (td) {
+      const sc = projectToScreen(
+        td.enemy.position.x,
+        td.enemy.position.y + td.enemy.height * 0.82,
+        td.enemy.position.z
+      );
+      this.prompt = {
+        key: 'E',
+        label: td.aerial ? 'Aerial Takedown' : 'Silent Takedown',
+        sublabel: 'Stealth',
+        screenX: sc.sx,
+        screenY: sc.sy,
+        visible: sc.visible,
+      };
+      this.currentInteractAction = () => {
+        if (this.enemies.executeTakedown(td.enemy)) {
+          this.cameraRig.addShake(0.24);
+          this.spawnBurst(td.enemy.position.x, td.enemy.position.y + 1.1, td.enemy.position.z, 12, 4.5, 0xffd27a);
+        }
+      };
+      return;
+    }
+
+    // 4c. Check movable Zone 1 counterweight blocks
+    for (const blk of this.world.counterweightBlocks) {
+      if (blk.latchedPlateId || blk.zone !== this.zone) continue;
+      const d = Math.hypot(p.x - blk.position.x, p.z - blk.position.z);
+      if (d < 2.85 && Math.abs(p.y - (blk.position.y - 0.625)) < 1.5) {
+        const sc = projectToScreen(blk.position.x, blk.position.y + 1.1, blk.position.z);
+        this.prompt = {
+          key: 'E',
+          label: 'Push Counterweight',
+          sublabel: 'Slide onto plate',
+          screenX: sc.sx,
+          screenY: sc.sy,
+          visible: sc.visible,
+        };
+        this.currentInteractAction = () => {
+          const dx = blk.position.x - p.x;
+          const dz = blk.position.z - p.z;
+          const len = Math.hypot(dx, dz) || 1;
+          this.puzzle.nudgeCounterweightBlock(
+            this.world,
+            this.physics,
+            blk.id,
+            dx / len,
+            dz / len
+          );
+        };
+        return;
+      }
+    }
+
+    // 5. Check Bronze Sentinel dorsal grapple anchor or Core Overdrive Finisher
     if (this.zone === 'zone3') {
       const dorsal = this.enemies.getBossDorsalAnchor();
       if (dorsal && dorsal.grappleable) {
         const dist = dorsal.position.distanceTo(p);
+        if (dorsal.finisherReady && dist <= 16.0) {
+          const sc = projectToScreen(dorsal.position.x, dorsal.position.y, dorsal.position.z);
+          this.prompt = {
+            key: 'E',
+            label: 'Core Overdrive Takedown',
+            sublabel: 'Finish Sentinel',
+            screenX: sc.sx,
+            screenY: sc.sy,
+            visible: sc.visible,
+          };
+          this.currentInteractAction = () => {
+            if (this.enemies.executeBossFinisher()) {
+              this.cameraRig.addShake(0.75);
+              this.spawnBurst(0, 2.5, -138, 30, 9.5, 0xffd27a);
+            }
+          };
+          return;
+        }
         if (dist <= 14.0 && dist >= 2.2) {
           const sc = projectToScreen(dorsal.position.x, dorsal.position.y, dorsal.position.z);
           this.prompt = {
@@ -1720,6 +1999,30 @@ export class GameEngine {
     }
     this.world.dustPoints.position.y = Math.sin(this.totalTime * 0.35) * 0.4;
 
+    // Micro-world life: wind-driven ground dust sheets, campfire heat shimmer, scurrying desert lizards
+    for (let i = 0; i < this.world.dustSheets.length; i++) {
+      const ds = this.world.dustSheets[i];
+      const ud = ds.userData as { baseX: number; baseZ: number; phase: number };
+      const drift = ((this.totalTime * 0.9 + ud.phase) % 6.0) - 3.0;
+      ds.position.x = ud.baseX + drift * WIND_DIR.x;
+      ds.position.z = ud.baseZ + drift * WIND_DIR.z;
+    }
+    for (let i = 0; i < this.world.heatShimmers.length; i++) {
+      const sh = this.world.heatShimmers[i];
+      sh.scale.x = 0.92 + Math.sin(this.totalTime * 9.5 + i * 2.1) * 0.14;
+      sh.scale.y = 0.95 + Math.cos(this.totalTime * 7.8 + i) * 0.12;
+      sh.rotation.y = this.cameraRig.yaw;
+    }
+    for (let i = 0; i < this.world.lizards.length; i++) {
+      const lg = this.world.lizards[i];
+      const ud = lg.userData as { cx: number; cz: number; radius: number; angle: number; speed: number };
+      ud.angle += dt * ud.speed;
+      const nx = ud.cx + Math.cos(ud.angle) * ud.radius;
+      const nz = ud.cz + Math.sin(ud.angle) * ud.radius;
+      lg.position.set(nx, 0.04, nz);
+      lg.rotation.y = -ud.angle;
+    }
+
     for (let i = 0; i < this.world.flameMeshes.length; i++) {
       const fm = this.world.flameMeshes[i];
       const ud = fm.userData as {
@@ -1919,6 +2222,230 @@ export class GameEngine {
     }
   }
 
+  private spawnWetFootprint(x: number, y: number, z: number, yaw: number): void {
+    const fp = this.footprints[this.footprintCursor];
+    this.footprintCursor = (this.footprintCursor + 1) % this.footprintCount;
+    this.footprintSide *= -1;
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+    fp.active = true;
+    fp.x = x + rightX * 0.13 * this.footprintSide;
+    fp.y = y;
+    fp.z = z + rightZ * 0.13 * this.footprintSide;
+    fp.yaw = yaw;
+    fp.side = this.footprintSide;
+    fp.life = 6.0;
+    fp.maxLife = 6.0;
+  }
+
+  private updateFootprints(dt: number): void {
+    if (this.traversal.inWater) {
+      this.wasInWater = true;
+      this.wetBootsTimer = 6.0;
+    } else if (this.wasInWater) {
+      this.wasInWater = false;
+      this.wetBootsTimer = 6.0;
+    } else if (this.wetBootsTimer > 0) {
+      this.wetBootsTimer = Math.max(0, this.wetBootsTimer - dt);
+    }
+
+    let anyChange = false;
+    for (let i = 0; i < this.footprintCount; i++) {
+      const fp = this.footprints[i];
+      if (!fp.active) continue;
+      anyChange = true;
+      fp.life -= dt;
+      if (fp.life <= 0) {
+        fp.active = false;
+        _dummyMat.makeTranslation(0, -100, 0);
+        this.footprintMesh.setMatrixAt(i, _dummyMat);
+        continue;
+      }
+      const fade = Math.min(1, fp.life / 2.2);
+      _dummyPos.set(fp.x, fp.y, fp.z);
+      _shellEuler.set(0, fp.yaw, 0);
+      _dummyQuat.setFromEuler(_shellEuler);
+      _dummyScale.set(fade, 1, fade);
+      _dummyMat.compose(_dummyPos, _dummyQuat, _dummyScale);
+      this.footprintMesh.setMatrixAt(i, _dummyMat);
+    }
+    if (anyChange) {
+      this.footprintMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  private updateTrapsAndHazards(dt: number): void {
+    const p = this.traversal.position;
+    const isCrouching = this.keys.has('KeyC');
+    const hurtPlayer = (dmg: number, sx: number, sy: number, sz: number) => {
+      if (this.traversal.invulnTimer > 0 || this.mode !== 'playing') return;
+      this.enemies.onPlayerHit?.(dmg, new THREE.Vector3(sx, sy, sz));
+    };
+
+    // 1. Crumbling travertine ledges (1.15s tremble then collapse)
+    for (const l of this.world.crumblingLedges) {
+      if (l.state === 'fallen') continue;
+      const mesh = this.world.crumblingMeshes.get(l.id);
+      if (l.state === 'solid') {
+        if (
+          this.traversal.grounded &&
+          Math.abs(p.x - l.position.x) < l.size.x * 0.55 &&
+          Math.abs(p.z - l.position.z) < l.size.z * 0.55 &&
+          Math.abs(p.y - (l.position.y + l.size.y * 0.5)) < 0.35
+        ) {
+          l.state = 'shaking';
+          l.timer = 1.15;
+          this.sound.playMechanismStone();
+        }
+      } else if (l.state === 'shaking') {
+        l.timer -= dt;
+        if (mesh) {
+          mesh.position.x = l.position.x + Math.sin(this.totalTime * 48) * 0.06;
+          mesh.position.y = l.position.y - (1.15 - l.timer) * 0.08;
+        }
+        if (l.timer <= 0) {
+          l.state = 'fallen';
+          if (mesh) mesh.visible = false;
+          const col = this.physics.colliders[l.colliderIndex];
+          if (col) {
+            col.minY = -999;
+            col.maxY = -998;
+            this.physics.markDirty();
+          }
+          this.spawnBurst(l.position.x, l.position.y, l.position.z, 12, 5.0, 0xbfa27a);
+        }
+      }
+    }
+
+    // 2. Swinging bronze pendulums in Zone 2
+    for (const pd of this.world.pendulums) {
+      pd.hitCooldown = Math.max(0, pd.hitCooldown - dt);
+      const angle = Math.sin(this.totalTime * pd.speed + pd.phase) * pd.maxAngle;
+      const pm = this.world.pendulumMeshes.get(pd.id);
+      if (pm) pm.rotation.z = angle;
+      if (this.zone === pd.zone && pd.hitCooldown <= 0) {
+        const bx = pd.pivot.x + Math.sin(angle) * pd.length;
+        const by = pd.pivot.y - Math.cos(angle) * pd.length;
+        const bz = pd.pivot.z;
+        if (Math.hypot(p.x - bx, p.z - bz) < 1.3 && Math.abs(p.y + 0.85 - by) < 1.45) {
+          pd.hitCooldown = 1.1;
+          hurtPlayer(22, bx, by, bz);
+        }
+      }
+    }
+
+    // 3. Recessed dart pressure strips (0.35s telegraph, crouch/dodge clears low darts)
+    for (const dtDef of this.world.dartTraps) {
+      const dm = this.world.dartMeshes.get(dtDef.id);
+      const mat = dm?.material as THREE.MeshStandardMaterial | undefined;
+      if (dtDef.state === 'armed') {
+        if (
+          this.zone === dtDef.zone &&
+          Math.abs(p.x - dtDef.position.x) < dtDef.halfWidth &&
+          Math.abs(p.z - dtDef.position.z) < dtDef.halfWidth &&
+          Math.abs(p.y - dtDef.position.y) < 0.7
+        ) {
+          dtDef.state = 'telegraph';
+          dtDef.timer = 0.35;
+          if (mat) mat.emissiveIntensity = 1.2;
+          this.sound.playEmptyClick();
+        }
+      } else if (dtDef.state === 'telegraph') {
+        dtDef.timer -= dt;
+        if (dtDef.timer <= 0) {
+          dtDef.state = 'firing';
+          dtDef.timer = 0.25;
+          if (mat) mat.emissiveIntensity = 2.0;
+          this.spawnBurst(dtDef.position.x - dtDef.dirX * 3, dtDef.position.y + 1.15, dtDef.position.z, 6, 6.5, 0xffc05e);
+          // Standing player gets clipped; crouching or rolling ducks cleanly beneath dart line
+          if (!isCrouching && this.traversal.state !== 'dodge' && Math.abs(p.z - dtDef.position.z) < 1.1 && Math.abs(p.x - dtDef.position.x) < dtDef.length * 0.5) {
+            hurtPlayer(16, dtDef.position.x - dtDef.dirX * 4, dtDef.position.y + 1.15, dtDef.position.z);
+          }
+        }
+      } else if (dtDef.state === 'firing') {
+        dtDef.timer -= dt;
+        if (dtDef.timer <= 0) {
+          dtDef.state = 'cooldown';
+          dtDef.timer = 2.2;
+          if (mat) mat.emissiveIntensity = 0;
+        }
+      } else if (dtDef.state === 'cooldown') {
+        dtDef.timer -= dt;
+        if (dtDef.timer <= 0) dtDef.state = 'armed';
+      }
+    }
+
+    // 4. Thermal aquifer steam vents (damages player AND enemies!)
+    for (const v of this.world.steamVents) {
+      v.hitCooldown = Math.max(0, v.hitCooldown - dt);
+      v.active = isSteamVentActive(this.totalTime, v.cyclePeriod, v.phaseOffset);
+      const puffs = this.world.steamVentMeshes.get(v.id);
+      if (puffs) {
+        for (let k = 0; k < puffs.length; k++) {
+          const pm = puffs[k];
+          const off = (pm.userData.offset as number) ?? 0;
+          const phase = (this.totalTime * 1.6 + off) % 1;
+          pm.position.y = v.position.y + 0.35 + phase * (v.active ? 4.4 : 1.0);
+          const sc = v.active ? 0.8 + phase * 1.4 : 0.45;
+          pm.scale.setScalar(sc);
+          (pm.material as THREE.MeshBasicMaterial).opacity = v.active ? (1 - phase) * 0.58 : (1 - phase) * 0.14;
+        }
+      }
+      if (v.active && v.hitCooldown <= 0 && this.zone === v.zone) {
+        if (Math.hypot(p.x - v.position.x, p.z - v.position.z) < v.radius && p.y < v.position.y + 3.2) {
+          v.hitCooldown = 0.75;
+          hurtPlayer(12, v.position.x, v.position.y, v.position.z);
+        }
+        for (const e of this.enemies.enemies) {
+          if (e.state === 'dead' || e.zone !== v.zone) continue;
+          if (Math.hypot(e.position.x - v.position.x, e.position.z - v.position.z) < v.radius + e.radius) {
+            this.enemies.applyDamage(e, 26, 20, 'trap', false);
+            v.hitCooldown = 0.75;
+          }
+        }
+      }
+    }
+
+    // 5. Boss expanding jumpable shockwaves
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.radius += dt * 11.5;
+      sw.mesh.scale.set(sw.radius, sw.radius, 1);
+      const t = sw.radius / sw.maxRadius;
+      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.85 * (1 - t));
+      const d = Math.hypot(p.x - sw.pos.x, p.z - sw.pos.z);
+      if (!sw.hitPlayer && Math.abs(d - sw.radius) < 0.75 && p.y <= -1.35) {
+        sw.hitPlayer = true;
+        hurtPlayer(sw.damage, sw.pos.x, sw.pos.y, sw.pos.z);
+      }
+      if (sw.radius >= sw.maxRadius) {
+        this.scene.remove(sw.mesh);
+        (sw.mesh.material as THREE.Material).dispose();
+        this.shockwaves.splice(i, 1);
+      }
+    }
+
+    // 6. Boss Phase 3 falling ceiling masonry debris telegraphs
+    for (let i = this.fallingDebris.length - 1; i >= 0; i--) {
+      const db = this.fallingDebris[i];
+      db.timer -= dt;
+      const frac = 1 - Math.max(0, db.timer / db.maxTimer);
+      db.mesh.scale.setScalar(0.35 + frac * 0.65);
+      (db.mesh.material as THREE.MeshBasicMaterial).opacity = 0.25 + frac * 0.6;
+      if (db.timer <= 0) {
+        this.spawnBurst(db.x, -1.6, db.z, 18, 6.2, 0xc49c6e);
+        this.cameraRig.addShake(0.35);
+        this.sound.playMechanismStone();
+        if (this.zone === db.zone && Math.hypot(p.x - db.x, p.z - db.z) < 2.4) {
+          hurtPlayer(20, db.x, -1.5, db.z);
+        }
+        this.scene.remove(db.mesh);
+        (db.mesh.material as THREE.Material).dispose();
+        this.fallingDebris.splice(i, 1);
+      }
+    }
+  }
+
   private emitProjectionFrame(): void {
     if (!this.onProjectionFrame || this.mode !== 'playing') return;
 
@@ -1932,20 +2459,20 @@ export class GameEngine {
           : { sx: 0.5, sy: 0.5, visible: false };
     }
 
-    const weakpoints: WeakpointScreenMarker[] = [];
+    let weakpointCount = 0;
     if (this.combat.focusActive || this.mouseDownRight) {
       for (const e of this.enemies.enemies) {
+        if (weakpointCount >= this.weakpointPool.length) break;
         if (e.state === 'dead' || e.zone !== this.zone) continue;
         e.weakpointMesh.getWorldPosition(_wpPos);
         _proj.copy(_wpPos).project(this.camera);
         if (_proj.z >= -1 && _proj.z <= 1) {
-          weakpoints.push({
-            id: e.id,
-            x: (_proj.x + 1) * 0.5,
-            y: (1 - _proj.y) * 0.5,
-            visible: true,
-            critical: e.kind === 'sentinel' ? e.exposedVents || e.state === 'stagger' : true,
-          });
+          const slot = this.weakpointPool[weakpointCount++];
+          slot.id = e.id;
+          slot.x = (_proj.x + 1) * 0.5;
+          slot.y = (1 - _proj.y) * 0.5;
+          slot.visible = true;
+          slot.critical = e.kind === 'sentinel' ? e.exposedVents || e.state === 'stagger' : true;
         }
       }
     }
@@ -1954,23 +2481,29 @@ export class GameEngine {
     const objZ = this.zone === 'zone1' ? -38 : this.zone === 'zone2' ? -96 : -156;
     const objectiveBearing = Math.atan2(0 - p.x, -(objZ - p.z));
 
-    // Nearest campfire bearing
-    let campfireBearing: number | null = null;
-    let bestCfDist = Infinity;
-    for (const cf of this.world.campfires) {
-      const d = Math.hypot(cf.position.x - p.x, cf.position.z - p.z);
-      if (d < bestCfDist) {
-        bestCfDist = d;
-        campfireBearing = Math.atan2(cf.position.x - p.x, -(cf.position.z - p.z));
+    // Nearest campfire bearing (throttled ~5 Hz)
+    this.campfireBearingAccum += FIXED_DT;
+    if (this.campfireBearingAccum >= 0.2) {
+      this.campfireBearingAccum = 0;
+      let bestCfDist = Infinity;
+      let nextBearing: number | null = null;
+      for (const cf of this.world.campfires) {
+        const d = Math.hypot(cf.position.x - p.x, cf.position.z - p.z);
+        if (d < bestCfDist) {
+          bestCfDist = d;
+          nextBearing = Math.atan2(cf.position.x - p.x, -(cf.position.z - p.z));
+        }
       }
+      this.cachedCampfireBearing = nextBearing;
     }
 
     this.onProjectionFrame({
       cameraYaw: this.cameraRig.yaw,
       objectiveBearing,
-      campfireBearing,
+      campfireBearing: this.cachedCampfireBearing,
       prompt: promptProj,
-      weakpoints,
+      weakpoints: this.weakpointPool,
+      weakpointCount,
     });
   }
 
@@ -2064,6 +2597,25 @@ export class GameEngine {
     this.puzzle.update(simDt, this.traversal.position, this.world, this.physics);
     this.scanner.update(realDt, this.world, this.save.settings.puzzleDifficulty);
 
+    // Reed & intact pillar stealth cover detection
+    this.inCover = false;
+    const px = this.traversal.position.x;
+    const pz = this.traversal.position.z;
+    for (const rc of this.world.reedCoverSpots) {
+      if (Math.hypot(px - rc.x, pz - rc.z) <= rc.radius && crouch) {
+        this.inCover = true;
+        break;
+      }
+    }
+    if (!this.inCover && this.zone === 'zone3') {
+      for (const dp of this.world.destructiblePillars) {
+        if (!dp.broken && Math.hypot(px - dp.position.x, pz - dp.position.z) <= 2.3) {
+          this.inCover = true;
+          break;
+        }
+      }
+    }
+
     const mult = getCombatMultipliers(
       this.save.settings.combatDifficulty,
       this.save.settings.ngPlus.glassCannon
@@ -2074,8 +2626,16 @@ export class GameEngine {
       this.traversal.invulnTimer > 0,
       mult.enemyDmg,
       this.zone,
-      this.physics
+      this.physics,
+      {
+        crouching: crouch,
+        inCover: this.inCover,
+        darkness: this.save.settings.ngPlus.darknessDescent,
+        cameraPos: this.camera.position,
+        destructiblePillars: this.world.destructiblePillars,
+      }
     );
+    this.stealthState = this.enemies.getStealthState(this.zone);
 
     const enclosure = this.physics.queryOverheadEnclosure(
       this.traversal.position.x,
@@ -2086,9 +2646,11 @@ export class GameEngine {
     this.camera.getWorldDirection(_camDir);
     this.sound.updateListener(this.camera.position, _camDir);
 
+    this.updateTrapsAndHazards(simDt);
     this.updateCollectiblesAndInteractions(simDt);
     this.updateParticles(simDt);
     this.updateShellCasings(realDt);
+    this.updateFootprints(realDt);
     this.updateAtmosphere(realDt);
 
     // Raycast height below Nadia for dynamic contact shadow scaling/fade
@@ -2120,6 +2682,11 @@ export class GameEngine {
         backflipProgress: this.traversal.backflipProgress,
         reloading: this.combat.weapons[this.combat.activeWeapon].reloading,
         groundHeightAbove: heightAbove,
+        yaw: this.traversal.yaw,
+        cameraYaw: this.cameraRig.yaw,
+        windX: WIND_DIR.x,
+        windZ: WIND_DIR.z,
+        bandaging: this.combat.bandageTimer > 0,
       }
     );
 
@@ -2204,6 +2771,15 @@ export class GameEngine {
       zone3RingsAligned: this.puzzle.zone3RingsAligned.filter(Boolean).length,
       runStats: this.runStats,
       hasCompletedOnce: this.save.hasCompletedOnce,
+      bandages: this.combat.bandages,
+      maxBandages: this.combat.maxBandages,
+      bandageProgress: this.combat.getBandageProgress(),
+      stealthState: this.stealthState,
+      inCover: this.inCover,
+      distractionCooldownPct: this.combat.getDistractionCooldownPct(),
+      silentTakedowns: this.silentTakedowns,
+      trapKills: this.trapKills,
+      pillarStaggers: this.pillarStaggers,
     };
 
     this.onHudUpdate(snapshot);
@@ -2346,6 +2922,8 @@ export class GameEngine {
       if (e.code === 'KeyQ') this.cameraRig.toggleShoulder();
       if (e.code === 'KeyR') this.combat.startReload();
       if (e.code === 'KeyF') this.toggleFocus();
+      if (e.code === 'KeyH') this.triggerBandage();
+      if (e.code === 'KeyG') this.triggerDistraction();
       if (e.code === 'Tab' || e.code === 'KeyV') this.triggerScanner();
       if (e.code === 'Digit1') this.switchWeapon('pistols');
       if (e.code === 'Digit2') this.switchWeapon('bow');
@@ -2421,10 +2999,15 @@ export class GameEngine {
     document.removeEventListener('visibilitychange', this.handleVisibilityBound);
 
     this.clearAmmoPickups();
+    this.clearHazards();
     this.pickupGeo.dispose();
     this.pickupMatPistol.dispose();
     this.pickupMatBow.dispose();
     this.pickupMatSG.dispose();
+    this.shockwaveGeo.dispose();
+    this.debrisRingGeo.dispose();
+    this.footprintMesh.geometry.dispose();
+    (this.footprintMesh.material as THREE.Material).dispose();
 
     this.traversal.dispose();
     this.scanner.dispose();

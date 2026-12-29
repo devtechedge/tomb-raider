@@ -212,7 +212,80 @@ export interface WeaponRuntime {
 }
 
 export type EnemyKind = 'wolf' | 'scout' | 'breacher' | 'sniper' | 'sentinel';
-export type EnemyAIState = 'patrol' | 'alert' | 'chase' | 'windup' | 'attack' | 'stagger' | 'dead';
+export type EnemyAIState =
+  | 'patrol'
+  | 'investigate'
+  | 'alert'
+  | 'chase'
+  | 'windup'
+  | 'attack'
+  | 'charge'
+  | 'slam'
+  | 'sweep'
+  | 'stagger'
+  | 'dead';
+export type StealthState = 'clear' | 'caution' | 'combat';
+
+export interface CrumblingLedgeDef {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  size: Vec3Like;
+  colliderIndex: number;
+  state: 'solid' | 'shaking' | 'fallen';
+  timer: number;
+}
+
+export interface PendulumTrapDef {
+  id: string;
+  zone: ZoneId;
+  pivot: Vec3Like;
+  length: number;
+  phase: number;
+  speed: number;
+  maxAngle: number;
+  hitCooldown: number;
+}
+
+export interface DartTrapDef {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  dirX: number;
+  dirZ: number;
+  halfWidth: number;
+  length: number;
+  state: 'armed' | 'telegraph' | 'firing' | 'cooldown';
+  timer: number;
+}
+
+export interface SteamVentDef {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  radius: number;
+  cyclePeriod: number;
+  phaseOffset: number;
+  active: boolean;
+  hitCooldown: number;
+}
+
+export interface CounterweightBlockDef {
+  id: string;
+  zone: ZoneId;
+  homePosition: Vec3Like;
+  position: Vec3Like;
+  size: number;
+  colliderIndex: number;
+  latchedPlateId: string | null;
+}
+
+export interface DestructiblePillarDef {
+  id: string;
+  position: Vec3Like;
+  colliderIndex: number;
+  broken: boolean;
+}
 
 export interface EnemyHudState {
   name: string;
@@ -221,6 +294,7 @@ export interface EnemyHudState {
   staggered: boolean;
   phase: number;
   exposedVents: boolean;
+  finisherReady?: boolean;
 }
 
 export interface ScannerTarget {
@@ -263,6 +337,10 @@ export interface RunStats {
   combatDifficulty: CombatDifficulty;
   puzzleDifficulty: PuzzleDifficulty;
   zoneSplits?: { zone1: number | null; zone2: number | null; zone3: number | null };
+  silentTakedowns?: number;
+  trapKills?: number;
+  pillarStaggers?: number;
+  arrowsRecovered?: number;
 }
 
 export interface HudSnapshot {
@@ -311,4 +389,13 @@ export interface HudSnapshot {
   zone3RingsAligned: number;
   runStats: RunStats | null;
   hasCompletedOnce: boolean;
+  bandages?: number;
+  maxBandages?: number;
+  bandageProgress?: number;
+  stealthState?: StealthState;
+  inCover?: boolean;
+  distractionCooldownPct?: number;
+  silentTakedowns?: number;
+  trapKills?: number;
+  pillarStaggers?: number;
 }

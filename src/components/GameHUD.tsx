@@ -117,7 +117,8 @@ export default function GameHUD({
         }
       }
 
-      for (const wp of frame.weakpoints) {
+      for (let i = 0; i < frame.weakpointCount; i++) {
+        const wp = frame.weakpoints[i];
         const el = wpElMapRef.current.get(wp.id);
         if (!el) continue;
         el.style.left = `${wp.x * 100}%`;
@@ -351,7 +352,11 @@ export default function GameHUD({
               {hud.boss.name}
             </span>
             <span className="font-mono tabular-nums text-[11px] text-[#e6b25c]">
-              {hud.boss.staggered ? 'VENTS EXPOSED' : `PHASE ${hud.boss.phase}`}
+              {hud.boss.finisherReady
+                ? 'FINISHER [E]'
+                : hud.boss.staggered
+                ? 'VENTS EXPOSED'
+                : `PHASE ${hud.boss.phase}`}
             </span>
           </div>
           <div className="h-2 bg-[#0b0e11]/85 border border-[#d6b272]/45 overflow-hidden">
@@ -416,7 +421,7 @@ export default function GameHUD({
       />
 
       {/* Cluster 3 (Bottom-Left): Vitality Bar with delayed ghost trail + Focus Gauge */}
-      <div className="fixed bottom-14 sm:bottom-8 left-3 sm:left-14 w-[150px] sm:w-56 flex flex-col gap-1.5 sm:gap-2">
+      <div className="fixed bottom-4 sm:bottom-8 left-3 sm:left-16 w-[152px] sm:w-56 flex flex-col gap-1.5 sm:gap-2">
         <div className="flex items-end justify-between">
           <div className="flex items-baseline gap-1.5 sm:gap-2">
             <span className="text-[9px] sm:text-[10px] font-semibold tracking-[0.18em] uppercase text-[#e6d7be]">HP</span>
@@ -490,10 +495,46 @@ export default function GameHUD({
             </svg>
           </div>
         </div>
+
+        <div className="flex items-center justify-between pt-0.5 text-[10px] font-mono tracking-wider">
+          <div className="flex items-center gap-1.5 text-[#e6d7be]">
+            <span className="px-1 bg-[#0b0e11]/85 border border-[#d6b272]/40 text-[#d6b272]">H</span>
+            <span>
+              {hud.bandages ?? 3}/{hud.maxBandages ?? 4}
+            </span>
+            {(hud.bandageProgress ?? 0) > 0 && (
+              <span className="w-12 h-1 bg-[#0b0e11]/90 border border-[#52c7c2]/40 overflow-hidden inline-block align-middle">
+                <span
+                  className="block h-full bg-[#52c7c2]"
+                  style={{ width: `${Math.round((hud.bandageProgress ?? 0) * 100)}%` }}
+                />
+              </span>
+            )}
+          </div>
+          {(hud.stealthState === 'caution' || hud.stealthState === 'combat' || hud.inCover) && (
+            <span
+              className="uppercase tracking-[0.14em]"
+              style={{
+                color:
+                  hud.stealthState === 'combat'
+                    ? '#e86a4c'
+                    : hud.stealthState === 'caution'
+                    ? '#f4c052'
+                    : '#76e0d4',
+              }}
+            >
+              {hud.stealthState === 'combat'
+                ? 'DETECTED'
+                : hud.stealthState === 'caution'
+                ? 'CAUTION'
+                : 'HIDDEN'}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Cluster 4 (Bottom-Right): Active Weapon Micro-Counter, Reload Bar & Slot Keys */}
-      <div className="fixed bottom-14 sm:bottom-8 right-3 sm:right-6 flex flex-col items-end gap-1 sm:gap-1.5">
+      <div className="fixed bottom-4 sm:bottom-8 right-3 sm:right-6 flex flex-col items-end gap-1 sm:gap-1.5">
         <div className="flex items-baseline gap-1.5 sm:gap-2" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.92)' }}>
           <span className="hidden sm:inline text-[11px] font-medium tracking-[0.14em] uppercase text-[#e6d7be]">
             {activeWeaponDef.name}
@@ -532,6 +573,15 @@ export default function GameHUD({
               </button>
             );
           })}
+          <span
+            className="hidden sm:inline-flex items-center gap-1 px-1.5 py-1 text-[10px] font-mono bg-[#0b0e11]/75 border border-[#d6b272]/25"
+            style={{
+              color: (hud.distractionCooldownPct ?? 1) >= 0.99 ? '#e6d7be' : '#7a7164',
+            }}
+            title="Toss Distraction Pebble (G)"
+          >
+            G
+          </span>
         </div>
       </div>
 
@@ -564,7 +614,7 @@ export default function GameHUD({
       {/* Touch-only Virtual Movement Thumbstick on narrow viewports */}
       <div
         aria-label="Movement thumbstick"
-        className="fixed bottom-40 left-3.5 w-24 h-24 rounded-full sm:hidden pointer-events-auto touch-none flex items-center justify-center"
+        className="fixed bottom-36 left-3 w-20 h-20 rounded-full sm:hidden pointer-events-auto touch-none flex items-center justify-center"
         style={{
           background: 'rgba(11, 14, 18, 0.42)',
           border: `1.5px solid ${stickOffset.sprint ? 'rgba(244, 198, 92, 0.85)' : 'rgba(214, 178, 114, 0.42)'}`,
@@ -595,12 +645,20 @@ export default function GameHUD({
           setStickOffset({ x: ox, y: oy, sprint });
           onTouchMove(nx, nz);
         }}
-        onTouchEnd={() => {
+        onTouchEnd={(e) => {
+          const id = stickRef.current?.id;
+          if (id === undefined || !Array.from(e.changedTouches).some((t) => t.identifier === id)) {
+            return;
+          }
           stickRef.current = null;
           setStickOffset({ x: 0, y: 0, sprint: false });
           onTouchMove(0, 0);
         }}
-        onTouchCancel={() => {
+        onTouchCancel={(e) => {
+          const id = stickRef.current?.id;
+          if (id === undefined || !Array.from(e.changedTouches).some((t) => t.identifier === id)) {
+            return;
+          }
           stickRef.current = null;
           setStickOffset({ x: 0, y: 0, sprint: false });
           onTouchMove(0, 0);

@@ -32,6 +32,7 @@ export class PuzzleSystem {
   public onMechanismTrigger?: (message: string, tone?: 'neutral' | 'gold' | 'warning') => void;
   public onPlayStone?: () => void;
   public onPlayChime?: (pitch?: number) => void;
+  public onRingAlignmentPulse?: (ringIndex: number) => void;
 
   public reset(world: WorldRefs, physics: PhysicsWorld): void {
     this.zone1GateOpen = false;
@@ -54,6 +55,55 @@ export class PuzzleSystem {
       physics.waterVolumes[0].surfaceY = -2.35;
     }
     world.waterMesh.position.y = -2.35;
+    this.syncRaftHeight(world, physics);
+
+    // Restore counterweight blocks
+    for (const blk of world.counterweightBlocks) {
+      blk.position.x = blk.homePosition.x;
+      blk.position.y = blk.homePosition.y;
+      blk.position.z = blk.homePosition.z;
+      blk.latchedPlateId = null;
+      const bm = world.counterweightMeshes.get(blk.id);
+      if (bm) bm.position.set(blk.position.x, blk.position.y, blk.position.z);
+      const col = physics.colliders[blk.colliderIndex];
+      if (col) {
+        const half = blk.size * 0.5;
+        col.minX = blk.position.x - half;
+        col.maxX = blk.position.x + half;
+        col.minZ = blk.position.z - half;
+        col.maxZ = blk.position.z + half;
+      }
+    }
+
+    // Restore crumbling ledges
+    for (const l of world.crumblingLedges) {
+      l.state = 'solid';
+      l.timer = 0;
+      const m = world.crumblingMeshes.get(l.id);
+      if (m) {
+        m.visible = true;
+        m.position.set(l.position.x, l.position.y, l.position.z);
+      }
+      const col = physics.colliders[l.colliderIndex];
+      if (col) {
+        col.minY = l.position.y - l.size.y * 0.5;
+        col.maxY = l.position.y + l.size.y * 0.5;
+      }
+    }
+
+    // Restore destructible Zone 3 pillars
+    for (let i = 0; i < world.destructiblePillars.length; i++) {
+      const dp = world.destructiblePillars[i];
+      dp.broken = false;
+      const pm = world.coverPillars[i];
+      if (pm) pm.visible = true;
+      const col = physics.colliders[dp.colliderIndex];
+      if (col) {
+        col.minY = -2.0;
+        col.maxY = 5.2;
+      }
+    }
+    physics.markDirty();
 
     for (const p of world.plates) {
       p.pressed = false;
@@ -85,6 +135,68 @@ export class PuzzleSystem {
     }
 
     this.evaluateMirrors(world, 'standard', physics, true);
+  }
+
+  private syncRaftHeight(world: WorldRefs, physics: PhysicsWorld): void {
+    const surfaceY = world.waterMesh.position.y;
+    const raftY = surfaceY + 0.14;
+    world.buoyantRaft.position.y = raftY;
+    const col = physics.colliders[world.buoyantRaftColliderIndex];
+    if (col) {
+      col.minY = raftY - 0.3;
+      col.maxY = raftY + 0.18;
+    }
+  }
+
+  public nudgeCounterweightBlock(
+    world: WorldRefs,
+    physics: PhysicsWorld,
+    blockId: string,
+    dirX: number,
+    dirZ: number,
+    amount = 1.65
+  ): boolean {
+    const blk = world.counterweightBlocks.find((b) => b.id === blockId);
+    if (!blk || blk.latchedPlateId) return false;
+    const nx = THREE.MathUtils.clamp(blk.position.x + dirX * amount, -12, 12);
+    const nz = THREE.MathUtils.clamp(blk.position.z + dirZ * amount, -42, -26);
+    blk.position.x = nx;
+    blk.position.z = nz;
+    const bm = world.counterweightMeshes.get(blk.id);
+    if (bm) bm.position.set(nx, blk.position.y, nz);
+    const col = physics.colliders[blk.colliderIndex];
+    if (col) {
+      const half = blk.size * 0.5;
+      col.minX = nx - half;
+      col.maxX = nx + half;
+      col.minZ = nz - half;
+      col.maxZ = nz + half;
+      physics.markDirty();
+    }
+    this.onPlayStone?.();
+    // Auto-latch if moved close to a Zone 1 plate
+    for (const p of world.plates) {
+      if (p.zone !== blk.zone || p.weighted) continue;
+      if (Math.hypot(nx - p.position.x, nz - p.position.z) <= p.radius + 0.85) {
+        blk.position.x = p.position.x;
+        blk.position.z = p.position.z;
+        blk.latchedPlateId = p.id;
+        if (bm) bm.position.set(p.position.x, blk.position.y - 0.08, p.position.z);
+        p.pressed = true;
+        p.weighted = true;
+        this.onPlayChime?.(440);
+        const pressedCount = world.plates.filter((pl) => pl.zone === p.zone && pl.weighted).length;
+        const total = world.plates.filter((pl) => pl.zone === p.zone).length;
+        this.onMechanismTrigger?.(
+          pressedCount >= total
+            ? `Both counterweights locked (${pressedCount}/${total}) — gate lever unlocked!`
+            : `Counterweight block locked (${pressedCount}/${total})`,
+          'gold'
+        );
+        break;
+      }
+    }
+    return true;
   }
 
   public getBossShieldMultiplier(): number {
@@ -362,10 +474,11 @@ export class PuzzleSystem {
       this.zone3RingsAligned[idx] = true;
       this.onPlayStone?.();
       this.onPlayChime?.(659.25 + idx * 80);
+      this.onRingAlignmentPulse?.(idx);
       const count = this.zone3RingsAligned.filter(Boolean).length;
       const pct = Math.round(this.getBossShieldMultiplier() * 100);
       this.onMechanismTrigger?.(
-        `Celestial Ring locked (${count}/3) — Sentinel shield weakened (${pct}% dmg).`,
+        `Solar pulse emitted! Ring locked (${count}/3) · Sentinel dmg ${pct}%`,
         'gold'
       );
       return 'activated';
@@ -418,16 +531,31 @@ export class PuzzleSystem {
       }
     }
 
-    // Smooth cistern water level transition
+    // Smooth cistern water level transition + buoyant raft height sync
     if (Math.abs(world.waterMesh.position.y - this.targetWaterY) > 0.005) {
+      const prevY = world.waterMesh.position.y;
       world.waterMesh.position.y = THREE.MathUtils.damp(
         world.waterMesh.position.y,
         this.targetWaterY,
         2.1,
         dt
       );
+      const deltaY = world.waterMesh.position.y - prevY;
       if (physics.waterVolumes[0]) {
         physics.waterVolumes[0].surfaceY = world.waterMesh.position.y;
+      }
+      this.syncRaftHeight(world, physics);
+      // Carry Nadia seamlessly when standing on the buoyant raft
+      const rCol = physics.colliders[world.buoyantRaftColliderIndex];
+      if (
+        rCol &&
+        playerPos.x >= rCol.minX - 0.3 &&
+        playerPos.x <= rCol.maxX + 0.3 &&
+        playerPos.z >= rCol.minZ - 0.3 &&
+        playerPos.z <= rCol.maxZ + 0.3 &&
+        Math.abs(playerPos.y - rCol.maxY) < 0.7
+      ) {
+        playerPos.y += deltaY;
       }
     }
 

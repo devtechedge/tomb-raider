@@ -602,3 +602,67 @@ export function raySphereIntersect(
   return t0;
 }
 
+/** Unified canyon breeze vector shared by vines, shrubs, pennants, hair, smoke, and dust sheets. */
+export const WIND_DIR = { x: 0.78, z: -0.62 } as const;
+
+export const BANDAGE_HEAL_AMOUNT = 45;
+export const BANDAGE_DURATION_SEC = 1.2;
+export const MAX_BANDAGES = 4;
+
+/**
+ * Computes stealth detection fill multiplier based on crouch posture, reed cover, and ambient light.
+ */
+export function computeStealthFillRate({
+  distance,
+  maxDetectRange,
+  crouching,
+  inCover,
+  darkness,
+}: {
+  distance: number;
+  maxDetectRange: number;
+  crouching: boolean;
+  inCover: boolean;
+  darkness: boolean;
+}): number {
+  const safeRange = Math.max(1, maxDetectRange);
+  const prox = Math.max(0.25, 1.5 - distance / safeRange);
+  const postureMult = crouching ? 0.55 : 1.0;
+  const coverMult = inCover ? 0.35 : 1.0;
+  const lightMult = darkness ? 0.72 : 1.0;
+  return Math.max(0.08, prox * postureMult * coverMult * lightMult);
+}
+
+/**
+ * Determines Bronze Sentinel boss phase (1: 100-66%, 2: 66-33%, 3: <33%).
+ */
+export function getBossPhase(hp: number, maxHp: number): 1 | 2 | 3 {
+  if (maxHp <= 0) return 3;
+  const pct = hp / maxHp;
+  if (pct <= 0.33) return 3;
+  if (pct <= 0.66) return 2;
+  return 1;
+}
+
+/**
+ * Pure check for whether a thermal steam vent cycle is erupting.
+ */
+export function isSteamVentActive(timeSec: number, periodSec: number, phaseOffset: number): boolean {
+  const p = Math.max(1, periodSec);
+  const phase = ((timeSec + phaseOffset) % p + p) % p;
+  return phase >= p * 0.64;
+}
+
+/**
+ * Pure check for whether a crumbling ledge is still walkable.
+ */
+export function isCrumblingLedgeSolid(state: 'solid' | 'shaking' | 'fallen'): boolean {
+  return state !== 'fallen';
+}
+
+/**
+ * Pure check for Core Overdrive Grapple Takedown availability (<10% HP while staggered).
+ */
+export function isBossFinisherReady(hp: number, maxHp: number, staggered: boolean): boolean {
+  return staggered && maxHp > 0 && hp > 0 && hp / maxHp <= 0.1;
+}

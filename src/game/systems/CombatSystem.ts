@@ -1,7 +1,14 @@
-import { calculateFocusGain, computeDamage, WEAPON_DEFS } from '../core/rules';
+import {
+  BANDAGE_DURATION_SEC,
+  calculateFocusGain,
+  computeDamage,
+  MAX_BANDAGES,
+  WEAPON_DEFS,
+} from '../core/rules';
 import type { UpgradeLevels, WeaponId, WeaponRuntime } from '../types';
 
 const DRAW_DURATION = 0.28;
+const DISTRACTION_COOLDOWN = 4.5;
 
 export class CombatSystem {
   public activeWeapon: WeaponId = 'pistols';
@@ -17,18 +24,25 @@ export class CombatSystem {
   public drawTimer = 0;
   public alternatingBarrel: 0 | 1 = 0;
 
+  // Resource tension: Field Bandages (H) + Distraction Pebble (G)
+  public bandages = 3;
+  public readonly maxBandages = MAX_BANDAGES;
+  public bandageTimer = 0;
+  public distractionCooldown = 0;
+
   public weapons: Record<WeaponId, WeaponRuntime> = this.createInitialWeapons();
 
   public onReloadComplete?: (weapon: WeaponId) => void;
   public onEmptyClick?: (weapon: WeaponId) => void;
   public onWeaponSwap?: (weapon: WeaponId) => void;
+  public onBandageComplete?: () => void;
 
   private createInitialWeapons(): Record<WeaponId, WeaponRuntime> {
     return {
       pistols: {
         id: 'pistols',
         ammo: WEAPON_DEFS.pistols.magSize,
-        reserve: 180,
+        reserve: 90,
         reloading: false,
         reloadTimer: 0,
         fireCooldown: 0,
@@ -37,7 +51,7 @@ export class CombatSystem {
       bow: {
         id: 'bow',
         ammo: WEAPON_DEFS.bow.magSize,
-        reserve: 24,
+        reserve: 14,
         reloading: false,
         reloadTimer: 0,
         fireCooldown: 0,
@@ -46,7 +60,7 @@ export class CombatSystem {
       scattergun: {
         id: 'scattergun',
         ammo: WEAPON_DEFS.scattergun.magSize,
-        reserve: 30,
+        reserve: 16,
         reloading: false,
         reloadTimer: 0,
         fireCooldown: 0,
@@ -69,12 +83,17 @@ export class CombatSystem {
     this.hitstopTimer = 0;
     this.drawTimer = 0;
     this.alternatingBarrel = 0;
+    this.bandages = 3;
+    this.bandageTimer = 0;
+    this.distractionCooldown = 0;
   }
 
   public refillAll(): void {
-    this.weapons.pistols.reserve = Math.max(this.weapons.pistols.reserve, 180);
-    this.weapons.bow.reserve = Math.max(this.weapons.bow.reserve, 24);
-    this.weapons.scattergun.reserve = Math.max(this.weapons.scattergun.reserve, 30);
+    this.weapons.pistols.reserve = Math.max(this.weapons.pistols.reserve, 90);
+    this.weapons.bow.reserve = Math.max(this.weapons.bow.reserve, 14);
+    this.weapons.scattergun.reserve = Math.max(this.weapons.scattergun.reserve, 16);
+    this.bandages = this.maxBandages;
+    this.bandageTimer = 0;
     for (const id of Object.keys(this.weapons) as WeaponId[]) {
       const w = this.weapons[id];
       const def = WEAPON_DEFS[id];
@@ -88,6 +107,40 @@ export class CombatSystem {
     this.weapons[weapon].reserve += amount;
   }
 
+  public addBandage(amount = 1): boolean {
+    if (this.bandages >= this.maxBandages) return false;
+    this.bandages = Math.min(this.maxBandages, this.bandages + amount);
+    return true;
+  }
+
+  public startBandage(currentHp: number, maxHp: number): boolean {
+    if (this.bandageTimer > 0 || this.bandages <= 0 || currentHp >= maxHp || currentHp <= 0) {
+      return false;
+    }
+    this.bandageTimer = BANDAGE_DURATION_SEC;
+    return true;
+  }
+
+  public cancelBandage(): void {
+    this.bandageTimer = 0;
+  }
+
+  public getBandageProgress(): number {
+    if (this.bandageTimer <= 0) return 0;
+    return Math.max(0, Math.min(1, 1 - this.bandageTimer / BANDAGE_DURATION_SEC));
+  }
+
+  public triggerDistraction(): boolean {
+    if (this.distractionCooldown > 0) return false;
+    this.distractionCooldown = DISTRACTION_COOLDOWN;
+    return true;
+  }
+
+  public getDistractionCooldownPct(): number {
+    if (this.distractionCooldown <= 0) return 1;
+    return Math.max(0, Math.min(1, 1 - this.distractionCooldown / DISTRACTION_COOLDOWN));
+  }
+
   public switchWeapon(id: WeaponId): void {
     if (!this.weapons[id].unlocked || this.activeWeapon === id) return;
     // Cancel active reload cleanly on weapon switch
@@ -96,6 +149,7 @@ export class CombatSystem {
       cur.reloading = false;
       cur.reloadTimer = 0;
     }
+    this.bandageTimer = 0;
     this.activeWeapon = id;
     this.drawTimer = DRAW_DURATION;
     this.onWeaponSwap?.(id);
@@ -243,6 +297,18 @@ export class CombatSystem {
     this.critMarkerTimer = Math.max(0, this.critMarkerTimer - realDt);
     this.hitstopTimer = Math.max(0, this.hitstopTimer - realDt);
     this.drawTimer = Math.max(0, this.drawTimer - realDt);
+    this.distractionCooldown = Math.max(0, this.distractionCooldown - realDt);
+
+    if (this.bandageTimer > 0) {
+      this.bandageTimer -= realDt;
+      if (this.bandageTimer <= 0) {
+        this.bandageTimer = 0;
+        if (this.bandages > 0) {
+          this.bandages--;
+          this.onBandageComplete?.();
+        }
+      }
+    }
 
     if (this.comboDecayTimer > 0) {
       this.comboDecayTimer -= realDt;
