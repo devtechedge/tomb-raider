@@ -1,7 +1,12 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { GameEngine, type ProjectionFrame, type ZoneMapSnapshot } from '../game/core/GameEngine';
+import {
+  GameEngine,
+  type PerfStats,
+  type ProjectionFrame,
+  type ZoneMapSnapshot,
+} from '../game/core/GameEngine';
 import { createDefaultSaveData, ZONE_METADATA } from '../game/core/rules';
 import type { GameSettings, HudSnapshot, SaveData, UpgradeId, WeaponId } from '../game/types';
 import GameHUD from './GameHUD';
@@ -82,6 +87,8 @@ export default function VesperaApp() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [save, setSave] = useState<SaveData>(() => createDefaultSaveData());
   const [mapSnapshot, setMapSnapshot] = useState<ZoneMapSnapshot | null>(null);
+  const [perfEnabled, setPerfEnabled] = useState(false);
+  const [perfStats, setPerfStats] = useState<PerfStats | null>(null);
 
   useEffect(() => {
     if (hud.mode === 'map' && engineRef.current) {
@@ -107,8 +114,20 @@ export default function VesperaApp() {
     if (params.get('autostart') === '1') {
       engine.startNewGame(false);
     }
+    const wantPerf = params.get('perf') === '1';
+    setPerfEnabled(wantPerf);
+    let perfTimer: number | null = null;
+    if (wantPerf) {
+      setPerfStats(engine.getPerfStats());
+      perfTimer = window.setInterval(() => {
+        if (engineRef.current) {
+          setPerfStats(engineRef.current.getPerfStats());
+        }
+      }, 250);
+    }
 
     return () => {
+      if (perfTimer !== null) window.clearInterval(perfTimer);
       engine.setProjectionCallback(null);
       engine.dispose();
       engineRef.current = null;
@@ -213,7 +232,13 @@ export default function VesperaApp() {
       {hud.mode === 'relics' && <RelicsModal save={save} onClose={closeOverlay} />}
 
       {hud.mode === 'map' && mapSnapshot && (
-        <ZoneMapModal mapData={mapSnapshot} onClose={closeOverlay} />
+        <ZoneMapModal
+          mapData={mapSnapshot}
+          onFastTravel={(campfireId) => {
+            engineRef.current?.fastTravelToCampfire(campfireId);
+          }}
+          onClose={closeOverlay}
+        />
       )}
 
       {hud.mode === 'photo' && (
@@ -231,6 +256,24 @@ export default function VesperaApp() {
           onRestart={() => engineRef.current?.startNewGame()}
           onTitle={() => engineRef.current?.setMode('title')}
         />
+      )}
+
+      {perfEnabled && perfStats && (
+        <div
+          data-testid="perf-overlay"
+          className="fixed top-20 left-4 z-50 pointer-events-none bg-[#0a0d11]/90 border border-[#52c7c2]/45 px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-[#d9f3f1] tabular-nums"
+        >
+          <div className="text-[#52c7c2] font-semibold tracking-wider">
+            {perfStats.fps} FPS · {perfStats.frameMs} ms
+          </div>
+          <div>
+            DC {perfStats.drawCalls} · TRI {perfStats.triangles.toLocaleString()}
+          </div>
+          <div>
+            FX {perfStats.activeParticles} · {perfStats.qualityTier} @{perfStats.pixelRatio}x
+          </div>
+          <div>MUS {perfStats.musicState.toUpperCase()}</div>
+        </div>
       )}
     </main>
   );

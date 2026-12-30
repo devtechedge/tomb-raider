@@ -33,6 +33,9 @@ export class SoundEngine {
   private heartbeatCooldown = 1.1;
   private motifStep = 0;
   private beatStep = 0;
+  private barTimer = 0;
+  private musicState: 'exploration' | 'stealth' | 'combat' | 'boss' = 'exploration';
+  private pendingMusicState: 'exploration' | 'stealth' | 'combat' | 'boss' = 'exploration';
   private underwaterAmount = 0;
   public onCaption?: (text: string, tone?: 'neutral' | 'alert' | 'puzzle') => void;
 
@@ -127,8 +130,19 @@ export class SoundEngine {
 
   public setPaused(paused: boolean): void {
     if (!this.masterGain || !this.ctx) return;
-    const target = paused || this.muted ? 0 : this.volume;
-    this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.08);
+    const now = this.ctx.currentTime;
+    // Duck music & sfx gently rather than hard-cutting when opening menus/campfire/map
+    if (this.musicBus) {
+      this.musicBus.gain.setTargetAtTime(paused ? this.musicVolume * 0.22 : this.musicVolume, now, 0.14);
+    }
+    if (this.sfxBus) {
+      this.sfxBus.gain.setTargetAtTime(paused ? this.sfxVolume * 0.25 : this.sfxVolume, now, 0.1);
+    }
+    if (this.ambienceBus) {
+      this.ambienceBus.gain.setTargetAtTime(paused ? this.ambienceVolume * 0.35 : this.ambienceVolume, now, 0.18);
+    }
+    const target = this.muted ? 0 : paused ? this.volume * 0.5 : this.volume;
+    this.masterGain.gain.setTargetAtTime(target, now, 0.12);
   }
 
   public updateAtmosphere(
@@ -194,6 +208,25 @@ export class SoundEngine {
       this.windFilter.frequency.setTargetAtTime(zone === 'zone1' ? 540 : 280, now, 0.4);
     }
 
+    // 4-state adaptive music state machine with bar-synced transitions (~1.6s bar)
+    this.pendingMusicState =
+      bossPhase >= 2
+        ? 'boss'
+        : this.combatIntensity > 0.45
+        ? 'combat'
+        : this.combatIntensity >= 0.18
+        ? 'stealth'
+        : 'exploration';
+
+    this.barTimer -= dt;
+    if (this.barTimer <= 0) {
+      this.barTimer = this.musicState === 'boss' ? 1.2 : 1.6;
+      if (this.pendingMusicState !== this.musicState) {
+        this.musicState = this.pendingMusicState;
+        this.beatStep = 0;
+      }
+    }
+
     // Subtle cavern water drips in subterranean Zone 2 / Zone 3
     if (zone !== 'zone1' && !this.muted) {
       this.dripCooldown -= dt;
@@ -203,8 +236,8 @@ export class SoundEngine {
       }
     }
 
-    // Stem 1 (Exploration): Sparse plucked bronze pentatonic harmonic motif
-    if (this.combatIntensity < 0.35 && !this.muted) {
+    // State 1 (Exploration): Sparse plucked bronze pentatonic harmonic motif
+    if (this.musicState === 'exploration' && !this.muted) {
       this.motifCooldown -= dt;
       if (this.motifCooldown <= 0) {
         this.motifCooldown = zone === 'zone1' ? 3.8 + Math.random() * 2.6 : 4.4 + Math.random() * 3.0;
@@ -212,8 +245,8 @@ export class SoundEngine {
       }
     }
 
-    // Stem 2 (Stealth/Caution): Low muted heartbeat pulse
-    if (this.combatIntensity >= 0.22 && this.combatIntensity <= 0.65 && !this.muted) {
+    // State 2 (Stealth/Tension): Low muted heartbeat pulse
+    if (this.musicState === 'stealth' && !this.muted) {
       this.heartbeatCooldown -= dt;
       if (this.heartbeatCooldown <= 0) {
         this.heartbeatCooldown = 1.05;
@@ -221,13 +254,22 @@ export class SoundEngine {
       }
     }
 
-    // Stem 3 (Combat / Boss): Escalating bronze taiko + low brass stabs
-    if (this.combatIntensity > 0.35 && !this.muted) {
+    // State 3 & 4 (Combat / Boss Overdrive): Escalating bronze taiko + low brass stabs
+    if ((this.musicState === 'combat' || this.musicState === 'boss') && !this.muted) {
       this.pulseCooldown -= dt;
       if (this.pulseCooldown <= 0) {
         this.pulseCooldown =
-          bossPhase >= 3 ? 0.48 : bossPhase >= 2 ? 0.62 : zone === 'zone3' ? 0.76 : 0.92;
-        this.playBronzeTensionPulse(this.combatIntensity, bossPhase);
+          this.musicState === 'boss'
+            ? bossPhase >= 3
+              ? 0.44
+              : 0.56
+            : zone === 'zone3'
+            ? 0.74
+            : 0.88;
+        this.playBronzeTensionPulse(
+          this.musicState === 'boss' ? 1.0 : this.combatIntensity,
+          this.musicState === 'boss' ? (Math.max(2, bossPhase) as 2 | 3) : bossPhase
+        );
       }
     } else {
       this.pulseCooldown = Math.min(this.pulseCooldown, 0.45);
@@ -1036,6 +1078,74 @@ export class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.42);
     this.onCaption?.('Canyon wolf growling', 'alert');
+  }
+
+  /** Directional sniper glint & high metallic whistle telegraph before a shot fires. */
+  public playSniperGlint(pos?: { x: number; y: number; z: number }): void {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1480, now);
+    osc.frequency.exponentialRampToValueAtTime(2420, now + 0.28);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.0005, now);
+    gain.gain.linearRampToValueAtTime(0.075, now + 0.08);
+    gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.34);
+    osc.connect(gain);
+    const routed = this.routeOutput(gain, 0.45, pos);
+    this.autoDisconnect(osc, [gain, ...routed]);
+    osc.start(now);
+    osc.stop(now + 0.36);
+    this.onCaption?.('Marksman locking aim', 'alert');
+  }
+
+  /** Rising resonant chime as a Zone 2 mirror nears exact receptor alignment. */
+  public playMirrorApproachChime(closeness: number): void {
+    if (!this.ctx || this.muted) return;
+    const t = Math.max(0, Math.min(1, closeness));
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    const base = 360 + t * 380;
+    osc.frequency.setValueAtTime(base, now);
+    osc.frequency.exponentialRampToValueAtTime(base * 1.12, now + 0.24);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.0005, now);
+    gain.gain.linearRampToValueAtTime(0.03 + t * 0.045, now + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.32);
+    osc.connect(gain);
+    const routed = this.routeOutput(gain, 0.65);
+    this.autoDisconnect(osc, [gain, ...routed]);
+    osc.start(now);
+    osc.stop(now + 0.35);
+  }
+
+  /** Deep bronze bell harmonics when a Zone 3 Astrolabe ring locks into alignment. */
+  public playRingLockBell(ringIndex: number): void {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const root = [220, 261.63, 329.63][ringIndex % 3] ?? 220;
+    const partials = [1, 2.0, 2.756, 4.07];
+    partials.forEach((ratio, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = idx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(root * ratio, now);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.095 / (idx + 1), now);
+      gain.gain.exponentialRampToValueAtTime(0.0004, now + 2.1 - idx * 0.3);
+      osc.connect(gain);
+      const routed = this.routeOutput(gain, 0.85);
+      this.autoDisconnect(osc, [gain, ...routed]);
+      osc.start(now);
+      osc.stop(now + 2.2);
+    });
+    this.onCaption?.('Astrolabe ring resonated', 'puzzle');
+  }
+
+  public getMusicState(): 'exploration' | 'stealth' | 'combat' | 'boss' {
+    return this.musicState;
   }
 
   public dispose(): void {

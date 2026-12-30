@@ -217,6 +217,11 @@ export class PostFXPipeline {
     return resolved;
   }
 
+  public getActiveTier(): { mode: GraphicsQuality; resolved: 'low' | 'medium' | 'high'; pixelRatio: number } {
+    const r = resolveGraphicsTier(this.qualityMode, this.isSoftwareGl);
+    return { mode: this.qualityMode, resolved: r.tier, pixelRatio: this.activePixelRatio };
+  }
+
   /**
    * Rolling 60-frame governor for auto quality: steps pixelRatio smoothly down when
    * average frame exceeds 24ms and recovers below 15ms (never below 0.75).

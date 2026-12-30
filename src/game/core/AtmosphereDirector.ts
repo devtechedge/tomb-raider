@@ -64,7 +64,7 @@ export class AtmosphereDirector {
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
-    this.rimLight = new THREE.DirectionalLight(0x9ec8eb, 0.85);
+    this.rimLight = new THREE.DirectionalLight(0x88b8e8, 1.05);
     this.rimLight.position.set(-22, 18, -28);
     scene.add(this.rimLight);
 
@@ -88,6 +88,7 @@ export class AtmosphereDirector {
       playerPos: THREE.Vector3;
       world: WorldRefs;
       envMaps?: Record<ZoneId, THREE.WebGLRenderTarget> | null;
+      astrolabeGlow?: number;
     }
   ): void {
     const { zone, darkness, underwater, scene, renderer, camera, cameraYaw, playerPos, world, envMaps } =
@@ -223,6 +224,15 @@ export class AtmosphereDirector {
 
     world.skyDome.position.set(camera.position.x, 0, camera.position.z);
     skyU.uTime.value = totalTime;
+    if (skyU.uCelestialGlow) {
+      const targetGlow = zone === 'zone3' ? Math.max(0.15, params.astrolabeGlow ?? 0) : 0;
+      skyU.uCelestialGlow.value = THREE.MathUtils.damp(
+        skyU.uCelestialGlow.value,
+        targetGlow,
+        1.8,
+        dt
+      );
+    }
     for (const gm of world.godRayMats) {
       gm.uniforms.uTime.value = totalTime;
     }

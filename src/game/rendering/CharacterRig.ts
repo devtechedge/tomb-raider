@@ -812,6 +812,8 @@ export class CharacterRig {
       leftFootHitY?: number | null;
       rightFootHitY?: number | null;
       baseGroundY?: number;
+      exhausted?: boolean;
+      slopePitch?: number;
     }
   ): void {
     this.setWeaponVisible(weapon);
@@ -1149,9 +1151,20 @@ export class CharacterRig {
       }
     }
     const hipRoll = (state === 'walk' || state === 'jog' || state === 'sprint') ? Math.cos(this.gaitPhase) * 0.035 * blend : 0;
-    const breathScale = 1 + Math.sin(time * 1.95) * (state === 'sprint' ? 0.022 : 0.01);
+    const isExhausted = Boolean(options?.exhausted) && state !== 'dead';
+    const breathFreq = isExhausted ? 5.6 : 1.95;
+    const breathAmp = isExhausted ? 0.044 : state === 'sprint' ? 0.022 : 0.01;
+    const breathScale = 1 + Math.sin(time * breathFreq) * breathAmp;
+    if (isExhausted && state === 'idle') {
+      spineRotX += 0.14 + Math.sin(time * breathFreq) * 0.045;
+      headRotX += 0.12;
+      lArmX += 0.08;
+      rArmX += 0.08;
+    }
+    const targetSlopePitch = THREE.MathUtils.clamp(options?.slopePitch ?? 0, -0.22, 0.22);
 
     const dampK = 14;
+    this.root.rotation.x = THREE.MathUtils.damp(this.root.rotation.x, targetSlopePitch, 10, dt);
     this.pelvis.position.y = THREE.MathUtils.damp(this.pelvis.position.y, pelvisY + ikPelvisDrop, dampK, dt);
     this.pelvis.rotation.y = THREE.MathUtils.damp(this.pelvis.rotation.y, pelvisRotY, dampK, dt);
     this.pelvis.rotation.z = THREE.MathUtils.damp(this.pelvis.rotation.z, this.bankAngle * 0.6 + hipRoll, dampK, dt);

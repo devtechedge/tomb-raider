@@ -3,7 +3,7 @@ import { SoundEngine } from '../audio/SoundEngine';
 import { CharacterRig } from '../rendering/CharacterRig';
 import { createProceduralTextureSet, type ProceduralTextureSet } from '../rendering/TextureFactory';
 import { buildWorld, type WorldRefs } from '../rendering/WorldBuilder';
-import { loadSaveData, persistCheckpoint, persistSaveData } from '../storage/Persistence';
+import { loadSaveData, persistSaveData } from '../storage/Persistence';
 import { CombatSystem } from '../systems/CombatSystem';
 import { EnemyManager } from '../systems/EnemyAI';
 import { HazardSystem } from '../systems/HazardSystem';
@@ -12,7 +12,6 @@ import { ScannerSystem } from '../systems/ScannerSystem';
 import { TraversalSystem } from '../systems/TraversalSystem';
 import { VfxManager } from '../systems/VfxManager';
 import type {
-  CheckpointState,
   GameMode,
   GameSettings,
   HudSnapshot,
@@ -27,10 +26,21 @@ import type {
 } from '../types';
 import { AtmosphereDirector } from './AtmosphereDirector';
 import { CameraRig } from './CameraRig';
+import { CheckpointManager } from './CheckpointManager';
+import { CinematicDirector } from './CinematicDirector';
 import { InputController } from './InputController';
 import { ParticlePool } from './ParticlePool';
 import { PhysicsWorld } from './Physics';
 import { PostFXPipeline, resolveGraphicsTier } from './PostFXPipeline';
+import {
+  createExplorationState,
+  getExploredIndices,
+  getExploredPercent,
+  isPositionDiscovered,
+  markExplored,
+  resetExplorationState,
+  type ZoneMapSnapshot,
+} from './ZoneMapProjection';
 import {
   BANDAGE_HEAL_AMOUNT,
   calculateMasteryMedal,
@@ -50,6 +60,19 @@ import {
   WIND_DIR,
   ZONE_METADATA,
 } from './rules';
+
+export type { ZoneMapSnapshot };
+
+export interface PerfStats {
+  fps: number;
+  frameMs: number;
+  drawCalls: number;
+  triangles: number;
+  activeParticles: number;
+  qualityTier: string;
+  pixelRatio: number;
+  musicState: string;
+}
 
 export interface ProjectionFrame {
   cameraYaw: number;
@@ -80,17 +103,12 @@ const TETHER_ORIGINS: [number, number, number][] = [
   [0, 10.5, -144],
 ];
 
-export interface ZoneMapSnapshot {
-  zone: ZoneId;
-  playerX: number;
-  playerZ: number;
-  playerYaw: number;
-  campfires: { id: string; x: number; z: number; zone: ZoneId }[];
-  relics: { id: string; x: number; z: number; zone: ZoneId; discovered: boolean }[];
-  shards: { id: string; x: number; z: number; zone: ZoneId; collected: boolean }[];
-  shortcutsCut: number;
-  shortcutsTotal: number;
-}
+const _cinGateCam = new THREE.Vector3(6.5, 5.2, -32);
+const _cinGateLook = new THREE.Vector3(0, 3.2, -43);
+const _cinDrainCam = new THREE.Vector3(14, 4.8, -56);
+const _cinDrainLook = new THREE.Vector3(0, -1.8, -76);
+const _cinAstroCam = new THREE.Vector3(18, 9.5, -118);
+const _cinAstroLook = new THREE.Vector3(0, 3.8, -140);
 
 /**
  * Thin simulation & rendering orchestrator delegating input, post-FX,
@@ -125,7 +143,11 @@ export class GameEngine {
   private readonly vfx: VfxManager;
   private readonly hazards = new HazardSystem();
   private readonly input: InputController;
+  private readonly checkpoints = new CheckpointManager();
+  private readonly cinematics = new CinematicDirector();
+  private readonly exploration = createExplorationState();
   private envMaps: Record<ZoneId, THREE.WebGLRenderTarget> | null = null;
+  private smoothedFrameMs = 16.6;
 
   // 60 FPS RAF projection callback (bypasses ~13 Hz React HUD throttle)
   private onProjectionFrame: ((frame: ProjectionFrame) => void) | null = null;
@@ -184,7 +206,6 @@ export class GameEngine {
   private contextPrompt: HudSnapshot['contextPrompt'] = null;
   private contextPromptTimer = 0;
   private contextSeq = 1;
-  private lastCheckpoint: CheckpointState | null = null;
   private runStats: RunStats | null = null;
   private photoFilter: HudSnapshot['photoFilter'] = 'natural';
   private photoYawOffset = 0;
@@ -476,7 +497,7 @@ export class GameEngine {
     this.traversal.onFatalFall = () => {
       if (this.mode !== 'playing') return;
       this.sound.playPlayerHurt();
-      if (!this.save.settings.ngPlus.oneLife && this.lastCheckpoint) {
+      if (this.checkpoints.canReload(this.save.settings.ngPlus.oneLife)) {
         this.respawnAtCheckpoint();
         return;
       }
@@ -526,12 +547,40 @@ export class GameEngine {
     };
     this.puzzle.onPlayChime = (pitch) => this.sound.playChime(pitch);
     this.puzzle.onMirrorHum = () => this.sound.playMirrorHum();
-    this.puzzle.onWaterDrain = () => this.sound.playWaterDrainRumble();
-    this.puzzle.onRingAlignmentPulse = () => {
+    this.puzzle.onMirrorApproach = (closeness) => this.sound.playMirrorApproachChime(closeness);
+    this.puzzle.onGate1Open = () => {
+      this.cinematics.playBeat({
+        id: 'zone1_gate',
+        camPos: _cinGateCam,
+        lookAt: _cinGateLook,
+        duration: 2.3,
+        label: 'Hydraulic Gate Opening',
+      });
+    };
+    this.puzzle.onWaterDrain = () => {
+      this.sound.playWaterDrainRumble();
+      this.cinematics.playBeat({
+        id: 'zone2_drain',
+        camPos: _cinDrainCam,
+        lookAt: _cinDrainLook,
+        duration: 2.5,
+        label: 'Aquifer Draining',
+      });
+    };
+    this.puzzle.onRingAlignmentPulse = (ringIdx) => {
       this.enemies.pulseRingStun(this.zone);
       this.cameraRig.addShake(0.35);
       this.particles.spawnBurst(0, 2.5, -138, 22, 8.0, 0xffd27a);
-      this.sound.playChime(783.99);
+      this.sound.playRingLockBell(ringIdx);
+      if (this.puzzle.zone3RingsAligned.filter(Boolean).length >= 3) {
+        this.cinematics.playBeat({
+          id: 'zone3_awakening',
+          camPos: _cinAstroCam,
+          lookAt: _cinAstroLook,
+          duration: 2.8,
+          label: 'Astrolabe Awakened',
+        });
+      }
     };
 
     this.enemies.onPlayerHit = (dmg, srcPos) => {
@@ -560,6 +609,19 @@ export class GameEngine {
     this.enemies.onBossTelegraph = () => {
       const boss = this.enemies.enemies.find((e) => e.kind === 'sentinel');
       this.sound.playBossTelegraph(boss?.position);
+    };
+    this.enemies.onBossPhaseChange = (phase) => {
+      this.cameraRig.addShake(phase === 3 ? 0.65 : 0.45);
+      this.sound.playRingLockBell(phase - 1);
+      this.showToast(
+        phase === 3
+          ? 'Sentinel Phase III — Overdrive!'
+          : 'Sentinel Phase II — Vent seals broken!',
+        phase === 3 ? 'warning' : 'gold'
+      );
+    };
+    this.enemies.onSniperGlint = (pos) => {
+      this.sound.playSniperGlint(pos);
     };
     this.enemies.onEnemyDefeated = (enemy, source) => {
       this.enemiesDefeated++;
@@ -617,32 +679,21 @@ export class GameEngine {
   }
 
   private saveCheckpoint(): void {
-    const p = this.traversal.position;
-    const cp: CheckpointState = {
-      zone: this.zone,
-      x: p.x,
-      y: Math.max(this.zone === 'zone1' ? 0 : -2.0, p.y),
-      z: p.z,
-      yaw: this.traversal.yaw,
-      zone1GateOpen: this.puzzle.zone1GateOpen,
-      zone2WaterLow: this.puzzle.zone2WaterLow,
-      zone2Solved: this.puzzle.zone2Solved,
-      zone3RingsAligned: [
-        this.puzzle.zone3RingsAligned[0],
-        this.puzzle.zone3RingsAligned[1],
-        this.puzzle.zone3RingsAligned[2],
-      ],
-      savedAt: Date.now(),
-    };
-    this.lastCheckpoint = cp;
-    this.save = persistCheckpoint(this.save, cp);
+    const { save } = this.checkpoints.save(
+      this.save,
+      this.zone,
+      this.traversal.position,
+      this.traversal.yaw,
+      this.puzzle
+    );
+    this.save = save;
     this.savePulseId++;
     this.onSaveUpdate(this.save);
   }
 
   private respawnAtCheckpoint(): void {
-    if (!this.lastCheckpoint) return;
-    const cp = this.lastCheckpoint;
+    const cp = this.checkpoints.lastCheckpoint;
+    if (!cp) return;
     this.traversal.position.set(cp.x, cp.y + 0.25, cp.z);
     this.traversal.velocity.set(0, 0, 0);
     this.traversal.yaw = cp.yaw;
@@ -655,6 +706,51 @@ export class GameEngine {
     this.cameraRig.resetBehindPlayer(cp.yaw);
     this.showToast('Restored at last checkpoint — puzzle progress preserved', 'gold');
     this.emitHud();
+  }
+
+  public fastTravelToCampfire(campfireId: string): boolean {
+    if (this.stealthState === 'combat') {
+      this.showToast('Cannot fast travel while in combat', 'warning');
+      return false;
+    }
+    if (!this.checkpoints.isCampfireDiscovered(campfireId)) return false;
+    const cf = this.world.campfires.find((c) => c.id === campfireId);
+    if (!cf) return false;
+    const dest = this.checkpoints.buildFastTravelTarget(cf);
+    this.traversal.position.set(dest.x, dest.y, dest.z);
+    this.traversal.velocity.set(0, 0, 0);
+    this.traversal.yaw = dest.yaw;
+    this.traversal.activeAnchor = null;
+    this.zone = dest.zone;
+    this.hp = this.maxHp;
+    this.ghostHp = this.maxHp;
+    this.combat.refillAll();
+    this.cameraRig.resetBehindPlayer(dest.yaw);
+    this.cinematics.triggerFadePulse(0.9);
+    this.sound.playChime(523.25);
+    this.saveCheckpoint();
+    this.showToast(`Fast traveled to ${ZONE_METADATA[dest.zone].subtitle}`, 'gold');
+    this.setMode('playing');
+    return true;
+  }
+
+  public skipCinematic(): void {
+    this.cinematics.skip();
+  }
+
+  public getPerfStats(): PerfStats {
+    const info = this.renderer.info;
+    const tier = this.postFx.getActiveTier();
+    return {
+      fps: this.smoothedFrameMs > 0 ? Math.round(1000 / this.smoothedFrameMs) : 60,
+      frameMs: Number(this.smoothedFrameMs.toFixed(1)),
+      drawCalls: info.render.calls,
+      triangles: info.render.triangles,
+      activeParticles: this.particles.getActiveCount(),
+      qualityTier: `${tier.resolved} (${tier.mode})`,
+      pixelRatio: Number(tier.pixelRatio.toFixed(2)),
+      musicState: this.sound.getMusicState(),
+    };
   }
 
   private clearAmmoPickups(): void {
@@ -691,7 +787,13 @@ export class GameEngine {
     this.prompt = null;
     this.currentInteractAction = null;
     this.bossDorsalActive = false;
-    this.lastCheckpoint = null;
+    this.checkpoints.clear();
+    this.cinematics.reset();
+    resetExplorationState(this.exploration);
+    markExplored(this.exploration, this.traversal.position.x, this.traversal.position.z, 18);
+    if (this.world.campfires[0]) {
+      this.checkpoints.markCampfireDiscovered(this.world.campfires[0].id);
+    }
 
     for (const sc of this.world.shortcuts) {
       sc.triggered = false;
@@ -751,7 +853,7 @@ export class GameEngine {
   }
 
   public reloadLastCheckpoint(): void {
-    if (this.save.settings.ngPlus.oneLife || !this.lastCheckpoint) return;
+    if (!this.checkpoints.canReload(this.save.settings.ngPlus.oneLife)) return;
     this.respawnAtCheckpoint();
     this.setMode('playing');
   }
@@ -776,16 +878,32 @@ export class GameEngine {
   }
 
   public getMapSnapshot(): ZoneMapSnapshot {
+    const waterState = this.puzzle.getWaterState(this.world.waterMesh.position.y);
     return {
       zone: this.zone,
       playerX: this.traversal.position.x,
       playerZ: this.traversal.position.z,
       playerYaw: this.traversal.yaw,
+      inCombat: this.stealthState === 'combat',
+      scannerActive: this.scanner.active,
+      waterState,
+      waterLevelY: this.world.waterMesh.position.y,
+      zone1GateOpen: this.puzzle.zone1GateOpen,
+      zone2Solved: this.puzzle.zone2Solved,
+      zone3RingsAligned: [
+        this.puzzle.zone3RingsAligned[0],
+        this.puzzle.zone3RingsAligned[1],
+        this.puzzle.zone3RingsAligned[2],
+      ],
+      exploredCells: getExploredIndices(this.exploration),
+      exploredPct: getExploredPercent(this.exploration),
       campfires: this.world.campfires.map((cf) => ({
         id: cf.id,
         x: cf.position.x,
         z: cf.position.z,
         zone: cf.zone,
+        discovered: this.checkpoints.isCampfireDiscovered(cf.id),
+        label: ZONE_METADATA[cf.zone].subtitle,
       })),
       relics: CHRONICLE_RELICS.map((r) => ({
         id: r.id,
@@ -793,6 +911,7 @@ export class GameEngine {
         z: r.position.z,
         zone: r.zone,
         discovered: this.save.discoveredRelics.includes(r.id),
+        inFog: !isPositionDiscovered(this.exploration, r.position.x, r.position.z),
       })),
       shards: ORRERY_SHARDS.map((s) => ({
         id: s.id,
@@ -800,6 +919,23 @@ export class GameEngine {
         z: s.position.z,
         zone: s.zone,
         collected: this.save.collectedShards.includes(s.id),
+        inFog: !isPositionDiscovered(this.exploration, s.position.x, s.position.z),
+      })),
+      plates: this.world.plates.map((pl) => ({
+        id: pl.id,
+        x: pl.position.x,
+        z: pl.position.z,
+        zone: pl.zone,
+        pressed: pl.pressed,
+        weighted: pl.weighted,
+      })),
+      mirrors: this.world.mirrors.map((m) => ({
+        id: m.id,
+        x: m.position.x,
+        z: m.position.z,
+        yaw: m.yaw,
+        locked: m.locked,
+        receivesBeam: m.receivesBeam,
       })),
       shortcutsCut: this.shortcutsCut,
       shortcutsTotal: this.world.shortcuts.length,
@@ -811,6 +947,10 @@ export class GameEngine {
   }
 
   private handleEscape(): void {
+    if (this.cinematics.isActive()) {
+      this.cinematics.skip();
+      return;
+    }
     if (this.mode === 'playing') {
       this.setMode('paused');
     } else if (this.mode === 'settings' || this.mode === 'relics' || this.mode === 'map') {
@@ -1078,7 +1218,9 @@ export class GameEngine {
 
   private fireActiveWeapon(): void {
     if (this.mode !== 'playing') return;
-    const shot = this.combat.tryFire(this.save.upgrades);
+    if (this.cinematics.isActive()) this.cinematics.skip();
+    const isAiming = this.input.isAiming();
+    const shot = this.combat.tryFire(this.save.upgrades, isAiming);
     if (!shot.fired) return;
 
     this.character.triggerMuzzleFlash(shot.weapon, shot.barrelIndex);
@@ -1090,6 +1232,8 @@ export class GameEngine {
         shot.barrelIndex
       );
       this.enemies.notifySound(this.traversal.position.x, this.traversal.position.z, 24, this.zone);
+    } else if (shot.perfectDraw) {
+      this.showToast('Perfect Draw · Critical Shot', 'gold');
     }
     this.sound.playWeaponFire(shot.weapon, this.combat.focusActive);
     this.cameraRig.addRecoil(
@@ -1216,6 +1360,11 @@ export class GameEngine {
         const hitZ = _shotOrigin.z + nz * bestDist;
 
         if (!isCrit && this.enemies.checkShieldBlock(bestEnemy, _shotOrigin)) {
+          // Scattergun & perfect-draw arrows rattle Breacher shields hard!
+          if (shot.shieldStaggerMult > 1.1) {
+            bestEnemy.stagger += shot.stagger * shot.shieldStaggerMult * 0.45;
+            bestEnemy.flashTimer = 0.09;
+          }
           shieldBlocked = true;
           this.particles.spawnBurst(hitX, hitY, hitZ, 9, 6.2, 0xffd27a);
           this.sound.playShieldClang(bestEnemy.position);
@@ -1223,8 +1372,13 @@ export class GameEngine {
         }
 
         hitAny = true;
-        if (isCrit) critAny = true;
-        let dmg = this.combat.computeShotDamage(shot.weapon, isCrit, this.save.upgrades);
+        if (isCrit || shot.perfectDraw) critAny = true;
+        let dmg = this.combat.computeShotDamage(
+          shot.weapon,
+          isCrit || shot.perfectDraw,
+          this.save.upgrades,
+          shot.perfectDraw
+        );
         if (bestEnemy.kind === 'sentinel') {
           dmg = Math.max(1, Math.round(dmg * this.puzzle.getBossShieldMultiplier()));
         }
@@ -1236,7 +1390,7 @@ export class GameEngine {
           shot.weapon === 'bow'
         );
         if (killed) killedAny = true;
-        if (isCrit) {
+        if (isCrit || shot.perfectDraw) {
           const mult = getCombatMultipliers(
             this.save.settings.combatDifficulty,
             this.save.settings.ngPlus.glassCannon
@@ -1400,6 +1554,11 @@ export class GameEngine {
     };
 
     for (const cf of this.world.campfires) {
+      if (Math.hypot(p.x - cf.position.x, p.z - cf.position.z) < 7.5) {
+        if (this.checkpoints.markCampfireDiscovered(cf.id)) {
+          this.showToast(`Campfire discovered · Fast travel unlocked`, 'gold');
+        }
+      }
       if (Math.hypot(p.x - cf.position.x, p.z - cf.position.z) < 3.4) {
         const sc = projectToScreen(cf.position.x, cf.position.y + 1.8, cf.position.z);
         this.prompt = {
@@ -1411,6 +1570,7 @@ export class GameEngine {
           visible: sc.visible,
         };
         this.currentInteractAction = () => {
+          this.checkpoints.markCampfireDiscovered(cf.id);
           this.hp = this.maxHp;
           this.ghostHp = this.maxHp;
           this.combat.refillAll();
@@ -1480,16 +1640,42 @@ export class GameEngine {
       );
       this.prompt = {
         key: 'E',
-        label: td.aerial ? 'Aerial Takedown' : 'Silent Takedown',
-        sublabel: 'Stealth',
+        label: td.finisher
+          ? 'Grapple-Strike Finisher'
+          : td.aerial
+          ? 'Aerial Takedown'
+          : 'Silent Takedown',
+        sublabel: td.finisher ? '+Focus · +HP' : 'Stealth',
         screenX: sc.sx,
         screenY: sc.sy,
         visible: sc.visible,
       };
       this.currentInteractAction = () => {
-        if (this.enemies.executeTakedown(td.enemy)) {
-          this.cameraRig.addShake(0.24);
-          this.particles.spawnBurst(td.enemy.position.x, td.enemy.position.y + 1.1, td.enemy.position.z, 12, 4.5, 0xffd27a);
+        const src = td.finisher ? 'combat' : 'stealth';
+        if (this.enemies.executeTakedown(td.enemy, src)) {
+          this.cameraRig.addShake(td.finisher ? 0.38 : 0.24);
+          this.particles.spawnBurst(
+            td.enemy.position.x,
+            td.enemy.position.y + 1.1,
+            td.enemy.position.z,
+            td.finisher ? 18 : 12,
+            td.finisher ? 6.2 : 4.5,
+            0xffd27a
+          );
+          if (td.finisher) {
+            const mult = getCombatMultipliers(
+              this.save.settings.combatDifficulty,
+              this.save.settings.ngPlus.glassCannon
+            );
+            this.hp = this.combat.applyFinisherBonus(
+              this.save.upgrades.focusDuration,
+              mult.focusGain,
+              this.hp,
+              this.maxHp
+            );
+            this.sound.playImpact(true, true, td.enemy.position);
+            this.showToast('Grapple-Strike Finisher! +Focus · +12 HP', 'gold');
+          }
         }
       };
       return;
@@ -1649,6 +1835,7 @@ export class GameEngine {
       playerPos: this.traversal.position,
       world: this.world,
       envMaps: this.envMaps,
+      astrolabeGlow: this.puzzle.zone3RingsAligned.filter(Boolean).length / 3,
     });
 
     this.particles.updateAmbientPlumes(dt, this.totalTime);
@@ -1843,7 +2030,8 @@ export class GameEngine {
     if (this.mode !== 'playing') return;
 
     this.elapsedSec += realDt;
-    this.combat.update(realDt, this.save.upgrades);
+    this.combat.update(realDt, this.save.upgrades, this.input.isAiming());
+    markExplored(this.exploration, this.traversal.position.x, this.traversal.position.z, 16);
 
     if (this.combat.hitstopTimer > 0) {
       this.particles.updateParticles(realDt * 0.25);
@@ -2014,6 +2202,11 @@ export class GameEngine {
         leftFootHitY,
         rightFootHitY,
         baseGroundY: this.traversal.position.y,
+        exhausted: this.traversal.staminaExhausted,
+        slopePitch:
+          leftFootHitY !== null && rightFootHitY !== null
+            ? (leftFootHitY - rightFootHitY) * 0.25
+            : 0,
       }
     );
 
@@ -2028,6 +2221,7 @@ export class GameEngine {
       baseFov: this.save.settings.baseFov,
       reducedMotion: this.save.settings.reducedMotion,
     });
+    this.cinematics.update(realDt, this.camera, this.save.settings.reducedMotion);
   }
 
   private emitHud(): void {
@@ -2104,7 +2298,7 @@ export class GameEngine {
       zoneBanner: this.zoneBanner,
       audioCaption: this.audioCaption,
       savePulseId: this.savePulseId,
-      checkpointActive: Boolean(this.lastCheckpoint),
+      checkpointActive: Boolean(this.checkpoints.lastCheckpoint),
       contextPrompt: this.contextPrompt,
       bandages: this.combat.bandages,
       maxBandages: this.combat.maxBandages,
@@ -2168,6 +2362,7 @@ export class GameEngine {
       }
 
       this.postFx.render();
+      this.smoothedFrameMs = this.smoothedFrameMs * 0.9 + rawDt * 1000 * 0.1;
       this.postFx.recordFrameMs(rawDt * 1000);
       this.emitProjectionFrame();
     }

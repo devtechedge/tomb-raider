@@ -31,6 +31,8 @@ export class CombatSystem {
   public readonly maxBandages = MAX_BANDAGES;
   public bandageTimer = 0;
   public distractionCooldown = 0;
+  public bowCharge = 0;
+  public lastShotPerfectDraw = false;
 
   public weapons: Record<WeaponId, WeaponRuntime> = this.createInitialWeapons();
 
@@ -88,6 +90,8 @@ export class CombatSystem {
     this.bandages = 3;
     this.bandageTimer = 0;
     this.distractionCooldown = 0;
+    this.bowCharge = 0;
+    this.lastShotPerfectDraw = false;
   }
 
   public refillAll(): void {
@@ -152,9 +156,24 @@ export class CombatSystem {
       cur.reloadTimer = 0;
     }
     this.bandageTimer = 0;
+    this.bowCharge = 0;
+    this.lastShotPerfectDraw = false;
     this.activeWeapon = id;
     this.drawTimer = DRAW_DURATION;
     this.onWeaponSwap?.(id);
+  }
+
+  /** Golden perfect-draw sweet spot for the recurve bow (0.72–0.92). */
+  public isBowPerfectDraw(): boolean {
+    return this.activeWeapon === 'bow' && this.bowCharge >= 0.72 && this.bowCharge <= 0.92;
+  }
+
+  /** Awards Focus burst + restores a small amount of HP on a Grapple-Strike / Finisher. */
+  public applyFinisherBonus(upgradeLvl: number, diffMult: number, currentHp: number, maxHp: number): number {
+    this.addFocus('grapple_kick', upgradeLvl, diffMult);
+    this.hitstopTimer = Math.max(this.hitstopTimer, 0.068);
+    this.critMarkerTimer = 0.34;
+    return Math.min(maxHp, currentHp + 12);
   }
 
   public getReloadProgress(): number {
@@ -202,7 +221,8 @@ export class CombatSystem {
   }
 
   public tryFire(
-    upgrades: UpgradeLevels
+    upgrades: UpgradeLevels,
+    aiming = false
   ): {
     fired: boolean;
     weapon: WeaponId;
@@ -211,6 +231,8 @@ export class CombatSystem {
     range: number;
     stagger: number;
     barrelIndex: 0 | 1;
+    perfectDraw: boolean;
+    shieldStaggerMult: number;
   } {
     const w = this.weapons[this.activeWeapon];
     const def = WEAPON_DEFS[this.activeWeapon];
@@ -223,6 +245,8 @@ export class CombatSystem {
         range: 0,
         stagger: 0,
         barrelIndex: this.alternatingBarrel,
+        perfectDraw: false,
+        shieldStaggerMult: 1,
       };
     }
     if (w.ammo <= 0) {
@@ -240,8 +264,14 @@ export class CombatSystem {
         range: 0,
         stagger: 0,
         barrelIndex: this.alternatingBarrel,
+        perfectDraw: false,
+        shieldStaggerMult: 1,
       };
     }
+
+    const perfectDraw = this.isBowPerfectDraw();
+    this.lastShotPerfectDraw = perfectDraw;
+    this.bowCharge = 0;
 
     w.ammo -= 1;
     const drawFactor = this.activeWeapon === 'bow' ? getBowDrawMultiplier(upgrades.bowDrawSpeed) : 1;
@@ -256,24 +286,39 @@ export class CombatSystem {
       this.startReload();
     }
 
-    const spread = def.spread * Math.max(0.3, 1 - upgrades.recoilControl * 0.22);
+    // Weapon rhythm tuning:
+    // - Pistols tighten sharply when aimed (burst precision vs hip-fire spray)
+    // - Bow perfect-draw delivers zero spread and bonus stagger/pierce
+    // - Scattergun carries a 1.65x Breacher shield stagger multiplier
+    const baseSpread = def.spread * Math.max(0.3, 1 - upgrades.recoilControl * 0.22);
+    const spread =
+      this.activeWeapon === 'pistols'
+        ? baseSpread * (aiming ? 0.55 : 1.38)
+        : this.activeWeapon === 'bow' && perfectDraw
+        ? 0
+        : baseSpread;
+    const shieldStaggerMult = this.activeWeapon === 'scattergun' ? 1.65 : perfectDraw ? 1.35 : 1.0;
+
     return {
       fired: true,
       weapon: this.activeWeapon,
       pellets: def.pellets,
       spread,
       range: def.range,
-      stagger: def.stagger,
+      stagger: def.stagger * (perfectDraw ? 1.45 : 1.0),
       barrelIndex,
+      perfectDraw,
+      shieldStaggerMult,
     };
   }
 
   public computeShotDamage(
     weapon: WeaponId,
     isWeakpoint: boolean,
-    upgrades: UpgradeLevels
+    upgrades: UpgradeLevels,
+    perfectDraw = false
   ): number {
-    return computeDamage({
+    const base = computeDamage({
       baseDamage: WEAPON_DEFS[weapon].damage,
       isWeakpoint,
       focusActive: this.focusActive,
@@ -281,6 +326,7 @@ export class CombatSystem {
       bowUpgrade: upgrades.bowDrawSpeed,
       isBow: weapon === 'bow',
     });
+    return perfectDraw && weapon === 'bow' ? Math.round(base * 1.45) : base;
   }
 
   public triggerHitFeedback(crit: boolean, heavyKill: boolean): void {
@@ -293,13 +339,22 @@ export class CombatSystem {
     }
   }
 
-  public update(realDt: number, upgrades: UpgradeLevels): void {
+  public update(realDt: number, upgrades: UpgradeLevels, aiming = false): void {
     this.maxFocus = 100 * (1 + upgrades.focusDuration * 0.25);
     this.hitMarkerTimer = Math.max(0, this.hitMarkerTimer - realDt);
     this.critMarkerTimer = Math.max(0, this.critMarkerTimer - realDt);
     this.hitstopTimer = Math.max(0, this.hitstopTimer - realDt);
     this.drawTimer = Math.max(0, this.drawTimer - realDt);
     this.distractionCooldown = Math.max(0, this.distractionCooldown - realDt);
+
+    // Charge recurve bow draw smoothly while aiming
+    const bowReady = this.activeWeapon === 'bow' && !this.weapons.bow.reloading && this.weapons.bow.ammo > 0;
+    if (bowReady && aiming) {
+      const rate = 0.85 * (1 + upgrades.bowDrawSpeed * 0.14);
+      this.bowCharge = Math.min(1, this.bowCharge + realDt * rate);
+    } else {
+      this.bowCharge = Math.max(0, this.bowCharge - realDt * 2.8);
+    }
 
     if (this.bandageTimer > 0) {
       this.bandageTimer -= realDt;

@@ -243,6 +243,14 @@ export class ParticlePool {
     return this.wetBootsTimer > 0;
   }
 
+  public getActiveCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.particles.length; i++) if (this.particles[i].active) count++;
+    for (let i = 0; i < this.shells.length; i++) if (this.shells[i].active) count++;
+    for (let i = 0; i < this.footprints.length; i++) if (this.footprints[i].active) count++;
+    return count;
+  }
+
   public reset(): void {
     this.wetBootsTimer = 0;
     this.wasInWater = false;

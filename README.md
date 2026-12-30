@@ -76,4 +76,4 @@ npm run build   # Strict TypeScript + Next.js production build
 
 ## Dependency Notes
 
-Game runtime packages actively imported by the application: `next`, `react`, `react-dom`, `three`, `lucide-react`, `clsx`, `tailwind-merge`, `autoprefixer`, and `postcss`. Starter-template packages retained in `package.json` for platform compatibility (`@google/genai`, `@hookform/resolvers`, `class-variance-authority`, `firebase-tools`, `motion`) are unused by game logic. Note: `motion` remains listed in `next.config.ts` `transpilePackages` and is intentionally left untouched to avoid breaking the host build environment.
+Game runtime packages actively imported by the application: `next`, `react`, `react-dom`, `three`, `lucide-react`, `clsx`, `tailwind-merge`, `autoprefixer`, and `postcss`. Unused starter packages (`@google/genai`, `@hookform/resolvers`, `class-variance-authority`, `firebase-tools`) were removed, and `eslint-config-next` is aligned to `15.5.31` with a single flat `eslint.config.mjs`. `motion` remains listed in `next.config.ts` `transpilePackages` and is intentionally left untouched to avoid breaking the host build environment.

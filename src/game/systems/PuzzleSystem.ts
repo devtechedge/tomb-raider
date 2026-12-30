@@ -33,8 +33,15 @@ export class PuzzleSystem {
   public onPlayStone?: () => void;
   public onPlayChime?: (pitch?: number) => void;
   public onMirrorHum?: () => void;
+  public onMirrorApproach?: (closeness: number) => void;
   public onWaterDrain?: () => void;
+  public onGate1Open?: () => void;
   public onRingAlignmentPulse?: (ringIndex: number) => void;
+
+  public getWaterState(currentWaterY: number): 'flooded' | 'draining' | 'drained' {
+    if (Math.abs(currentWaterY - this.targetWaterY) > 0.08) return 'draining';
+    return this.zone2WaterLow ? 'drained' : 'flooded';
+  }
 
   public reset(world: WorldRefs, physics: PhysicsWorld): void {
     this.zone1GateOpen = false;
@@ -412,8 +419,25 @@ export class PuzzleSystem {
         this.onMechanismTrigger?.('Vault receptor energized — Astrolabe passage open!', 'gold');
       }
     } else if (!silent && aligned === prev) {
-      // Gentle harmonic hum cue while adjusting optical mirrors
-      this.onMirrorHum?.();
+      // Gentle harmonic hum + rising approach chime when near target receptor tolerance
+      const activeIdx = Math.min(world.mirrors.length - 1, aligned);
+      const activeMirror = world.mirrors[activeIdx];
+      const nextTarget = world.mirrors[activeIdx + 1]?.position ?? _receptorPos;
+      if (activeMirror) {
+        const dx = nextTarget.x - activeMirror.position.x;
+        const dz = nextTarget.z - activeMirror.position.z;
+        const idealYaw = Math.atan2(dx, dz);
+        let diff = Math.abs(Math.atan2(Math.sin(activeMirror.yaw - idealYaw), Math.cos(activeMirror.yaw - idealYaw)));
+        if (diff > Math.PI * 0.5) diff = Math.PI - diff;
+        const closeness = Math.max(0, 1 - diff / (Math.PI * 0.45));
+        if (closeness > 0.45 && this.onMirrorApproach) {
+          this.onMirrorApproach(closeness);
+        } else {
+          this.onMirrorHum?.();
+        }
+      } else {
+        this.onMirrorHum?.();
+      }
     }
   }
 
@@ -514,6 +538,7 @@ export class PuzzleSystem {
       // Do NOT clear collision instantaneously — wait until rising gate clears y >= 2.15m
       this.onPlayStone?.();
       this.onPlayChime?.(587.33);
+      this.onGate1Open?.();
       this.onMechanismTrigger?.('Hydraulic Gate rising — descend to the Cistern.', 'gold');
       return 'activated';
     }
@@ -568,6 +593,10 @@ export class PuzzleSystem {
     if (this.zone1GateOpen && this.gate1Progress < 1) {
       this.gate1Progress = Math.min(1, this.gate1Progress + dt * 0.65);
       world.gate1Mesh.position.y = this.gate1Progress * 5.8;
+      const cogL = world.group.getObjectByName('gate1CogLeft');
+      const cogR = world.group.getObjectByName('gate1CogRight');
+      if (cogL) cogL.rotation.z += dt * 1.9;
+      if (cogR) cogR.rotation.z -= dt * 1.9;
       if (!this.gate1CollisionCleared && world.gate1Mesh.position.y >= 2.15) {
         this.gate1CollisionCleared = true;
         physics.setGateOpen('gate_1', true);
