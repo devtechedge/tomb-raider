@@ -26,6 +26,7 @@ Play as **Dr. Nadia Reyes**, equipped with the **Kinetix-IV** magnetic piton gra
 | Field Bandage | `H` | — |
 | Distraction Pebble | `G` | — |
 | Shoulder Swap | `Q` | — |
+| Zone Map / Fast Travel | `M` | HUD Button |
 | Photo Mode | `P` | HUD Button |
 | Pause / Close Modal | `Esc` | HUD Button |
 
@@ -41,15 +42,17 @@ Play as **Dr. Nadia Reyes**, equipped with the **Kinetix-IV** magnetic piton gra
 
 ## Architecture
 
-- `src/game/core/GameEngine.ts`: Thin orchestrator running a fixed-timestep simulation (`FIXED_DT = 1/60`), checkpoint recovery, GPU context loss recovery, and throttled `HudSnapshot` emission.
+- `src/game/core/GameEngine.ts`: Coordinator running a fixed-timestep simulation (`FIXED_DT = 1/60`), opaque-modal render throttling, checkpoint recovery, GPU context loss recovery, and throttled `HudSnapshot` emission.
+- `src/game/core/CheckpointManager.ts` & `CinematicDirector.ts`: Checkpoint persistence/campfire discovery state and skippable puzzle payoff camera beats.
+- `src/game/core/ZoneMapProjection.ts`: Pure world-to-SVG projection, fog-of-war grid state, and heading cone math powering `ZoneMapModal.tsx`.
 - `src/game/core/InputController.ts`: Unified keyboard, pointer lock, mouse, touch, optional Gamepad API, and toggle-vs-hold input handling.
 - `src/game/core/PostFXPipeline.ts`: `EffectComposer`, `UnrealBloomPass`, custom grading shader (Focus slow-mo, low-HP pulse, reduced motion/aberration, Photo Mode filters), and quality tier scaling (`Auto` / `Low` / `Medium` / `High`).
 - `src/game/core/ParticlePool.ts`: Pooled instanced sparks, dust bursts, brass pistol casings, scattergun hulls, and wet boot footprints (zero per-frame heap allocations).
 - `src/game/core/AtmosphereDirector.ts`: Smooth zone lighting/fog/sky dome/exposure transitions, underwater fog tinting, sun shadow texel snapping, foliage/bird/lizard/mist life, and campfire smoke/embers.
 - `src/game/core/Physics.ts` & `rules.ts`: Spatial hash grid physics, axis-parallel slab raycasts, swept cylinder-vs-AABB resolution with ceiling response, stealth math, combat damage curves, and versioned save sanitization.
-- `src/game/rendering/`: Procedural `TextureFactory`, `WorldBuilder`, and articulated `CharacterRig`.
-- `src/game/systems/`: `TraversalSystem`, `CombatSystem`, `PuzzleSystem`, `ScannerSystem`, and `EnemyAI`.
-- `src/game/audio/SoundEngine.ts`: Procedural spatial Web Audio with dynamic tension stems, enclosure reverb transitions, and accessibility caption emission.
+- `src/game/rendering/`: Procedural `TextureFactory`, `WorldBuilder`, `CharacterRig`, and `world/` (`GeometryBatcher`, `WorldProps`, `SluiceBuilder`, `CisternBuilder`, `AstrolabeBuilder`, `WorldMaterials`).
+- `src/game/systems/`: `TraversalSystem`, `CombatSystem`, `PuzzleSystem`, `ScannerSystem`, `HazardSystem`, `VfxManager`, `EnemyAI`, and `ai/` (`Archetypes`, `SentinelBoss`).
+- `src/game/audio/SoundEngine.ts`: Procedural spatial Web Audio with 4-state bar-synced adaptive music stems, bus ducking, enclosure reverb transitions, and accessibility caption emission.
 
 ---
 
@@ -76,4 +79,4 @@ npm run build   # Strict TypeScript + Next.js production build
 
 ## Dependency Notes
 
-Game runtime packages actively imported by the application: `next`, `react`, `react-dom`, `three`, `lucide-react`, `clsx`, `tailwind-merge`, `autoprefixer`, and `postcss`. Unused starter packages (`@google/genai`, `@hookform/resolvers`, `class-variance-authority`, `firebase-tools`) were removed, and `eslint-config-next` is aligned to `15.5.31` with a single flat `eslint.config.mjs`. `motion` remains listed in `next.config.ts` `transpilePackages` and is intentionally left untouched to avoid breaking the host build environment.
+Game runtime packages actively imported by the application: `next`, `react`, `react-dom`, `three`, `lucide-react`, `clsx`, `tailwind-merge`, `autoprefixer`, and `postcss`. Both `next` and `eslint-config-next` are pinned to `15.5.31` with a single flat `eslint.config.mjs` (legacy `.eslintrc.json` removed). `motion` remains listed in `next.config.ts` `transpilePackages` and is intentionally left untouched to avoid breaking the host build environment. Template helpers `hooks/use-mobile.ts` and `lib/utils.ts` are retained as unused starter scaffolding.

@@ -946,3 +946,55 @@ export function stepDartTrapState(
 export function isValidTextureSize(size: number): boolean {
   return Number.isInteger(size) && size >= 64 && size <= 2048;
 }
+
+/**
+ * Returns true for full-screen opaque or paused modal modes where continuous
+ * 3D rendering behind the overlay wastes GPU/CPU cycles.
+ */
+export function isOpaqueModalMode(mode: string): boolean {
+  return (
+    mode === 'map' ||
+    mode === 'paused' ||
+    mode === 'settings' ||
+    mode === 'relics' ||
+    mode === 'campfire' ||
+    mode === 'gameover'
+  );
+}
+
+/**
+ * Pure frame decision for the render loop: renders once upon entering an
+ * opaque modal (or after resize/context restore), then skips per-frame renders
+ * until leaving the modal, and clamps dt to prevent spikes on resume.
+ */
+export function computeModalFrameDecision(
+  mode: string,
+  modalNeedsRender: boolean,
+  rawElapsedSec: number
+): { shouldSimulate: boolean; shouldRender: boolean; nextModalNeedsRender: boolean; clampedDt: number } {
+  const clampedDt = Math.max(0, Math.min(rawElapsedSec, 0.05));
+  if (isOpaqueModalMode(mode)) {
+    return {
+      shouldSimulate: false,
+      shouldRender: modalNeedsRender,
+      nextModalNeedsRender: false,
+      clampedDt,
+    };
+  }
+  return {
+    shouldSimulate: true,
+    shouldRender: true,
+    nextModalNeedsRender: false,
+    clampedDt,
+  };
+}
+
+/**
+ * Returns whether the main menu should surface a CONTINUE action for a saved checkpoint.
+ */
+export function canContinueFromCheckpoint(save: {
+  checkpoint?: unknown;
+  settings: { ngPlus: { oneLife: boolean } };
+}): boolean {
+  return Boolean(save.checkpoint) && !save.settings.ngPlus.oneLife;
+}

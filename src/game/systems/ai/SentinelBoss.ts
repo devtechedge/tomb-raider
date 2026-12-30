@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ProceduralTextureSet } from '../../rendering/TextureFactory';
 import type { DestructiblePillarDef, ZoneId } from '../../types';
+import { batchGroupStaticMeshes } from '../../rendering/world/GeometryBatcher';
 import { addEnemyContactShadow, type EnemyEntity, type EnemyRigRefs } from './Archetypes';
 
 const _pillarPos = new THREE.Vector3();
@@ -182,6 +183,27 @@ export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
   coreFrame.position.set(0, 4.18, -0.98);
 
   g.add(waist, chassis, breastTrim, backPack, crownOuter, crownInner, head, eyeSlit, core, coreFrame);
+
+  const pistonSet = new Set<THREE.Object3D>(pistons.map((p) => p.rod));
+  batchGroupStaticMeshes(crownOuter);
+  batchGroupStaticMeshes(leftArm, { exclude: pistonSet });
+  batchGroupStaticMeshes(rightArm, { exclude: pistonSet });
+  batchGroupStaticMeshes(leftLeg, { exclude: pistonSet });
+  batchGroupStaticMeshes(rightLeg, { exclude: pistonSet });
+  batchGroupStaticMeshes(g, {
+    exclude: new Set<THREE.Object3D>([
+      leftLeg,
+      rightLeg,
+      leftArm,
+      rightArm,
+      dorsalAnchor,
+      crownOuter,
+      crownInner,
+      core,
+      ...steamPuffs,
+    ]),
+  });
+
   return {
     group: g,
     weakpoint: core,

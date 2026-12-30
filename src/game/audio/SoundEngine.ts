@@ -1,4 +1,6 @@
 import type { SurfaceType, WeaponId, ZoneId } from '../types';
+import { MusicDirector, type MusicState } from './MusicDirector';
+import { SpatialAmbience, type SpatialVec3 } from './SpatialAmbience';
 
 export class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -18,7 +20,10 @@ export class SoundEngine {
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private windSource: AudioBufferSourceNode | null = null;
+  private readonly music = new MusicDirector();
+  private readonly spatial = new SpatialAmbience();
   private muted = false;
+  private paused = false;
   private volume = 0.75;
   private musicVolume = 0.75;
   private sfxVolume = 0.85;
@@ -28,21 +33,9 @@ export class SoundEngine {
   private enclosure = 0;
   private combatIntensity = 0;
   private dripCooldown = 2.0;
-  private pulseCooldown = 1.4;
-  private motifCooldown = 3.2;
-  private heartbeatCooldown = 1.1;
-  private motifStep = 0;
-  private beatStep = 0;
-  private barTimer = 0;
-  private musicState: 'exploration' | 'stealth' | 'combat' | 'boss' = 'exploration';
-  private pendingMusicState: 'exploration' | 'stealth' | 'combat' | 'boss' = 'exploration';
   private underwaterAmount = 0;
   public onCaption?: (text: string, tone?: 'neutral' | 'alert' | 'puzzle') => void;
 
-  /**
-   * Call ONLY from a real user pointer/key gesture to avoid Chrome autoplay warnings
-   * when launching via ?autostart=1.
-   */
   public markUserGesture(): void {
     this.hasGesture = true;
     this.unlock();
@@ -102,6 +95,7 @@ export class SoundEngine {
       this.tombConvolver.connect(this.masterFilter);
 
       this.startAmbientBeds();
+      this.spatial.init(this.ctx, this.ambienceBus, this.noiseBuffer);
       this.unlocked = true;
     } catch {
       // Ignore audio errors in restricted headless environments
@@ -129,9 +123,10 @@ export class SoundEngine {
   }
 
   public setPaused(paused: boolean): void {
+    this.paused = paused;
+    this.spatial.setPaused(paused);
     if (!this.masterGain || !this.ctx) return;
     const now = this.ctx.currentTime;
-    // Duck music & sfx gently rather than hard-cutting when opening menus/campfire/map
     if (this.musicBus) {
       this.musicBus.gain.setTargetAtTime(paused ? this.musicVolume * 0.22 : this.musicVolume, now, 0.14);
     }
@@ -176,7 +171,6 @@ export class SoundEngine {
     this.underwaterAmount += ((underwater ? 1 : 0) - this.underwaterAmount) * Math.min(1, dt * 6);
 
     const now = this.ctx.currentTime;
-    // Smooth underwater master low-pass sweep (20kHz dry -> 420Hz submerged)
     if (this.masterFilter) {
       const cutoff = 420 + (1 - this.underwaterAmount) * (20000 - 420);
       this.masterFilter.frequency.setTargetAtTime(cutoff, now, 0.09);
@@ -193,11 +187,7 @@ export class SoundEngine {
       now,
       0.5
     );
-    this.ambientGain.gain.setTargetAtTime(
-      0.042 + this.combatIntensity * 0.042,
-      now,
-      0.35
-    );
+    this.ambientGain.gain.setTargetAtTime(0.042 + this.combatIntensity * 0.042, now, 0.35);
 
     if (this.windGain && this.windFilter) {
       this.windGain.gain.setTargetAtTime(
@@ -208,78 +198,56 @@ export class SoundEngine {
       this.windFilter.frequency.setTargetAtTime(zone === 'zone1' ? 540 : 280, now, 0.4);
     }
 
-    // 4-state adaptive music state machine with bar-synced transitions (~1.6s bar)
-    this.pendingMusicState =
-      bossPhase >= 2
-        ? 'boss'
-        : this.combatIntensity > 0.45
-        ? 'combat'
-        : this.combatIntensity >= 0.18
-        ? 'stealth'
-        : 'exploration';
-
-    this.barTimer -= dt;
-    if (this.barTimer <= 0) {
-      this.barTimer = this.musicState === 'boss' ? 1.2 : 1.6;
-      if (this.pendingMusicState !== this.musicState) {
-        this.musicState = this.pendingMusicState;
-        this.beatStep = 0;
-      }
+    if (this.musicBus) {
+      this.music.update(
+        {
+          ctx: this.ctx,
+          musicBus: this.musicBus,
+          canyonSend: this.canyonSend,
+          tombSend: this.tombSend,
+          autoDisconnect: (s, n) => this.autoDisconnect(s, n),
+        },
+        zone,
+        this.combatIntensity,
+        bossPhase,
+        dt,
+        this.muted || this.paused
+      );
     }
 
-    // Subtle cavern water drips in subterranean Zone 2 / Zone 3
-    if (zone !== 'zone1' && !this.muted) {
+    if (zone !== 'zone1' && !this.muted && !this.paused) {
       this.dripCooldown -= dt;
       if (this.dripCooldown <= 0) {
         this.dripCooldown = 1.6 + Math.random() * 2.8;
         this.playWaterDrip();
       }
     }
-
-    // State 1 (Exploration): Sparse plucked bronze pentatonic harmonic motif
-    if (this.musicState === 'exploration' && !this.muted) {
-      this.motifCooldown -= dt;
-      if (this.motifCooldown <= 0) {
-        this.motifCooldown = zone === 'zone1' ? 3.8 + Math.random() * 2.6 : 4.4 + Math.random() * 3.0;
-        this.playExplorationMotif(zone);
-      }
-    }
-
-    // State 2 (Stealth/Tension): Low muted heartbeat pulse
-    if (this.musicState === 'stealth' && !this.muted) {
-      this.heartbeatCooldown -= dt;
-      if (this.heartbeatCooldown <= 0) {
-        this.heartbeatCooldown = 1.05;
-        this.playStealthHeartbeat();
-      }
-    }
-
-    // State 3 & 4 (Combat / Boss Overdrive): Escalating bronze taiko + low brass stabs
-    if ((this.musicState === 'combat' || this.musicState === 'boss') && !this.muted) {
-      this.pulseCooldown -= dt;
-      if (this.pulseCooldown <= 0) {
-        this.pulseCooldown =
-          this.musicState === 'boss'
-            ? bossPhase >= 3
-              ? 0.44
-              : 0.56
-            : zone === 'zone3'
-            ? 0.74
-            : 0.88;
-        this.playBronzeTensionPulse(
-          this.musicState === 'boss' ? 1.0 : this.combatIntensity,
-          this.musicState === 'boss' ? (Math.max(2, bossPhase) as 2 | 3) : bossPhase
-        );
-      }
-    } else {
-      this.pulseCooldown = Math.min(this.pulseCooldown, 0.45);
-    }
   }
 
-  public updateListener(
-    pos: { x: number; y: number; z: number },
-    fwd: { x: number; y: number; z: number }
+  public updateSpatialAmbience(
+    playerPos: SpatialVec3,
+    zone: ZoneId,
+    campfires: SpatialVec3[],
+    braziers: SpatialVec3[],
+    zone2WaterLow: boolean,
+    bossPhase: 0 | 1 | 2 | 3,
+    dt: number
   ): void {
+    this.spatial.update({
+      playerPos,
+      zone,
+      campfires,
+      braziers,
+      zone2WaterLow,
+      bossPhase,
+      enclosure: this.enclosure,
+      dt,
+      muted: this.muted,
+      paused: this.paused,
+    });
+  }
+
+  public updateListener(pos: SpatialVec3, fwd: SpatialVec3): void {
     if (!this.ctx || !this.ctx.listener) return;
     const l = this.ctx.listener;
     if (typeof l.positionX !== 'undefined') {
@@ -344,7 +312,6 @@ export class SoundEngine {
     this.ambientOscA.start();
     this.ambientOscB.start();
 
-    // Persistent filtered wind noise bed
     this.windSource = this.ctx.createBufferSource();
     this.windSource.buffer = this.noiseBuffer;
     this.windSource.loop = true;
@@ -360,14 +327,10 @@ export class SoundEngine {
     this.windSource.start();
   }
 
-  /**
-   * Routes a one-shot voice node through master + dual convolution send and returns cleanup nodes
-   * so `onended` disconnects EVERY created node and eliminates GainNode leaks.
-   */
   private routeOutput(
     node: AudioNode,
     sendAmount = 0.28,
-    pos?: { x: number; y: number; z: number }
+    pos?: SpatialVec3
   ): AudioNode[] {
     if (!this.masterGain || !this.ctx) return [];
     const created: AudioNode[] = [];
@@ -399,10 +362,7 @@ export class SoundEngine {
     return created;
   }
 
-  private autoDisconnect(
-    src: AudioScheduledSourceNode,
-    nodes: AudioNode[]
-  ): void {
+  private autoDisconnect(src: AudioScheduledSourceNode, nodes: AudioNode[]): void {
     src.onended = () => {
       try {
         src.disconnect();
@@ -429,6 +389,25 @@ export class SoundEngine {
     this.autoDisconnect(osc, [gain, ...routed]);
     osc.start(now);
     osc.stop(now + 0.1);
+  }
+
+  /** Crisp bronze-string harmonic tick fired when entering the bow perfect-draw sweet spot. */
+  public playBowSweetSpotTick(): void {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1240, now);
+    osc.frequency.exponentialRampToValueAtTime(1660, now + 0.055);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.052, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0006, now + 0.11);
+    osc.connect(gain);
+    const routed = this.routeOutput(gain, 0.22);
+    this.autoDisconnect(osc, [gain, ...routed]);
+    osc.start(now);
+    osc.stop(now + 0.12);
   }
 
   public playFootstep(surface: SurfaceType, intensity = 1): void {
@@ -614,7 +593,7 @@ export class SoundEngine {
     osc.stop(now + 0.11);
   }
 
-  public playShieldClang(pos?: { x: number; y: number; z: number }): void {
+  public playShieldClang(pos?: SpatialVec3): void {
     if (!this.ctx || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -673,18 +652,12 @@ export class SoundEngine {
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime((weapon === 'scattergun' ? 2100 : 3200) * rateScale, now);
-    filter.frequency.exponentialRampToValueAtTime(
-      280,
-      now + (weapon === 'scattergun' ? 0.26 : 0.14)
-    );
+    filter.frequency.exponentialRampToValueAtTime(280, now + (weapon === 'scattergun' ? 0.26 : 0.14));
 
     const gain = this.ctx.createGain();
     const peak = weapon === 'scattergun' ? 0.34 : 0.22;
     gain.gain.setValueAtTime(peak, now);
-    gain.gain.exponentialRampToValueAtTime(
-      0.001,
-      now + (weapon === 'scattergun' ? 0.28 : 0.15)
-    );
+    gain.gain.exponentialRampToValueAtTime(0.001, now + (weapon === 'scattergun' ? 0.28 : 0.15));
 
     src.connect(filter);
     filter.connect(gain);
@@ -707,11 +680,7 @@ export class SoundEngine {
     osc.stop(now + 0.16);
   }
 
-  public playImpact(
-    crit: boolean,
-    metallic: boolean,
-    pos?: { x: number; y: number; z: number }
-  ): void {
+  public playImpact(crit: boolean, metallic: boolean, pos?: SpatialVec3): void {
     if (!this.ctx || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -845,7 +814,7 @@ export class SoundEngine {
     osc.stop(now + 0.24);
   }
 
-  public playBossTelegraph(pos?: { x: number; y: number; z: number }): void {
+  public playBossTelegraph(pos?: SpatialVec3): void {
     if (!this.ctx || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -865,62 +834,6 @@ export class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.55);
     this.onCaption?.('Bronze Sentinel charging attack', 'alert');
-  }
-
-  private playExplorationMotif(zone: ZoneId): void {
-    if (!this.ctx || this.muted || !this.musicBus) return;
-    const scale =
-      zone === 'zone1'
-        ? [293.66, 329.63, 392.0, 440.0, 523.25]
-        : zone === 'zone2'
-        ? [233.08, 261.63, 311.13, 349.23, 415.3]
-        : [207.65, 246.94, 277.18, 311.13, 369.99];
-    const freq = scale[this.motifStep % scale.length];
-    this.motifStep += 1 + (this.motifStep % 2);
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(freq, now);
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.028, now + 0.03);
-    gain.gain.exponentialRampToValueAtTime(0.0005, now + 1.45);
-    osc.connect(gain);
-    gain.connect(this.musicBus);
-    const routed: AudioNode[] = [gain];
-    if (this.canyonSend && this.tombSend) {
-      const send = this.ctx.createGain();
-      send.gain.value = 0.65;
-      gain.connect(send);
-      send.connect(this.canyonSend);
-      send.connect(this.tombSend);
-      routed.push(send);
-    }
-    this.autoDisconnect(osc, routed);
-    osc.start(now);
-    osc.stop(now + 1.5);
-  }
-
-  private playStealthHeartbeat(): void {
-    if (!this.ctx || this.muted || !this.musicBus) return;
-    const now = this.ctx.currentTime;
-    const hit = (offset: number, amp: number) => {
-      if (!this.ctx || !this.musicBus) return;
-      const osc = this.ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(58, now + offset);
-      osc.frequency.exponentialRampToValueAtTime(34, now + offset + 0.14);
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.055 * amp, now + offset);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + offset + 0.18);
-      osc.connect(gain);
-      gain.connect(this.musicBus);
-      this.autoDisconnect(osc, [gain]);
-      osc.start(now + offset);
-      osc.stop(now + offset + 0.2);
-    };
-    hit(0, 1.0);
-    hit(0.18, 0.62);
   }
 
   public playBowDrawCreak(tension = 0.6): void {
@@ -948,51 +861,30 @@ export class SoundEngine {
   }
 
   public playBreathWarning(): void {
-    if (!this.ctx || this.muted || !this.sfxBus) return;
-    this.playStealthHeartbeat();
+    if (!this.ctx || !this.musicBus || this.muted) return;
+    this.music.playHeartbeatCue({
+      ctx: this.ctx,
+      musicBus: this.musicBus,
+      canyonSend: this.canyonSend,
+      tombSend: this.tombSend,
+      autoDisconnect: (s, n) => this.autoDisconnect(s, n),
+    });
     this.onCaption?.('Low oxygen — surface now', 'alert');
   }
 
   public playBronzeTensionPulse(intensity: number, bossPhase: 0 | 1 | 2 | 3 = 0): void {
-    if (!this.ctx || this.muted || !this.musicBus) return;
-    const now = this.ctx.currentTime;
-    const accent = this.beatStep % 4 === 0 ? 1.25 : 0.78;
-    this.beatStep++;
-
-    // Taiko bronze drum hit
-    const osc = this.ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(accent > 1 ? 82 : 64, now);
-    osc.frequency.exponentialRampToValueAtTime(36, now + 0.28);
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.068 * Math.min(1, intensity) * accent, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
-    osc.connect(gain);
-    gain.connect(this.musicBus);
-    this.autoDisconnect(osc, [gain]);
-    osc.start(now);
-    osc.stop(now + 0.38);
-
-    // Low brass stab on downbeat during Boss Phases 2 & 3
-    if (bossPhase >= 2 && accent > 1) {
-      const brass = this.ctx.createOscillator();
-      brass.type = 'sawtooth';
-      brass.frequency.setValueAtTime(bossPhase === 3 ? 69.3 : 61.74, now);
-      const bFilter = this.ctx.createBiquadFilter();
-      bFilter.type = 'lowpass';
-      bFilter.frequency.setValueAtTime(360, now);
-      bFilter.frequency.exponentialRampToValueAtTime(140, now + 0.45);
-      const bGain = this.ctx.createGain();
-      bGain.gain.setValueAtTime(0.001, now);
-      bGain.gain.linearRampToValueAtTime(0.042, now + 0.05);
-      bGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.5);
-      brass.connect(bFilter);
-      bFilter.connect(bGain);
-      bGain.connect(this.musicBus);
-      this.autoDisconnect(brass, [bFilter, bGain]);
-      brass.start(now);
-      brass.stop(now + 0.54);
-    }
+    if (!this.ctx || !this.musicBus || this.muted) return;
+    this.music.playBronzeTensionPulse(
+      {
+        ctx: this.ctx,
+        musicBus: this.musicBus,
+        canyonSend: this.canyonSend,
+        tombSend: this.tombSend,
+        autoDisconnect: (s, n) => this.autoDisconnect(s, n),
+      },
+      intensity,
+      bossPhase
+    );
   }
 
   public playExhaustionBreath(): void {
@@ -1058,7 +950,7 @@ export class SoundEngine {
     this.onCaption?.('Aquifer sluice roaring', 'puzzle');
   }
 
-  public playWolfGrowl(pos?: { x: number; y: number; z: number }): void {
+  public playWolfGrowl(pos?: SpatialVec3): void {
     if (!this.ctx || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -1080,8 +972,7 @@ export class SoundEngine {
     this.onCaption?.('Canyon wolf growling', 'alert');
   }
 
-  /** Directional sniper glint & high metallic whistle telegraph before a shot fires. */
-  public playSniperGlint(pos?: { x: number; y: number; z: number }): void {
+  public playSniperGlint(pos?: SpatialVec3): void {
     if (!this.ctx || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -1100,7 +991,6 @@ export class SoundEngine {
     this.onCaption?.('Marksman locking aim', 'alert');
   }
 
-  /** Rising resonant chime as a Zone 2 mirror nears exact receptor alignment. */
   public playMirrorApproachChime(closeness: number): void {
     if (!this.ctx || this.muted) return;
     const t = Math.max(0, Math.min(1, closeness));
@@ -1121,7 +1011,6 @@ export class SoundEngine {
     osc.stop(now + 0.35);
   }
 
-  /** Deep bronze bell harmonics when a Zone 3 Astrolabe ring locks into alignment. */
   public playRingLockBell(ringIndex: number): void {
     if (!this.ctx || this.muted) return;
     const now = this.ctx.currentTime;
@@ -1144,11 +1033,13 @@ export class SoundEngine {
     this.onCaption?.('Astrolabe ring resonated', 'puzzle');
   }
 
-  public getMusicState(): 'exploration' | 'stealth' | 'combat' | 'boss' {
-    return this.musicState;
+  public getMusicState(): MusicState {
+    return this.music.getState();
   }
 
   public dispose(): void {
+    this.spatial.dispose();
+    this.music.reset();
     try {
       this.ambientOscA?.stop();
       this.ambientOscB?.stop();

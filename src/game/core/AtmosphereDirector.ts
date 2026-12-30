@@ -22,6 +22,7 @@ const _zone2Ground = new THREE.Color(0x12232c);
 const _zone3Ground = new THREE.Color(0x19130e);
 const _targetBg = new THREE.Color();
 const _targetFog = new THREE.Color();
+const _cullPos = new THREE.Vector3();
 
 /**
  * Coordinates smooth zone lighting, sky dome gradients, fog density/underwater tinting,
@@ -33,6 +34,7 @@ export class AtmosphereDirector {
   public readonly rimLight: THREE.DirectionalLight;
   public readonly bounceLight: THREE.DirectionalLight;
   public readonly fog: THREE.FogExp2;
+  private lastCullKey = '';
 
   constructor(
     scene: THREE.Scene,
@@ -89,6 +91,8 @@ export class AtmosphereDirector {
       world: WorldRefs;
       envMaps?: Record<ZoneId, THREE.WebGLRenderTarget> | null;
       astrolabeGlow?: number;
+      zone1GateOpen?: boolean;
+      zone2Solved?: boolean;
     }
   ): void {
     const { zone, darkness, underwater, scene, renderer, camera, cameraYaw, playerPos, world, envMaps } =
@@ -365,6 +369,44 @@ export class AtmosphereDirector {
         const g = world.underfloorGears[i];
         g.rotation.y += dt * (i % 2 === 0 ? 0.14 : -0.19);
       }
+    }
+
+    // Zero-GC gate-occluded visibility culling for props hidden behind closed Gate 1 / Gate 2
+    const g1Open = params.zone1GateOpen ?? true;
+    const g2Open = params.zone2Solved ?? true;
+    const cullKey = `${params.zone}|${g1Open ? 1 : 0}|${g2Open ? 1 : 0}`;
+    if (this.lastCullKey !== cullKey) {
+      this.lastCullKey = cullKey;
+      const hideZ2 = params.zone === 'zone1' && !g1Open;
+      const hideZ3 = params.zone !== 'zone3' && !g2Open;
+      const updateGroup = (items?: Iterable<THREE.Object3D>) => {
+        if (!items) return;
+        for (const obj of items) {
+          let wz = obj.userData._cachedWorldZ as number | undefined;
+          if (wz === undefined) {
+            obj.getWorldPosition(_cullPos);
+            wz = _cullPos.z;
+            obj.userData._cachedWorldZ = wz;
+          }
+          if (hideZ2 && wz < -44) obj.visible = false;
+          else if (hideZ3 && wz < -104) obj.visible = false;
+          else obj.visible = true;
+        }
+      };
+      updateGroup(world.foliageGroups);
+      updateGroup(world.flameMeshes);
+      updateGroup(world.mirrorMeshes.values());
+      updateGroup(world.leverMeshes.values());
+      updateGroup(world.grappleMeshes.values());
+      updateGroup(world.astrolabeRings);
+      updateGroup(world.pendulumMeshes.values());
+      updateGroup(world.dartMeshes.values());
+      updateGroup(world.counterweightMeshes.values());
+      updateGroup(world.ambientLanterns);
+      updateGroup(world.underfloorGears);
+      updateGroup(world.godRays);
+      updateGroup(world.dustSheets);
+      updateGroup(world.heatShimmers);
     }
   }
 }

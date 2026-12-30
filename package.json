@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "npx --yes tsx --test src/game/core/rules.test.ts src/game/core/ZoneMapProjection.test.ts src/game/systems/CombatSystem.test.ts src/game/systems/PuzzleSystem.test.ts src/game/storage/Persistence.test.ts",
+    "test": "npx --yes tsx --test src/game/core/rules.test.ts src/game/core/HudAssembler.test.ts src/game/core/ZoneMapProjection.test.ts src/game/rendering/world/GeometryBatcher.test.ts src/game/systems/CombatSystem.test.ts src/game/systems/PuzzleSystem.test.ts src/game/storage/Persistence.test.ts",
     "clean": "next clean"
   },
   "dependencies": {
@@ -15,7 +15,7 @@
     "clsx": "^2.1.1",
     "lucide-react": "^0.553.0",
     "motion": "^12.23.24",
-    "next": "^15.4.9",
+    "next": "15.5.31",
     "postcss": "^8.5.6",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",

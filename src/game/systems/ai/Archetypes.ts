@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { ProceduralTextureSet } from '../../rendering/TextureFactory';
+import { batchGroupStaticMeshes } from '../../rendering/world/GeometryBatcher';
 import type { EnemyAIState, EnemyKind, ZoneId } from '../../types';
 
 export interface EnemyRigRefs {
@@ -255,14 +256,27 @@ export function buildWolfMesh(
     return pivot;
   };
 
+  const leftLeg = makeLeg(-0.165, -0.32, false);
+  const rightLeg = makeLeg(0.165, -0.32, false);
+  const rearLeftLeg = makeLeg(-0.175, 0.31, true);
+  const rearRightLeg = makeLeg(0.175, 0.31, true);
+
+  batchGroupStaticMeshes(head, { exclude: new Set<THREE.Object3D>([cranium, earL, earR]) });
+  batchGroupStaticMeshes(torso, { exclude: new Set<THREE.Object3D>([head, tail]) });
+  batchGroupStaticMeshes(tail, { exclude: new Set<THREE.Object3D>([tailTip]) });
+  batchGroupStaticMeshes(leftLeg);
+  batchGroupStaticMeshes(rightLeg);
+  batchGroupStaticMeshes(rearLeftLeg);
+  batchGroupStaticMeshes(rearRightLeg);
+
   return {
     group: g,
     weakpoint: cranium,
     rig: {
-      leftLeg: makeLeg(-0.165, -0.32, false),
-      rightLeg: makeLeg(0.165, -0.32, false),
-      rearLeftLeg: makeLeg(-0.175, 0.31, true),
-      rearRightLeg: makeLeg(0.175, 0.31, true),
+      leftLeg,
+      rightLeg,
+      rearLeftLeg,
+      rearRightLeg,
       torso,
       head,
       earL,
@@ -541,6 +555,16 @@ export function buildHumanMercMesh(
   }
 
   g.add(torso, carrier, pack, belt, neck, head);
+
+  batchGroupStaticMeshes(g, {
+    exclude: new Set<THREE.Object3D>([leftLeg, rightLeg, leftArm, rightArm, head]),
+  });
+  batchGroupStaticMeshes(head, { exclude: new Set<THREE.Object3D>([cranium]) });
+  batchGroupStaticMeshes(leftLeg);
+  batchGroupStaticMeshes(rightLeg);
+  batchGroupStaticMeshes(leftArm);
+  batchGroupStaticMeshes(rightArm);
+
   return {
     group: g,
     weakpoint: cranium,

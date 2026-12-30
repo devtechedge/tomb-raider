@@ -149,15 +149,16 @@ export function ZoneMapModal({
                 strokeOpacity="0.45"
                 strokeWidth="1.2"
               />
-              <text x="120" y={mapY(-96)} textAnchor="middle" fill="#76c5c2" fontSize="8.5" letterSpacing="1.5">
+              <text x="120" y={mapY(-102) + 11} textAnchor="middle" fill="#76c5c2" fontSize="7.6" letterSpacing="1.1">
                 ZONE II · CISTERN ({mapData.waterState.toUpperCase()})
               </text>
 
               {/* Zone 2 Mirrors */}
               {mapData.mirrors.map((m) => {
                 const mp = mapPt(m.x, m.z);
+                const my = m.z <= -92 ? Math.max(mp.y, mapY(-102) + 21) : mp.y;
                 return (
-                  <g key={m.id} transform={`translate(${mp.x}, ${mp.y})`}>
+                  <g key={m.id} transform={`translate(${mp.x}, ${my})`}>
                     <rect
                       x="-3.5"
                       y="-3.5"
@@ -356,18 +357,30 @@ export function ZoneMapModal({
               </div>
             )}
 
-            <div className="flex flex-col gap-1.5 text-[11px] text-[#b8ab96]">
-              <div className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rotate-45 inline-block bg-[#52c7c2]" />
-                <span>Orrery Shard (pulse reveals in fog)</span>
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10.5px] text-[#b8ab96]">
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full inline-block bg-[#e69f4c] border border-[#0a0d11]" />
+                <span>Campfire</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full inline-block bg-[#f4cf78]" />
-                <span>Chronicle Relic (gold ring = scanner)</span>
+                <span>Relic</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="w-2 h-2 rotate-45 inline-block bg-[#52c7c2]" />
+                <span>Orrery Shard</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 inline-block bg-[#8ae3df] border border-[#0a0d11]" />
+                <span>Prism Mirror</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 inline-block bg-[#6c5a44] border border-[#0a0d11]" />
+                <span>Pressure Plate</span>
+              </div>
+              <div className="flex items-center gap-1.5">
                 <Compass className="w-3 h-3 text-[#f4ede0]" />
-                <span>Live Heading Cone · Plate &amp; Mirror States</span>
+                <span>Shortcuts / Heading</span>
               </div>
             </div>
 

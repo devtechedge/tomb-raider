@@ -7,7 +7,8 @@ import {
   type ProjectionFrame,
   type ZoneMapSnapshot,
 } from '../game/core/GameEngine';
-import { createDefaultSaveData, ZONE_METADATA } from '../game/core/rules';
+import { INITIAL_HUD } from '../game/core/HudAssembler';
+import { createDefaultSaveData } from '../game/core/rules';
 import type { GameSettings, HudSnapshot, SaveData, UpgradeId, WeaponId } from '../game/types';
 import GameHUD from './GameHUD';
 import MainMenu from './MainMenu';
@@ -20,64 +21,6 @@ import {
   SettingsModal,
   ZoneMapModal,
 } from './Modals';
-
-const INITIAL_HUD: HudSnapshot = {
-  mode: 'title',
-  zone: 'zone1',
-  zoneTitle: ZONE_METADATA.zone1.title,
-  zoneSubtitle: ZONE_METADATA.zone1.subtitle,
-  hp: 100,
-  maxHp: 100,
-  ghostHp: 100,
-  focus: 55,
-  maxFocus: 100,
-  focusActive: false,
-  focusCombo: 0,
-  stamina: 100,
-  staminaExhausted: false,
-  traversal: 'idle',
-  activeWeapon: 'pistols',
-  weapons: {
-    pistols: { id: 'pistols', ammo: 18, reserve: 90, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
-    bow: { id: 'bow', ammo: 1, reserve: 14, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
-    scattergun: { id: 'scattergun', ammo: 6, reserve: 16, reloading: false, reloadTimer: 0, fireCooldown: 0, unlocked: true },
-  },
-  reloadProgress: 0,
-  weaponDrawTimer: 0,
-  aiming: false,
-  pointerLocked: false,
-  scannerActive: false,
-  scannerCooldownPct: 1,
-  elapsedSec: 0,
-  zoneSplits: { zone1: null, zone2: null, zone3: null },
-  relicsFound: 0,
-  totalRelics: 9,
-  shardsAvailable: 0,
-  shardsTotal: 6,
-  mirrorsAligned: 0,
-  mirrorsTotal: 3,
-  astrolabeProgress: 0,
-  prompt: null,
-  boss: null,
-  toast: null,
-  hitMarker: 0,
-  critMarker: 0,
-  damageFlash: 0,
-  photoFilter: 'natural',
-  weakpoints: [],
-  zone1GateOpen: false,
-  zone2WaterLow: false,
-  zone2Solved: false,
-  zone3RingsAligned: 0,
-  runStats: null,
-  hasCompletedOnce: false,
-  bandages: 3,
-  maxBandages: 4,
-  bandageProgress: 0,
-  stealthState: 'clear',
-  inCover: false,
-  distractionCooldownPct: 1,
-};
 
 export default function VesperaApp() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -175,6 +118,7 @@ export default function VesperaApp() {
         <MainMenu
           save={save}
           onPlay={() => engineRef.current?.startNewGame()}
+          onContinue={() => engineRef.current?.continueFromSavedCheckpoint()}
           onOpenSettings={() => openSettingsFrom('title')}
           onOpenRelics={() => openRelicsFrom('title')}
         />

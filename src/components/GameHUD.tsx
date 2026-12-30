@@ -5,6 +5,10 @@ import { Pause, RotateCcw, Volume2, VolumeX, Camera, Map as MapIcon } from 'luci
 import type { ProjectionFrame } from '../game/core/GameEngine';
 import { formatSplitDelta, formatTime, WEAPON_DEFS } from '../game/core/rules';
 import type { HudSnapshot, WeaponId } from '../game/types';
+import { HudBossBar } from './hud/HudBossBar';
+import { COMPASS_POINTS, HudCompass, wrapDegDelta } from './hud/HudCompass';
+import { HudReticle } from './hud/HudReticle';
+import { HudTouchControls, type TouchActionId } from './hud/HudTouchControls';
 
 interface GameHUDProps {
   hud: HudSnapshot;
@@ -19,26 +23,7 @@ interface GameHUDProps {
   onSelectWeapon: (id: WeaponId) => void;
   onTouchMove: (dx: number, dz: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
-  onTouchAction: (
-    action: 'jump' | 'dodge' | 'fire' | 'scan' | 'interact' | 'focus' | 'reload' | 'crouch' | 'heal'
-  ) => void;
-}
-
-const COMPASS_POINTS: { deg: number; label: string; major: boolean }[] = [
-  { deg: 0, label: 'N', major: true },
-  { deg: 45, label: 'NE', major: false },
-  { deg: 90, label: 'E', major: true },
-  { deg: 135, label: 'SE', major: false },
-  { deg: 180, label: 'S', major: true },
-  { deg: 225, label: 'SW', major: false },
-  { deg: 270, label: 'W', major: true },
-  { deg: 315, label: 'NW', major: false },
-];
-
-function wrapDegDelta(deg: number): number {
-  let d = ((deg + 180) % 360 + 360) % 360 - 180;
-  if (d < -180) d += 360;
-  return d;
+  onTouchAction: (action: TouchActionId) => void;
 }
 
 export default function GameHUD({
@@ -56,13 +41,6 @@ export default function GameHUD({
   onTouchLook,
   onTouchAction,
 }: GameHUDProps) {
-  const touchLastRef = useRef<{ x: number; y: number; id: number } | null>(null);
-  const stickRef = useRef<{ id: number; cx: number; cy: number; maxR: number } | null>(null);
-  const [stickOffset, setStickOffset] = useState<{ x: number; y: number; sprint: boolean }>({
-    x: 0,
-    y: 0,
-    sprint: false,
-  });
   const [showSavePulse, setShowSavePulse] = useState(false);
   const lastSavePulseRef = useRef<number>(hud.savePulseId ?? 0);
 
@@ -75,7 +53,6 @@ export default function GameHUD({
     return () => window.clearTimeout(id);
   }, [hud.savePulseId]);
 
-  // Imperative 60 FPS DOM refs driven directly by requestAnimationFrame projection callback
   const promptElRef = useRef<HTMLDivElement | null>(null);
   const wpElMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const compassCardRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -84,7 +61,6 @@ export default function GameHUD({
 
   useEffect(() => {
     registerProjection((frame: ProjectionFrame) => {
-      // cameraYaw = 0 faces -Z (North = 0°). Rotating left (+yaw) turns toward West (270° / -90°).
       const headingDeg = (-frame.cameraYaw * 180) / Math.PI;
       const fovSpanDeg = 120;
 
@@ -146,6 +122,7 @@ export default function GameHUD({
       registerProjection(null);
     };
   }, [registerProjection]);
+
   const staminaPct = Math.max(0, Math.min(100, hud.stamina));
   const scannerRingRadius = 10;
   const scannerRingCirc = 2 * Math.PI * scannerRingRadius;
@@ -159,7 +136,6 @@ export default function GameHUD({
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none overflow-hidden">
-      {/* Low-HP & Focus desaturation peripheral edge vignettes (zero backdrop-filter!) */}
       {(lowHp || hud.damageFlash > 0.02) && (
         <div
           className="fixed inset-0 pointer-events-none transition-opacity duration-150"
@@ -180,100 +156,9 @@ export default function GameHUD({
         />
       )}
 
-      {/* Center Reticle & Hit Markers */}
-      <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
-        <div
-          className="relative flex items-center justify-center transition-transform duration-100"
-          style={{ transform: hud.aiming ? 'scale(0.82)' : 'scale(1)' }}
-        >
-          <span className="block w-1 h-1 bg-[#f4ede0]" style={{ boxShadow: '0 0 0 1px rgba(10,12,15,0.85)' }} />
-          {hud.aiming && (
-            <>
-              <span className="absolute -top-3 w-px h-2 bg-[#d6b272]" />
-              <span className="absolute -bottom-3 w-px h-2 bg-[#d6b272]" />
-              <span className="absolute -left-3 h-px w-2 bg-[#d6b272]" />
-              <span className="absolute -right-3 h-px w-2 bg-[#d6b272]" />
-            </>
-          )}
-          {hud.hitMarker > 0 && (
-            <svg viewBox="0 0 32 32" className="w-8 h-8 absolute">
-              <path
-                d={
-                  hud.critMarker > 0
-                    ? 'M4 4 L11 11 M28 4 L21 11 M4 28 L11 21 M28 28 L21 21 M16 2 L16 6 M16 26 L16 30 M2 16 L6 16 M26 16 L30 16'
-                    : 'M6 6 L11 11 M26 6 L21 11 M6 26 L11 21 M26 26 L21 21'
-                }
-                stroke={hud.critMarker > 0 ? '#f4c052' : '#f4ede0'}
-                strokeWidth={hud.critMarker > 0 ? '2.2' : '1.5'}
-              />
-            </svg>
-          )}
-        </div>
+      <HudReticle hud={hud} />
 
-        {/* Directional Damage Arc */}
-        {hud.damageArc && hud.damageArc.intensity > 0.04 && (
-          <svg
-            key={hud.damageArc.id}
-            viewBox="0 0 120 120"
-            className="w-32 h-32 absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none"
-            style={{
-              transform: `translate(-50%, -50%) rotate(${(hud.damageArc.angleRad * 180) / Math.PI}deg)`,
-              opacity: hud.damageArc.intensity,
-            }}
-          >
-            <path
-              d="M 38 14 A 52 52 0 0 1 82 14"
-              fill="none"
-              stroke="#e85842"
-              strokeWidth="4.5"
-              strokeLinecap="round"
-            />
-          </svg>
-        )}
-
-        {/* Off-Screen Threat Pips */}
-        {hud.threatPips &&
-          hud.threatPips.map((pip) => {
-            const deg = (pip.angleRad * 180) / Math.PI;
-            return (
-              <div
-                key={pip.id}
-                className="absolute left-1/2 top-1/2 pointer-events-none"
-                style={{
-                  transform: `translate(-50%, -50%) rotate(${deg}deg) translateY(-64px)`,
-                }}
-              >
-                <span
-                  className="block w-0 h-0 border-l-[4px] border-l-transparent border-r-[4px] border-r-transparent border-b-[7px]"
-                  style={{
-                    borderBottomColor:
-                      pip.kind === 'boss' ? '#f4a842' : pip.kind === 'sniper' ? '#52c7c2' : '#e85842',
-                  }}
-                />
-              </div>
-            );
-          })}
-
-        {/* Underwater Breath Arc (Zone 2 Cistern) */}
-        {(hud.breathPct ?? 100) < 99 && (
-          <div className="absolute left-1/2 top-10 -translate-x-1/2 flex flex-col items-center gap-0.5 pointer-events-none">
-            <div className="w-20 h-1.5 bg-[#0a0d11]/90 border border-[#52c7c2]/60 overflow-hidden">
-              <div
-                className="h-full"
-                style={{
-                  width: `${Math.max(0, Math.min(100, hud.breathPct ?? 100))}%`,
-                  backgroundColor: (hud.breathPct ?? 100) < 35 ? '#e85842' : '#52c7c2',
-                }}
-              />
-            </div>
-            <span className="text-[9px] font-mono tracking-[0.16em] uppercase text-[#9debe6]">
-              O2 {hud.breathPct ?? 100}%
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Diegetic Weakpoint Markers during Focus / Precision Aim (RAF DOM-ref positioned) */}
+      {/* Diegetic Weakpoint Markers */}
       {hud.weakpoints.map(
         (wp) =>
           wp.visible && (
@@ -298,48 +183,7 @@ export default function GameHUD({
           )
       )}
 
-      {/* Top-Center Diegetic Archaeological Compass Ribbon (60 FPS RAF-driven) */}
-      <div
-        aria-hidden="true"
-        className="fixed top-14 sm:top-4 left-1/2 -translate-x-1/2 w-[220px] sm:w-[300px] h-6 pointer-events-none overflow-hidden"
-        style={{
-          background:
-            'linear-gradient(90deg, rgba(11,14,18,0) 0%, rgba(11,14,18,0.66) 18%, rgba(11,14,18,0.66) 82%, rgba(11,14,18,0) 100%)',
-        }}
-      >
-        <div className="absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-transparent via-[#d6b272]/40 to-transparent" />
-        <div className="absolute left-1/2 -translate-x-1/2 bottom-0 w-px h-2 bg-[#f4ede0]/75" />
-        {COMPASS_POINTS.map((pt, idx) => (
-          <span
-            key={pt.label}
-            ref={(el) => {
-              compassCardRefs.current[idx] = el;
-            }}
-            className={`absolute top-0.5 -translate-x-1/2 font-mono tracking-wider leading-none ${
-              pt.major ? 'text-[11px] font-semibold text-[#f4ede0]' : 'text-[9px] text-[#d6b272]/80'
-            }`}
-            style={{
-              left: '50%',
-              opacity: 0,
-              textShadow: '0 1px 3px rgba(0,0,0,0.9)',
-            }}
-          >
-            {pt.label}
-          </span>
-        ))}
-        {/* Objective beacon diamond */}
-        <span
-          ref={compassObjRef}
-          className="absolute bottom-0.5 -translate-x-1/2 w-2 h-2 rotate-45 bg-[#e6b25c] border border-[#0b0e11]"
-          style={{ left: '50%', opacity: 0.9 }}
-        />
-        {/* Nearest campfire dot */}
-        <span
-          ref={compassCfRef}
-          className="absolute bottom-1 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-[#52c7c2]"
-          style={{ left: '50%', opacity: 0 }}
-        />
-      </div>
+      <HudCompass cardRefs={compassCardRefs} objRef={compassObjRef} cfRef={compassCfRef} />
 
       {/* Cluster 1 (Top-Left): Zone heading + optional Split Timer + Objective progress */}
       <div className="fixed top-4 sm:top-5 left-3.5 sm:left-6 max-w-[165px] sm:max-w-none flex flex-col gap-0.5 sm:gap-1">
@@ -444,32 +288,7 @@ export default function GameHUD({
         </button>
       </div>
 
-      {/* Boss Vitality Bar (Zone 3 Only) */}
-      {hud.boss && (
-        <div className="fixed top-22 sm:top-13 left-1/2 -translate-x-1/2 w-[min(460px,82vw)] flex flex-col gap-1.5">
-          <div className="flex items-baseline justify-between text-xs tracking-[0.2em] uppercase text-[#f4ede0]">
-            <span style={{ fontFamily: 'var(--font-display), serif', textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}>
-              {hud.boss.name}
-            </span>
-            <span className="font-mono tabular-nums text-[11px] text-[#e6b25c]">
-              {hud.boss.finisherReady
-                ? 'FINISHER [E]'
-                : hud.boss.staggered
-                ? 'VENTS EXPOSED'
-                : `PHASE ${hud.boss.phase}`}
-            </span>
-          </div>
-          <div className="h-2 bg-[#0b0e11]/85 border border-[#d6b272]/45 overflow-hidden">
-            <div
-              className="h-full transition-all duration-150"
-              style={{
-                width: `${(hud.boss.hp / hud.boss.maxHp) * 100}%`,
-                backgroundColor: hud.boss.staggered ? '#52c7c2' : '#d68238',
-              }}
-            />
-          </div>
-        </div>
-      )}
+      {hud.boss && <HudBossBar boss={hud.boss} />}
 
       {/* Zone Transition Title Banner */}
       {hud.zoneBanner && (
@@ -509,7 +328,7 @@ export default function GameHUD({
         </div>
       )}
 
-      {/* Contextual Hint Strip (e.g. Mantle / Grapple release) */}
+      {/* Contextual Hint Strip */}
       {hud.contextPrompt && (
         <div className="fixed bottom-24 sm:bottom-16 inset-x-0 flex justify-center px-3 pointer-events-none">
           <div
@@ -572,7 +391,20 @@ export default function GameHUD({
         </div>
       )}
 
-      {/* World-space Contextual [E] Prompt (60 FPS RAF DOM-ref positioned) */}
+      {/* Minimal skippable cinematic hint in lower-right */}
+      {hud.cinematicActive && (
+        <div
+          className="fixed bottom-20 sm:bottom-24 right-4 sm:right-6 px-2.5 py-1 text-[10px] font-mono tracking-[0.16em] uppercase text-[#f4ede0] pointer-events-none"
+          style={{
+            backgroundColor: 'rgba(11, 14, 18, 0.82)',
+            border: '1px solid rgba(214, 178, 114, 0.5)',
+          }}
+        >
+          [Esc / Space] Skip
+        </div>
+      )}
+
+      {/* World-space Contextual [E] Prompt */}
       {hud.prompt && hud.prompt.visible && (
         <div
           ref={promptElRef}
@@ -607,8 +439,8 @@ export default function GameHUD({
 
       {/* Cluster 3 (Bottom-Left): Vitality Bar with delayed ghost trail + Focus Gauge */}
       <div
-        className="fixed bottom-4 sm:bottom-8 left-3 sm:left-16 w-[152px] sm:w-56 flex flex-col gap-1.5 sm:gap-2"
-        style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+        className="fixed left-3 sm:left-16 w-[152px] sm:w-56 flex flex-col gap-1.5 sm:gap-2"
+        style={{ bottom: 'calc(1rem + env(safe-area-inset-bottom, 0px))' }}
       >
         <div className="flex items-end justify-between">
           <div className="flex items-baseline gap-1.5 sm:gap-2">
@@ -624,16 +456,10 @@ export default function GameHUD({
           )}
         </div>
         <div className="relative h-2 bg-[#0b0e11]/90 border border-[#f4ede0]/25 overflow-hidden">
-          <div
-            className="absolute inset-y-0 left-0 bg-[#d98552]/75"
-            style={{ width: `${ghostPct}%` }}
-          />
+          <div className="absolute inset-y-0 left-0 bg-[#d98552]/75" style={{ width: `${ghostPct}%` }} />
           <div
             className="absolute inset-y-0 left-0"
-            style={{
-              width: `${hpPct}%`,
-              backgroundColor: lowHp ? '#cf4c3e' : '#f2eadc',
-            }}
+            style={{ width: `${hpPct}%`, backgroundColor: lowHp ? '#cf4c3e' : '#f2eadc' }}
           />
         </div>
 
@@ -722,7 +548,10 @@ export default function GameHUD({
       </div>
 
       {/* Cluster 4 (Bottom-Right): Active Weapon Micro-Counter, Reload Bar & Slot Keys */}
-      <div className="fixed bottom-4 sm:bottom-8 right-3 sm:right-6 flex flex-col items-end gap-1 sm:gap-1.5">
+      <div
+        className="fixed right-3 sm:right-6 flex flex-col items-end gap-1 sm:gap-1.5"
+        style={{ bottom: 'calc(1rem + env(safe-area-inset-bottom, 0px))' }}
+      >
         <div className="flex items-baseline gap-1.5 sm:gap-2" style={{ textShadow: '0 2px 6px rgba(0,0,0,0.92)' }}>
           <span className="hidden sm:inline text-[11px] font-medium tracking-[0.14em] uppercase text-[#e6d7be]">
             {activeWeaponDef.name}
@@ -773,162 +602,12 @@ export default function GameHUD({
         </div>
       </div>
 
-      {/* Touch-only look drag pad on narrow viewports */}
-      <div
-        aria-hidden="true"
-        className="fixed inset-y-20 right-0 w-1/2 sm:hidden pointer-events-auto touch-none"
-        onTouchStart={(e) => {
-          const t = e.changedTouches[0];
-          if (t) touchLastRef.current = { x: t.clientX, y: t.clientY, id: t.identifier };
-        }}
-        onTouchMove={(e) => {
-          const prev = touchLastRef.current;
-          if (!prev) return;
-          const t = Array.from(e.changedTouches).find((item) => item.identifier === prev.id);
-          if (!t) return;
-          const dx = t.clientX - prev.x;
-          const dy = t.clientY - prev.y;
-          touchLastRef.current = { x: t.clientX, y: t.clientY, id: t.identifier };
-          onTouchLook(dx, dy);
-        }}
-        onTouchEnd={() => {
-          touchLastRef.current = null;
-        }}
-        onTouchCancel={() => {
-          touchLastRef.current = null;
-        }}
+      <HudTouchControls
+        interactReady={Boolean(hud.prompt && hud.prompt.visible)}
+        onTouchMove={onTouchMove}
+        onTouchLook={onTouchLook}
+        onTouchAction={onTouchAction}
       />
-
-      {/* Touch-only Virtual Movement Thumbstick on narrow viewports (raised cleanly above vitals bar) */}
-      <div
-        aria-label="Movement thumbstick"
-        className="fixed bottom-44 left-3 w-20 h-20 rounded-full sm:hidden pointer-events-auto touch-none flex items-center justify-center"
-        style={{
-          background: 'rgba(11, 14, 18, 0.42)',
-          border: `1.5px solid ${stickOffset.sprint ? 'rgba(244, 198, 92, 0.85)' : 'rgba(214, 178, 114, 0.42)'}`,
-          marginBottom: 'env(safe-area-inset-bottom, 0px)',
-        }}
-        onTouchStart={(e) => {
-          const t = e.changedTouches[0];
-          if (!t) return;
-          const rect = e.currentTarget.getBoundingClientRect();
-          const cx = rect.left + rect.width * 0.5;
-          const cy = rect.top + rect.height * 0.5;
-          stickRef.current = { id: t.identifier, cx, cy, maxR: rect.width * 0.42 };
-        }}
-        onTouchMove={(e) => {
-          const s = stickRef.current;
-          if (!s) return;
-          const t = Array.from(e.changedTouches).find((item) => item.identifier === s.id);
-          if (!t) return;
-          let ox = t.clientX - s.cx;
-          let oy = t.clientY - s.cy;
-          const dist = Math.hypot(ox, oy);
-          if (dist > s.maxR) {
-            ox = (ox / dist) * s.maxR;
-            oy = (oy / dist) * s.maxR;
-          }
-          const nx = ox / s.maxR;
-          const nz = -oy / s.maxR;
-          const sprint = nz > 0.82 && Math.hypot(nx, nz) > 0.85;
-          setStickOffset({ x: ox, y: oy, sprint });
-          onTouchMove(nx, nz);
-        }}
-        onTouchEnd={(e) => {
-          const id = stickRef.current?.id;
-          if (id === undefined || !Array.from(e.changedTouches).some((t) => t.identifier === id)) {
-            return;
-          }
-          stickRef.current = null;
-          setStickOffset({ x: 0, y: 0, sprint: false });
-          onTouchMove(0, 0);
-        }}
-        onTouchCancel={(e) => {
-          const id = stickRef.current?.id;
-          if (id === undefined || !Array.from(e.changedTouches).some((t) => t.identifier === id)) {
-            return;
-          }
-          stickRef.current = null;
-          setStickOffset({ x: 0, y: 0, sprint: false });
-          onTouchMove(0, 0);
-        }}
-      >
-        <div
-          className="w-9 h-9 rounded-full border border-[#d6b272]/80 bg-[#d6b272]/35 pointer-events-none"
-          style={{
-            transform: `translate3d(${stickOffset.x}px, ${stickOffset.y}px, 0)`,
-          }}
-        />
-      </div>
-
-      {/* Touch-only compact fallback controls on narrow viewports */}
-      <div
-        className="fixed bottom-32 right-3 flex sm:hidden flex-col gap-1.5 pointer-events-auto"
-        style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
-      >
-        <div className="flex gap-1.5 justify-end">
-          <button
-            type="button"
-            onClick={() => onTouchAction('heal')}
-            className="px-2 py-1.5 text-[10px] font-mono bg-[#0b0e11]/85 border border-[#76e0d4]/45 text-[#9debe6]"
-          >
-            H
-          </button>
-          <button
-            type="button"
-            onClick={() => onTouchAction('crouch')}
-            className="px-2 py-1.5 text-[10px] font-mono bg-[#0b0e11]/85 border border-[#f4ede0]/35 text-[#e6d7be]"
-          >
-            C
-          </button>
-          <button
-            type="button"
-            onClick={() => onTouchAction('scan')}
-            className="px-2.5 py-1.5 text-[10px] font-mono bg-[#0b0e11]/85 border border-[#52c7c2]/50 text-[#76e0d4]"
-          >
-            SCAN
-          </button>
-          <button
-            type="button"
-            onClick={() => onTouchAction('reload')}
-            className="px-2 py-1.5 text-[10px] font-mono bg-[#0b0e11]/85 border border-[#d6b272]/45 text-[#f4ede0]"
-          >
-            RLD
-          </button>
-        </div>
-        <div className="flex gap-1.5 justify-end">
-          <button
-            type="button"
-            onClick={() => onTouchAction('interact')}
-            className="px-3 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#d6b272]/60 text-[#f4ede0]"
-          >
-            E
-          </button>
-          <button
-            type="button"
-            onClick={() => onTouchAction('dodge')}
-            className="px-2.5 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#f4ede0]/35 text-[#f4ede0]"
-          >
-            DDG
-          </button>
-        </div>
-        <div className="flex gap-1.5 justify-end">
-          <button
-            type="button"
-            onClick={() => onTouchAction('jump')}
-            className="px-3 py-2 text-xs font-mono bg-[#0b0e11]/85 border border-[#f4ede0]/40 text-[#f4ede0]"
-          >
-            JMP
-          </button>
-          <button
-            type="button"
-            onClick={() => onTouchAction('fire')}
-            className="px-3 py-2 text-xs font-mono bg-[#d6b272] text-[#0b0e11] font-semibold"
-          >
-            FIRE
-          </button>
-        </div>
-      </div>
     </div>
   );
 }

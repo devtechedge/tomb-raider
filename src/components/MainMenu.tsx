@@ -1,16 +1,26 @@
 'use client';
 
 import type { SaveData } from '../game/types';
-import { formatTime } from '../game/core/rules';
+import { canContinueFromCheckpoint, formatTime } from '../game/core/rules';
+
+const ZONE_BADGE: Record<'zone1' | 'zone2' | 'zone3', string> = {
+  zone1: 'ZONE I · SLUICE',
+  zone2: 'ZONE II · CISTERN',
+  zone3: 'ZONE III · ASTROLABE',
+};
 
 interface MainMenuProps {
   save: SaveData;
   onPlay: () => void;
+  onContinue: () => void;
   onOpenSettings: () => void;
   onOpenRelics: () => void;
 }
 
-export default function MainMenu({ save, onPlay, onOpenSettings, onOpenRelics }: MainMenuProps) {
+export default function MainMenu({ save, onPlay, onContinue, onOpenSettings, onOpenRelics }: MainMenuProps) {
+  const hasContinue = canContinueFromCheckpoint(save);
+  const continueZoneLabel = save.checkpoint ? ZONE_BADGE[save.checkpoint.zone] : '';
+
   return (
     <div
       className="fixed inset-0 z-20 flex flex-col justify-between pointer-events-none"
@@ -80,19 +90,49 @@ export default function MainMenu({ save, onPlay, onOpenSettings, onOpenRelics }:
             </text>
           </svg>
 
-          {/* Primary Actions (<= 3 actions total) */}
-          <div className="mt-8 flex flex-col gap-3 w-56">
-            <button
-              type="button"
-              data-start="true"
-              onClick={onPlay}
-              className="group flex items-center justify-between px-6 py-3.5 text-sm font-semibold tracking-[0.22em] text-[#111316] bg-[#d6b272] hover:bg-[#e5c589] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f4ede0]"
-            >
-              <span>PLAY</span>
-              <span aria-hidden="true" className="text-base leading-none transition-transform group-hover:translate-x-1">
-                →
-              </span>
-            </button>
+          {/* Primary Actions */}
+          <div className="mt-8 flex flex-col gap-3 w-60">
+            {hasContinue ? (
+              <>
+                <button
+                  type="button"
+                  data-continue="true"
+                  onClick={onContinue}
+                  className="group flex flex-col items-start px-6 py-3 bg-[#d6b272] hover:bg-[#e5c589] text-[#111316] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f4ede0]"
+                >
+                  <div className="w-full flex items-center justify-between text-sm font-semibold tracking-[0.22em]">
+                    <span>CONTINUE</span>
+                    <span aria-hidden="true" className="text-base leading-none transition-transform group-hover:translate-x-1">
+                      →
+                    </span>
+                  </div>
+                  <span className="mt-0.5 text-[10px] font-mono tracking-[0.14em] text-[#2c2214]">
+                    {continueZoneLabel}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-start="true"
+                  onClick={onPlay}
+                  className="flex items-center justify-between px-6 py-2.5 text-xs font-medium tracking-[0.2em] text-[#f4ede0] bg-[#0b0e11]/75 border border-[#d6b272]/45 hover:border-[#d6b272] transition-colors cursor-pointer"
+                >
+                  <span>NEW EXPEDITION</span>
+                  <span aria-hidden="true" className="text-sm leading-none text-[#d6b272]">→</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                data-start="true"
+                onClick={onPlay}
+                className="group flex items-center justify-between px-6 py-3.5 text-sm font-semibold tracking-[0.22em] text-[#111316] bg-[#d6b272] hover:bg-[#e5c589] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f4ede0]"
+              >
+                <span>PLAY</span>
+                <span aria-hidden="true" className="text-base leading-none transition-transform group-hover:translate-x-1">
+                  →
+                </span>
+              </button>
+            )}
 
             <div className="flex items-center gap-6 pt-2">
               <button

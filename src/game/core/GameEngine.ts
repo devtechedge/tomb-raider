@@ -32,18 +32,19 @@ import { InputController } from './InputController';
 import { ParticlePool } from './ParticlePool';
 import { PhysicsWorld } from './Physics';
 import { PostFXPipeline, resolveGraphicsTier } from './PostFXPipeline';
+import { buildHudSnapshot, buildZoneMapSnapshot } from './HudAssembler';
+import { buildFinishRunResult, resetRunSystems } from './RunLifecycleController';
+import { hasGrappleStrikeTarget, resolveWeaponFire } from './WeaponFireController';
 import {
   createExplorationState,
-  getExploredIndices,
-  getExploredPercent,
-  isPositionDiscovered,
   markExplored,
-  resetExplorationState,
   type ZoneMapSnapshot,
 } from './ZoneMapProjection';
 import {
   BANDAGE_HEAL_AMOUNT,
-  calculateMasteryMedal,
+  canContinueFromCheckpoint,
+  computeModalFrameDecision,
+  isOpaqueModalMode,
   canAffordUpgrade,
   CHRONICLE_RELICS,
   createDefaultSaveData,
@@ -52,11 +53,7 @@ import {
   getUpgradeCost,
   getZoneEnvConfig,
   getZoneFromZ,
-  medalRank,
   ORRERY_SHARDS,
-  raySphereIntersect,
-  TOTAL_RELICS,
-  TOTAL_SHARDS,
   WIND_DIR,
   ZONE_METADATA,
 } from './rules';
@@ -84,9 +81,6 @@ export interface ProjectionFrame {
 }
 
 // Zero-GC module-level scratch objects
-const _aimDir = new THREE.Vector3();
-const _shotOrigin = new THREE.Vector3();
-const _toEnemy = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _wpPos = new THREE.Vector3();
 const _wristPos = new THREE.Vector3();
@@ -213,6 +207,9 @@ export class GameEngine {
   private currentInteractAction: (() => void) | null = null;
   private bossDorsalActive = false;
   private contextLost = false;
+  private modalNeedsRender = true;
+  private prevBowPerfectDraw = false;
+  private readonly brazierOrigins: { x: number; y: number; z: number }[] = [];
 
   // Loop lifecycle
   private frameId = 0;
@@ -366,6 +363,9 @@ export class GameEngine {
       this.world.campfireOrigins,
       this.isSoftwareGl
     );
+    for (const light of this.world.braziers) {
+      this.brazierOrigins.push({ x: light.position.x, y: light.position.y, z: light.position.z });
+    }
 
     this.vfx = new VfxManager(this.scene);
 
@@ -424,6 +424,7 @@ export class GameEngine {
     };
     this.handleContextRestoredBound = () => {
       this.contextLost = false;
+      this.modalNeedsRender = true;
       this.postFx.applyQuality(this.save.settings.graphicsQuality, this.atmosphere.sunLight);
       this.showToast('Graphics context restored', 'gold');
     };
@@ -787,52 +788,23 @@ export class GameEngine {
     this.prompt = null;
     this.currentInteractAction = null;
     this.bossDorsalActive = false;
-    this.checkpoints.clear();
-    this.cinematics.reset();
-    resetExplorationState(this.exploration);
-    markExplored(this.exploration, this.traversal.position.x, this.traversal.position.z, 18);
-    if (this.world.campfires[0]) {
-      this.checkpoints.markCampfireDiscovered(this.world.campfires[0].id);
-    }
-
-    for (const sc of this.world.shortcuts) {
-      sc.triggered = false;
-      const meshes = this.world.shortcutMeshes.get(sc.id);
-      if (meshes) {
-        meshes.platform.position.y = sc.platformRestY;
-        meshes.rope.visible = true;
-        meshes.knot.visible = true;
-      }
-      const col = this.physics.colliders[sc.colliderIndex];
-      if (col) {
-        const halfH = (col.maxY - col.minY) * 0.5;
-        col.minY = sc.platformRestY - halfH;
-        col.maxY = sc.platformRestY + halfH;
-      }
-    }
-    this.physics.markDirty();
-
-    this.clearAmmoPickups();
-    this.clearHazards();
-    this.traversal.reset();
-    this.cameraRig.resetBehindPlayer(0);
-    this.puzzle.reset(this.world, this.physics);
-    this.combat.reset(this.save.upgrades);
-
-    const mult = getCombatMultipliers(
-      this.save.settings.combatDifficulty,
-      this.save.settings.ngPlus.glassCannon
-    );
-    this.enemies.spawnAll(mult.enemyHp);
-
-    for (const r of CHRONICLE_RELICS) {
-      const m = this.world.relicMeshes.get(r.id);
-      if (m) m.visible = !this.save.discoveredRelics.includes(r.id);
-    }
-    for (const s of ORRERY_SHARDS) {
-      const m = this.world.shardMeshes.get(s.id);
-      if (m) m.visible = !this.save.collectedShards.includes(s.id);
-    }
+    resetRunSystems({
+      world: this.world,
+      physics: this.physics,
+      traversal: this.traversal,
+      cameraRig: this.cameraRig,
+      puzzle: this.puzzle,
+      combat: this.combat,
+      enemies: this.enemies,
+      checkpoints: this.checkpoints,
+      cinematics: this.cinematics,
+      exploration: this.exploration,
+      save: this.save,
+      clearEffects: () => {
+        this.clearAmmoPickups();
+        this.clearHazards();
+      },
+    });
   }
 
   public startNewGame(fromGesture = true): void {
@@ -850,6 +822,29 @@ export class GameEngine {
     }
     this.showZoneBanner('zone1');
     this.saveCheckpoint();
+  }
+
+  public continueFromSavedCheckpoint(fromGesture = true): boolean {
+    if (!canContinueFromCheckpoint(this.save) || !this.save.checkpoint) {
+      return false;
+    }
+    if (fromGesture) {
+      this.sound.markUserGesture();
+      this.sound.unlock();
+    }
+    this.sound.playUiChime();
+    this.sound.setPaused(false);
+    const savedCp = this.save.checkpoint;
+    this.resetRunState();
+    this.checkpoints.lastCheckpoint = savedCp;
+    this.respawnAtCheckpoint();
+    this.setMode('playing');
+    this.input.clearTransient();
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    this.showZoneBanner(savedCp.zone);
+    return true;
   }
 
   public reloadLastCheckpoint(): void {
@@ -878,68 +873,18 @@ export class GameEngine {
   }
 
   public getMapSnapshot(): ZoneMapSnapshot {
-    const waterState = this.puzzle.getWaterState(this.world.waterMesh.position.y);
-    return {
+    return buildZoneMapSnapshot({
       zone: this.zone,
-      playerX: this.traversal.position.x,
-      playerZ: this.traversal.position.z,
-      playerYaw: this.traversal.yaw,
-      inCombat: this.stealthState === 'combat',
-      scannerActive: this.scanner.active,
-      waterState,
-      waterLevelY: this.world.waterMesh.position.y,
-      zone1GateOpen: this.puzzle.zone1GateOpen,
-      zone2Solved: this.puzzle.zone2Solved,
-      zone3RingsAligned: [
-        this.puzzle.zone3RingsAligned[0],
-        this.puzzle.zone3RingsAligned[1],
-        this.puzzle.zone3RingsAligned[2],
-      ],
-      exploredCells: getExploredIndices(this.exploration),
-      exploredPct: getExploredPercent(this.exploration),
-      campfires: this.world.campfires.map((cf) => ({
-        id: cf.id,
-        x: cf.position.x,
-        z: cf.position.z,
-        zone: cf.zone,
-        discovered: this.checkpoints.isCampfireDiscovered(cf.id),
-        label: ZONE_METADATA[cf.zone].subtitle,
-      })),
-      relics: CHRONICLE_RELICS.map((r) => ({
-        id: r.id,
-        x: r.position.x,
-        z: r.position.z,
-        zone: r.zone,
-        discovered: this.save.discoveredRelics.includes(r.id),
-        inFog: !isPositionDiscovered(this.exploration, r.position.x, r.position.z),
-      })),
-      shards: ORRERY_SHARDS.map((s) => ({
-        id: s.id,
-        x: s.position.x,
-        z: s.position.z,
-        zone: s.zone,
-        collected: this.save.collectedShards.includes(s.id),
-        inFog: !isPositionDiscovered(this.exploration, s.position.x, s.position.z),
-      })),
-      plates: this.world.plates.map((pl) => ({
-        id: pl.id,
-        x: pl.position.x,
-        z: pl.position.z,
-        zone: pl.zone,
-        pressed: pl.pressed,
-        weighted: pl.weighted,
-      })),
-      mirrors: this.world.mirrors.map((m) => ({
-        id: m.id,
-        x: m.position.x,
-        z: m.position.z,
-        yaw: m.yaw,
-        locked: m.locked,
-        receivesBeam: m.receivesBeam,
-      })),
+      traversal: this.traversal,
+      stealthState: this.stealthState,
+      scanner: this.scanner,
+      puzzle: this.puzzle,
+      world: this.world,
+      exploration: this.exploration,
+      checkpoints: this.checkpoints,
+      save: this.save,
       shortcutsCut: this.shortcutsCut,
-      shortcutsTotal: this.world.shortcuts.length,
-    };
+    });
   }
 
   public closeModal(): void {
@@ -969,6 +914,11 @@ export class GameEngine {
       this.mode !== 'map'
     ) {
       this.modalOrigin = this.mode === 'title' ? 'title' : this.mode === 'paused' ? 'paused' : 'playing';
+    }
+    if (isOpaqueModalMode(next) || isOpaqueModalMode(this.mode)) {
+      this.modalNeedsRender = true;
+      this.lastTimestamp = performance.now();
+      this.simAccum = 0;
     }
     this.mode = next;
     if (typeof document !== 'undefined') {
@@ -1133,9 +1083,9 @@ export class GameEngine {
   public triggerDistraction(): void {
     if (this.mode !== 'playing') return;
     if (!this.combat.triggerDistraction()) return;
-    this.cameraRig.getAimForward(_aimDir);
-    const tx = this.traversal.position.x + _aimDir.x * 11;
-    const tz = this.traversal.position.z + _aimDir.z * 11;
+    this.cameraRig.getAimForward(_camDir);
+    const tx = this.traversal.position.x + _camDir.x * 11;
+    const tz = this.traversal.position.z + _camDir.z * 11;
     this.particles.spawnBurst(tx, this.traversal.position.y + 0.15, tz, 9, 3.6, 0xd4c29a);
     this.sound.playFootstep('sandstone', 0.9);
     this.enemies.notifySound(tx, tz, 16, this.zone);
@@ -1219,280 +1169,57 @@ export class GameEngine {
   private fireActiveWeapon(): void {
     if (this.mode !== 'playing') return;
     if (this.cinematics.isActive()) this.cinematics.skip();
-    const isAiming = this.input.isAiming();
-    const shot = this.combat.tryFire(this.save.upgrades, isAiming);
-    if (!shot.fired) return;
-
-    this.character.triggerMuzzleFlash(shot.weapon, shot.barrelIndex);
-    if (shot.weapon === 'pistols' || shot.weapon === 'scattergun') {
-      this.particles.ejectShellCasing(
-        this.traversal.position,
-        this.traversal.yaw,
-        shot.weapon,
-        shot.barrelIndex
-      );
-      this.enemies.notifySound(this.traversal.position.x, this.traversal.position.z, 24, this.zone);
-    } else if (shot.perfectDraw) {
-      this.showToast('Perfect Draw · Critical Shot', 'gold');
-    }
-    this.sound.playWeaponFire(shot.weapon, this.combat.focusActive);
-    this.cameraRig.addRecoil(
-      shot.weapon === 'scattergun' ? 0.032 : 0.011,
-      (Math.random() - 0.5) * 0.012
-    );
-    this.cameraRig.addShake(shot.weapon === 'scattergun' ? 0.28 : 0.07);
-
-    this.cameraRig.getAimForward(_aimDir);
-    _shotOrigin.copy(this.camera.position);
-
-    let hitAny = false;
-    let critAny = false;
-    let killedAny = false;
-    let shieldBlocked = false;
-
-    for (let p = 0; p < shot.pellets; p++) {
-      const rx = (Math.random() - 0.5) * shot.spread;
-      const ry = (Math.random() - 0.5) * shot.spread;
-      const rz = (Math.random() - 0.5) * shot.spread;
-      const dirX = _aimDir.x + rx;
-      const dirY = _aimDir.y + ry;
-      const dirZ = _aimDir.z + rz;
-      const len = Math.hypot(dirX, dirY, dirZ) || 1;
-      const nx = dirX / len;
-      const ny = dirY / len;
-      const nz = dirZ / len;
-
-      const wallHit = this.physics.raycastWallHit(
-        _shotOrigin.x,
-        _shotOrigin.y,
-        _shotOrigin.z,
-        nx,
-        ny,
-        nz,
-        shot.range
-      );
-
-      // Shootable rope/pulley shortcuts
-      let hitShortcut = false;
-      for (const sc of this.world.shortcuts) {
-        if (sc.triggered || sc.zone !== this.zone) continue;
-        const hitDist = raySphereIntersect(
-          _shotOrigin.x,
-          _shotOrigin.y,
-          _shotOrigin.z,
-          nx,
-          ny,
-          nz,
-          sc.ropeTarget.x,
-          sc.ropeTarget.y,
-          sc.ropeTarget.z,
-          0.9,
-          wallHit.dist
-        );
-        if (hitDist !== null) {
-          sc.triggered = true;
-          hitShortcut = true;
-          this.shortcutsCut++;
-          const meshes = this.world.shortcutMeshes.get(sc.id);
-          if (meshes) {
-            meshes.platform.position.y = sc.platformDroppedY;
-            meshes.rope.visible = false;
-            meshes.knot.visible = false;
-          }
-          const col = this.physics.colliders[sc.colliderIndex];
-          if (col) {
-            const halfH = (col.maxY - col.minY) * 0.5;
-            col.minY = sc.platformDroppedY - halfH;
-            col.maxY = sc.platformDroppedY + halfH;
-            this.physics.markDirty();
-          }
-          this.particles.spawnBurst(sc.ropeTarget.x, sc.ropeTarget.y, sc.ropeTarget.z, 12, 5.2, 0xd9b282);
-          this.sound.playMechanismStone();
-          this.sound.playChime(659.25);
-          this.triggerHaptic(0.25, 0.5, 110);
-          this.showToast(`${sc.label} — shortcut lowered!`, 'gold');
-          break;
-        }
-      }
-      if (hitShortcut) continue;
-
-      let bestEnemy = null;
-      let bestDist = wallHit.dist;
-      let isCrit = false;
-
-      for (const e of this.enemies.enemies) {
-        if (e.state === 'dead') continue;
-        const wpActive = e.kind !== 'sentinel' || e.exposedVents || e.state === 'stagger';
-        if (wpActive) {
-          e.weakpointMesh.getWorldPosition(_wpPos);
-          _toEnemy.subVectors(_wpPos, _shotOrigin);
-          const projWp = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
-          if (projWp > 0 && projWp < bestDist) {
-            const perpSq = _toEnemy.lengthSq() - projWp * projWp;
-            if (perpSq <= (e.weakpointRadius * 1.4) ** 2) {
-              bestDist = projWp;
-              bestEnemy = e;
-              isCrit = true;
-              continue;
-            }
-          }
-        }
-
-        _toEnemy.set(
-          e.position.x - _shotOrigin.x,
-          e.position.y + e.height * 0.52 - _shotOrigin.y,
-          e.position.z - _shotOrigin.z
-        );
-        const projBody = _toEnemy.x * nx + _toEnemy.y * ny + _toEnemy.z * nz;
-        if (projBody > 0 && projBody < bestDist) {
-          const perpSq = _toEnemy.lengthSq() - projBody * projBody;
-          if (perpSq <= (e.radius * 1.45) ** 2) {
-            bestDist = projBody;
-            bestEnemy = e;
-            isCrit = false;
-          }
-        }
-      }
-
-      if (bestEnemy) {
-        const hitX = _shotOrigin.x + nx * bestDist;
-        const hitY = _shotOrigin.y + ny * bestDist;
-        const hitZ = _shotOrigin.z + nz * bestDist;
-
-        if (!isCrit && this.enemies.checkShieldBlock(bestEnemy, _shotOrigin)) {
-          // Scattergun & perfect-draw arrows rattle Breacher shields hard!
-          if (shot.shieldStaggerMult > 1.1) {
-            bestEnemy.stagger += shot.stagger * shot.shieldStaggerMult * 0.45;
-            bestEnemy.flashTimer = 0.09;
-          }
-          shieldBlocked = true;
-          this.particles.spawnBurst(hitX, hitY, hitZ, 9, 6.2, 0xffd27a);
-          this.sound.playShieldClang(bestEnemy.position);
-          continue;
-        }
-
-        hitAny = true;
-        if (isCrit || shot.perfectDraw) critAny = true;
-        let dmg = this.combat.computeShotDamage(
-          shot.weapon,
-          isCrit || shot.perfectDraw,
-          this.save.upgrades,
-          shot.perfectDraw
-        );
-        if (bestEnemy.kind === 'sentinel') {
-          dmg = Math.max(1, Math.round(dmg * this.puzzle.getBossShieldMultiplier()));
-        }
-        const killed = this.enemies.applyDamage(
-          bestEnemy,
-          dmg,
-          shot.stagger * (isCrit ? 1.5 : 1),
-          'combat',
-          shot.weapon === 'bow'
-        );
-        if (killed) killedAny = true;
-        if (isCrit || shot.perfectDraw) {
-          const mult = getCombatMultipliers(
-            this.save.settings.combatDifficulty,
-            this.save.settings.ngPlus.glassCannon
-          );
-          this.combat.addFocus('crit', this.save.upgrades.focusDuration, mult.focusGain);
-        }
-        this.particles.spawnBurst(
-          hitX,
-          hitY,
-          hitZ,
-          isCrit ? 10 : 5,
-          isCrit ? 5.5 : 3.2,
-          isCrit ? 0xffc64b : bestEnemy.kind === 'sentinel' ? 0xf4a042 : 0xd9b282
-        );
-      } else if (wallHit.hit) {
-        const color =
-          wallHit.surface === 'bronze'
-            ? 0xffd27a
-            : wallHit.surface === 'water'
-            ? 0x99e8ed
-            : wallHit.surface === 'wood'
-            ? 0x9c7248
-            : 0xcab596;
-        this.particles.spawnBurst(
-          _shotOrigin.x + nx * wallHit.dist,
-          _shotOrigin.y + ny * wallHit.dist,
-          _shotOrigin.z + nz * wallHit.dist,
-          4,
-          3.4,
-          color
-        );
-      }
-    }
-
-    if (hitAny) {
-      this.combat.triggerHitFeedback(critAny, killedAny);
-      this.sound.playImpact(critAny, hitAny && !critAny);
-    } else if (shieldBlocked) {
-      this.showToast('Shield blocked — flank or aim for weakpoint!', 'warning');
-    }
+    resolveWeaponFire({
+      zone: this.zone,
+      save: this.save,
+      isAiming: this.input.isAiming(),
+      camera: this.camera,
+      cameraRig: this.cameraRig,
+      combat: this.combat,
+      character: this.character,
+      traversal: this.traversal,
+      particles: this.particles,
+      physics: this.physics,
+      world: this.world,
+      enemies: this.enemies,
+      puzzle: this.puzzle,
+      sound: this.sound,
+      showToast: (text, tone) => this.showToast(text, tone),
+      triggerHaptic: (w, s, ms) => this.triggerHaptic(w, s, ms),
+      onShortcutCut: () => {
+        this.shortcutsCut++;
+      },
+    });
   }
 
   private finishRun(outcome: 'victory' | 'defeat'): void {
-    const relicsCount = this.save.discoveredRelics.length;
-    const medal = calculateMasteryMedal({
-      clearTimeSec: this.elapsedSec,
-      relicsFound: relicsCount,
-      damageTaken: this.damageTaken,
-      maxFocusCombo: this.combat.maxFocusCombo,
+    const result = buildFinishRunResult({
       outcome,
-    });
-
-    let isNewBestTime = false;
-    if (outcome === 'victory') {
-      if (this.zoneSplits.zone3 === null) {
-        this.zoneSplits.zone3 = this.elapsedSec;
-      }
-      const prevZ3 = this.save.bestSplits.zone3;
-      if (prevZ3 === null || this.elapsedSec < prevZ3) {
-        if (prevZ3 !== null) this.splitDeltaSec = this.elapsedSec - prevZ3;
-        this.save.bestSplits.zone3 = this.elapsedSec;
-      }
-      if (this.save.bestClearTimeSec === null || this.elapsedSec < this.save.bestClearTimeSec) {
-        this.save.bestClearTimeSec = this.elapsedSec;
-        isNewBestTime = true;
-      }
-      if (medalRank(medal) > medalRank(this.save.bestMedal)) {
-        this.save.bestMedal = medal;
-      }
-      this.save.hasCompletedOnce = true;
-      this.save.checkpoint = null;
-      this.sound.playChime(783.99);
-    } else if (this.save.settings.ngPlus.oneLife) {
-      this.save.highestZone = 'zone1';
-      this.save.checkpoint = null;
-      this.showToast('One-Life failed — descent reset to Zone 1.', 'warning');
-    }
-    persistSaveData(this.save);
-    this.onSaveUpdate(this.save);
-
-    this.runStats = {
-      outcome,
-      clearTimeSec: this.elapsedSec,
-      relicsFound: relicsCount,
-      totalRelics: TOTAL_RELICS,
-      shardsFound: this.save.collectedShards.length,
+      save: this.save,
+      elapsedSec: this.elapsedSec,
       damageTaken: this.damageTaken,
       enemiesDefeated: this.enemiesDefeated,
       maxFocusCombo: this.combat.maxFocusCombo,
       highestZone: this.zone,
       bossHpRemainingPct: this.enemies.getBossHpPct(),
-      medal,
-      isNewBestTime,
-      combatDifficulty: this.save.settings.combatDifficulty,
-      puzzleDifficulty: this.save.settings.puzzleDifficulty,
-      zoneSplits: { ...this.zoneSplits },
+      zoneSplits: this.zoneSplits,
       silentTakedowns: this.silentTakedowns,
       trapKills: this.trapKills,
       pillarStaggers: this.pillarStaggers,
       arrowsRecovered: this.arrowsRecovered,
-    };
-
+    });
+    this.save = result.save;
+    this.runStats = result.runStats;
+    if (result.splitDeltaSec !== null) {
+      this.splitDeltaSec = result.splitDeltaSec;
+    }
+    if (outcome === 'victory') {
+      this.sound.playChime(783.99);
+    } else if (this.save.settings.ngPlus.oneLife) {
+      this.showToast('One-Life failed — descent reset to Zone 1.', 'warning');
+    }
+    persistSaveData(this.save);
+    this.onSaveUpdate(this.save);
     this.setMode('gameover');
   }
 
@@ -2031,6 +1758,11 @@ export class GameEngine {
 
     this.elapsedSec += realDt;
     this.combat.update(realDt, this.save.upgrades, this.input.isAiming());
+    const bowPerfectNow = this.combat.isBowPerfectDraw();
+    if (bowPerfectNow && !this.prevBowPerfectDraw) {
+      this.sound.playBowSweetSpotTick();
+    }
+    this.prevBowPerfectDraw = bowPerfectNow;
     markExplored(this.exploration, this.traversal.position.x, this.traversal.position.z, 16);
 
     if (this.combat.hitstopTimer > 0) {
@@ -2109,6 +1841,8 @@ export class GameEngine {
         darkness: this.save.settings.ngPlus.darknessDescent,
         cameraPos: this.camera.position,
         destructiblePillars: this.world.destructiblePillars,
+        gate1Open: this.puzzle.zone1GateOpen,
+        gate2Open: this.puzzle.zone2Solved,
       }
     );
     this.stealthState = this.enemies.getStealthState(this.zone);
@@ -2140,6 +1874,15 @@ export class GameEngine {
       ? (Math.min(3, Math.max(1, bossEntity.phase)) as 1 | 2 | 3)
       : 0;
     this.sound.updateAtmosphere(this.zone, combatLevel, enclosure, realDt, underwater, bossPhase);
+    this.sound.updateSpatialAmbience(
+      this.traversal.position,
+      this.zone,
+      this.world.campfireOrigins,
+      this.brazierOrigins,
+      this.puzzle.zone2WaterLow,
+      bossPhase,
+      realDt
+    );
     this.camera.getWorldDirection(_camDir);
     this.sound.updateListener(this.camera.position, _camDir);
 
@@ -2243,81 +1986,61 @@ export class GameEngine {
       }
     }
 
-    const meta = ZONE_METADATA[this.zone];
-    this.onHudUpdate({
-      mode: this.mode,
-      zone: this.zone,
-      zoneTitle: meta.title,
-      zoneSubtitle: meta.subtitle,
-      hp: Math.round(this.hp),
-      maxHp: this.maxHp,
-      ghostHp: Math.round(this.ghostHp),
-      focus: Math.round(this.combat.focus),
-      maxFocus: Math.round(this.combat.maxFocus),
-      focusActive: this.combat.focusActive,
-      focusCombo: this.combat.focusCombo,
-      stamina: Math.round(this.traversal.stamina),
-      staminaExhausted: this.traversal.staminaExhausted,
-      traversal: this.traversal.state,
-      activeWeapon: this.combat.activeWeapon,
-      weapons: {
-        pistols: { ...this.combat.weapons.pistols },
-        bow: { ...this.combat.weapons.bow },
-        scattergun: { ...this.combat.weapons.scattergun },
-      },
-      reloadProgress: this.combat.getReloadProgress(),
-      weaponDrawTimer: this.combat.drawTimer,
-      aiming: this.input.isAiming(),
-      pointerLocked: this.input.pointerLocked,
-      scannerActive: this.scanner.active,
-      scannerCooldownPct: this.scanner.getCooldownPct(),
-      elapsedSec: this.elapsedSec,
-      zoneSplits: { ...this.zoneSplits },
-      relicsFound: this.save.discoveredRelics.length,
-      totalRelics: TOTAL_RELICS,
-      shardsAvailable: Math.max(0, this.save.collectedShards.length - this.save.spentShards),
-      shardsTotal: TOTAL_SHARDS,
-      mirrorsAligned: this.puzzle.mirrorsAlignedCount,
-      mirrorsTotal: 3,
-      astrolabeProgress: this.puzzle.zone3RingsAligned.filter(Boolean).length,
-      prompt: this.prompt,
-      boss: this.zone === 'zone3' ? this.enemies.getBossHud() : null,
-      toast: this.toast,
-      hitMarker: this.combat.hitMarkerTimer,
-      critMarker: this.combat.critMarkerTimer,
-      damageFlash: this.damageFlash,
-      photoFilter: this.photoFilter,
-      weakpoints,
-      zone1GateOpen: this.puzzle.zone1GateOpen,
-      zone2WaterLow: this.puzzle.zone2WaterLow,
-      zone2Solved: this.puzzle.zone2Solved,
-      zone3RingsAligned: this.puzzle.zone3RingsAligned.filter(Boolean).length,
-      runStats: this.runStats,
-      hasCompletedOnce: this.save.hasCompletedOnce,
-      modalOrigin: this.modalOrigin,
-      zoneBanner: this.zoneBanner,
-      audioCaption: this.audioCaption,
-      savePulseId: this.savePulseId,
-      checkpointActive: Boolean(this.checkpoints.lastCheckpoint),
-      contextPrompt: this.contextPrompt,
-      bandages: this.combat.bandages,
-      maxBandages: this.combat.maxBandages,
-      bandageProgress: this.combat.getBandageProgress(),
-      stealthState: this.stealthState,
-      inCover: this.inCover,
-      distractionCooldownPct: this.combat.getDistractionCooldownPct(),
-      silentTakedowns: this.silentTakedowns,
-      trapKills: this.trapKills,
-      pillarStaggers: this.pillarStaggers,
-      breathPct: Math.round((this.breathSec / this.maxBreathSec) * 100),
-      damageArc: this.damageArc,
-      threatPips:
-        this.mode === 'playing'
-          ? this.enemies.getThreatPips(this.traversal.position, this.cameraRig.yaw, this.zone)
-          : [],
-      splitDeltaSec: this.splitDeltaSec,
-      shortcutsCut: this.shortcutsCut,
-    });
+    const grappleStrikeTarget =
+      this.mode === 'playing'
+        ? hasGrappleStrikeTarget(
+            this.camera,
+            this.cameraRig,
+            this.traversal.position,
+            this.enemies,
+            this.zone
+          )
+        : false;
+
+    this.onHudUpdate(
+      buildHudSnapshot({
+        mode: this.mode,
+        zone: this.zone,
+        hp: this.hp,
+        maxHp: this.maxHp,
+        ghostHp: this.ghostHp,
+        combat: this.combat,
+        traversal: this.traversal,
+        scanner: this.scanner,
+        puzzle: this.puzzle,
+        enemies: this.enemies,
+        checkpoints: this.checkpoints,
+        save: this.save,
+        aiming: this.input.isAiming(),
+        pointerLocked: this.input.pointerLocked,
+        elapsedSec: this.elapsedSec,
+        zoneSplits: this.zoneSplits,
+        prompt: this.prompt,
+        toast: this.toast,
+        damageFlash: this.damageFlash,
+        photoFilter: this.photoFilter,
+        weakpoints,
+        runStats: this.runStats,
+        modalOrigin: this.modalOrigin,
+        zoneBanner: this.zoneBanner,
+        audioCaption: this.audioCaption,
+        savePulseId: this.savePulseId,
+        contextPrompt: this.contextPrompt,
+        stealthState: this.stealthState,
+        inCover: this.inCover,
+        silentTakedowns: this.silentTakedowns,
+        trapKills: this.trapKills,
+        pillarStaggers: this.pillarStaggers,
+        breathSec: this.breathSec,
+        maxBreathSec: this.maxBreathSec,
+        damageArc: this.damageArc,
+        cameraYaw: this.cameraRig.yaw,
+        splitDeltaSec: this.splitDeltaSec,
+        shortcutsCut: this.shortcutsCut,
+        grappleStrikeTarget,
+        cinematicActive: this.cinematics.isActive(),
+      })
+    );
   }
 
   private scheduleNextFrame(): void {
@@ -2351,20 +2074,32 @@ export class GameEngine {
   private tick(): void {
     if (this.disposed) return;
     const now = performance.now();
-    const rawDt = Math.min((now - this.lastTimestamp) / 1000, 0.05);
+    const decision = computeModalFrameDecision(
+      this.mode,
+      this.modalNeedsRender,
+      (now - this.lastTimestamp) / 1000
+    );
+    const rawDt = decision.clampedDt;
     this.lastTimestamp = now;
+    this.modalNeedsRender = decision.nextModalNeedsRender;
 
     if (!this.contextLost) {
-      this.simAccum += rawDt;
-      while (this.simAccum >= FIXED_DT) {
-        this.stepSimulation(FIXED_DT);
-        this.simAccum -= FIXED_DT;
+      if (decision.shouldSimulate) {
+        this.simAccum += rawDt;
+        while (this.simAccum >= FIXED_DT) {
+          this.stepSimulation(FIXED_DT);
+          this.simAccum -= FIXED_DT;
+        }
       }
 
-      this.postFx.render();
-      this.smoothedFrameMs = this.smoothedFrameMs * 0.9 + rawDt * 1000 * 0.1;
-      this.postFx.recordFrameMs(rawDt * 1000);
-      this.emitProjectionFrame();
+      if (decision.shouldRender) {
+        this.postFx.render();
+        if (decision.shouldSimulate) {
+          this.smoothedFrameMs = this.smoothedFrameMs * 0.9 + rawDt * 1000 * 0.1;
+          this.postFx.recordFrameMs(rawDt * 1000);
+          this.emitProjectionFrame();
+        }
+      }
     }
 
     this.hudEmitAccum += rawDt;
@@ -2383,6 +2118,7 @@ export class GameEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.postFx.resize(w, h);
+    this.modalNeedsRender = true;
   }
 
   public dispose(): void {

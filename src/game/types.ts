@@ -447,4 +447,8 @@ export interface HudSnapshot {
   silentTakedowns?: number;
   trapKills?: number;
   pillarStaggers?: number;
+  bowDrawPct?: number;
+  bowSweetSpot?: boolean;
+  grappleStrikeTarget?: boolean;
+  cinematicActive?: boolean;
 }

@@ -17,6 +17,8 @@ import {
 import { buildSluiceZone } from './world/SluiceBuilder';
 import { buildCisternZone } from './world/CisternBuilder';
 import { buildAstrolabeZone } from './world/AstrolabeBuilder';
+import { batchFoliageGroup, batchGroupStaticMeshes } from './world/GeometryBatcher';
+import { applyEnvironmentDetailPass } from './world/EnvironmentDetailPass';
 
 export type { WorldRefs };
 
@@ -392,6 +394,138 @@ export function buildWorld(
   });
   const dustPoints = new THREE.Points(moteGeo, moteMat);
   group.add(dustPoints);
+
+  // Add seam weathering, instanced rubble scatter, wet-line/foam trim, and volumetric dust shafts
+  applyEnvironmentDetailPass(state);
+
+  // Consolidate foliage sub-meshes (each swaying Group becomes 1–2 draw calls)
+  for (const fg of state.foliageGroups) {
+    batchFoliageGroup(fg);
+  }
+
+  // Build exclusion set of all animated, interactive, destructible, or named meshes
+  const excludeBatch = new Set<THREE.Object3D>([
+    sky.mesh,
+    gate1Mesh,
+    gate2Mesh,
+    waterMesh,
+    buoyantRaft,
+    sunBeamCore,
+    crownAltar,
+    crownBeam,
+    dustPoints,
+  ]);
+  const addAll = (items: Iterable<THREE.Object3D>) => {
+    for (const item of items) excludeBatch.add(item);
+  };
+  addAll(state.grappleMeshes.values());
+  addAll(state.mirrorMeshes.values());
+  addAll(state.mirrorBeams);
+  addAll(state.plateMeshes.values());
+  addAll(state.leverMeshes.values());
+  addAll(state.flameMeshes);
+  addAll(state.relicMeshes.values());
+  addAll(state.shardMeshes.values());
+  addAll(state.astrolabeRings);
+  addAll(state.godRays);
+  addAll(state.pennants);
+  addAll(state.foliageGroups);
+  addAll(state.birds);
+  addAll(state.coverPillars);
+  addAll(state.crumblingMeshes.values());
+  addAll(state.pendulumMeshes.values());
+  addAll(state.dartMeshes.values());
+  for (const puffs of state.steamVentMeshes.values()) addAll(puffs);
+  addAll(state.counterweightMeshes.values());
+  addAll(state.dustSheets);
+  addAll(state.heatShimmers);
+  addAll(state.lizards);
+  addAll(state.ambientLanterns);
+  addAll(state.underfloorGears);
+  addAll(state.sentinelTethers);
+  for (const sm of shortcutMeshes.values()) {
+    excludeBatch.add(sm.platform);
+    excludeBatch.add(sm.rope);
+    excludeBatch.add(sm.knot);
+  }
+  for (const sc of state.scannableMeshes) excludeBatch.add(sc.obj);
+  const cogL = group.getObjectByName('gate1CogLeft');
+  const cogR = group.getObjectByName('gate1CogRight');
+  if (cogL) excludeBatch.add(cogL);
+  if (cogR) excludeBatch.add(cogR);
+  // Keep animated Zone 1 circuit channel meshes separate (PuzzleSystem drives emissiveIntensity)
+  const circuitMatSet = new Set<THREE.Material>(state.zone1CircuitMats);
+  group.traverse((obj) => {
+    if (obj instanceof THREE.Mesh && !Array.isArray(obj.material) && circuitMatSet.has(obj.material)) {
+      excludeBatch.add(obj);
+    }
+  });
+
+  // Internally batch rigid sub-meshes inside animated/interactive groups
+  // while keeping every named pivot, weakpoint, glass pane, and core intact.
+  const batchEach = (items: Iterable<THREE.Object3D>) => {
+    for (const item of items) {
+      if (item instanceof THREE.Group) batchGroupStaticMeshes(item, { disposeSources: true });
+    }
+  };
+  batchEach(state.grappleMeshes.values());
+  batchEach(state.relicMeshes.values());
+  batchEach(state.shardMeshes.values());
+  batchEach(state.astrolabeRings);
+  batchEach(state.coverPillars);
+  batchEach(state.crumblingMeshes.values());
+  batchEach(state.pendulumMeshes.values());
+  batchEach(state.dartMeshes.values());
+  batchEach(state.counterweightMeshes.values());
+  batchEach(state.ambientLanterns);
+  batchEach(state.underfloorGears);
+  batchEach(state.lizards);
+  for (const mm of state.mirrorMeshes.values()) {
+    const head = mm.getObjectByName('mirrorHead');
+    if (head) {
+      const glass = head.getObjectByName('mirrorGlass');
+      batchGroupStaticMeshes(head, {
+        exclude: glass ? new Set([glass]) : undefined,
+        disposeSources: true,
+      });
+      batchGroupStaticMeshes(mm, { exclude: new Set([head]), disposeSources: true });
+    }
+  }
+  for (const lm of state.leverMeshes.values()) {
+    const arm = lm.getObjectByName('leverArm');
+    if (arm) {
+      batchGroupStaticMeshes(arm, { disposeSources: true });
+      batchGroupStaticMeshes(lm, { exclude: new Set([arm]), disposeSources: true });
+    }
+  }
+  for (const bird of state.birds) {
+    const lw = bird.getObjectByName('leftWing');
+    const rw = bird.getObjectByName('rightWing');
+    if (lw) batchGroupStaticMeshes(lw, { disposeSources: true });
+    if (rw) batchGroupStaticMeshes(rw, { disposeSources: true });
+    const wingEx = new Set<THREE.Object3D>();
+    if (lw) wingEx.add(lw);
+    if (rw) wingEx.add(rw);
+    batchGroupStaticMeshes(bird, { exclude: wingEx, disposeSources: true });
+  }
+  if (gate1Mesh instanceof THREE.Group) batchGroupStaticMeshes(gate1Mesh, { disposeSources: true });
+  if (gate2Mesh instanceof THREE.Group) batchGroupStaticMeshes(gate2Mesh, { disposeSources: true });
+  if (buoyantRaft instanceof THREE.Group) batchGroupStaticMeshes(buoyantRaft, { disposeSources: true });
+  if (crownAltar instanceof THREE.Group) {
+    const core = crownAltar.getObjectByName('crownCore');
+    batchGroupStaticMeshes(crownAltar, {
+      exclude: core ? new Set([core]) : undefined,
+      disposeSources: true,
+    });
+  }
+  if (cogL instanceof THREE.Group) batchGroupStaticMeshes(cogL, { disposeSources: true });
+  if (cogR instanceof THREE.Group) batchGroupStaticMeshes(cogR, { disposeSources: true });
+
+  batchGroupStaticMeshes(group, {
+    exclude: excludeBatch,
+    batchTransparent: true,
+    disposeSources: true,
+  });
 
   physics.rebuildSpatialGrid();
 

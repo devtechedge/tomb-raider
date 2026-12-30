@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { computeFootIkAdjustment } from '../core/rules';
 import type { TraversalState, WeaponId } from '../types';
 import type { ProceduralTextureSet } from './TextureFactory';
+import { batchGroupStaticMeshes } from './world/GeometryBatcher';
 
 const _wristScratch = new THREE.Vector3();
 
@@ -48,6 +49,11 @@ export class CharacterRig {
   private readonly scannerRingMat: THREE.MeshStandardMaterial;
   private readonly bootMat: THREE.MeshStandardMaterial;
   private readonly trouserMat: THREE.MeshStandardMaterial;
+  private readonly tankMat: THREE.MeshStandardMaterial;
+  private readonly vestMat: THREE.MeshStandardMaterial;
+  private readonly hipSatchel: THREE.Mesh;
+  private readonly packCanteen: THREE.Group;
+  private readonly packRope: THREE.Mesh;
   private readonly eyelids: THREE.Mesh[] = [];
   private readonly brows: THREE.Mesh[] = [];
   private readonly muzzleFlashL: THREE.Mesh;
@@ -109,7 +115,7 @@ export class CharacterRig {
       color: 0x2b1910,
       roughness: 0.72,
     });
-    const tankMat = new THREE.MeshStandardMaterial({
+    this.tankMat = new THREE.MeshStandardMaterial({
       color: 0xdfd3bc,
       map: textures.ribbedCotton.map,
       normalMap: textures.ribbedCotton.normalMap,
@@ -117,7 +123,8 @@ export class CharacterRig {
       roughness: 0.92,
       metalness: 0.0,
     });
-    const vestMat = new THREE.MeshStandardMaterial({
+    const tankMat = this.tankMat;
+    this.vestMat = new THREE.MeshStandardMaterial({
       color: 0x9aa48e,
       map: textures.ripstop.map,
       normalMap: textures.ripstop.normalMap,
@@ -125,6 +132,7 @@ export class CharacterRig {
       roughness: 0.9,
       metalness: 0.04,
     });
+    const vestMat = this.vestMat;
     this.trouserMat = new THREE.MeshStandardMaterial({
       color: 0xa69378,
       map: textures.twill.map,
@@ -235,6 +243,10 @@ export class CharacterRig {
     pouchR.position.x = 0.155;
     const satchel = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.12, 0.075), leatherMat);
     satchel.position.set(0.05, 0.04, 0.13);
+    const satchelFlap = new THREE.Mesh(new THREE.BoxGeometry(0.166, 0.042, 0.082), leatherMat);
+    satchelFlap.position.set(0, 0.042, 0.002);
+    satchel.add(satchelFlap);
+    this.hipSatchel = satchel;
     const carabiner = new THREE.Mesh(new THREE.TorusGeometry(0.026, 0.006, 6, 12), brassMat);
     carabiner.position.set(-0.14, 0.02, 0.09);
     this.pelvis.add(pouchL, pouchR, satchel, carabiner);
@@ -305,16 +317,23 @@ export class CharacterRig {
       cBuckle.position.set(sx, 0.31, 0.214);
       this.spine.add(cStrap, cBuckle);
     }
+    const canteenGroup = new THREE.Group();
+    canteenGroup.position.set(-0.14, 0.255, 0.145);
     const canteen = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.036, 0.036, 0.11, 10),
+      new THREE.CylinderGeometry(0.036, 0.038, 0.11, 10),
       gunmetalMat
     );
-    canteen.position.set(-0.14, 0.22, 0.145);
+    canteen.position.y = -0.035;
     const canteenCap = new THREE.Mesh(
       new THREE.CylinderGeometry(0.016, 0.016, 0.025, 8),
       brassMat
     );
-    canteenCap.position.set(-0.14, 0.285, 0.145);
+    canteenCap.position.y = 0.03;
+    const canteenBand = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.005, 6, 12), leatherMat);
+    canteenBand.rotation.x = Math.PI / 2;
+    canteenBand.position.y = -0.035;
+    canteenGroup.add(canteen, canteenCap, canteenBand);
+    this.packCanteen = canteenGroup;
     const coilRope = new THREE.Mesh(
       new THREE.TorusGeometry(0.056, 0.014, 8, 18),
       ropeMat
@@ -322,7 +341,8 @@ export class CharacterRig {
     coilRope.rotation.y = Math.PI * 0.42;
     coilRope.rotation.x = 0.28;
     coilRope.position.set(0.135, 0.24, 0.155);
-    this.spine.add(pack, packFlap, bedroll, canteen, canteenCap, coilRope);
+    this.packRope = coilRope;
+    this.spine.add(pack, packFlap, bedroll, canteenGroup, coilRope);
 
     // Neck & sculpted head with subtle facial planes
     const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.058, 0.11, 12), skinMat);
@@ -442,13 +462,34 @@ export class CharacterRig {
       parentObj = segGroup;
     }
 
-    // Shoulders & Arms
+    // Shoulders & Arms with softened vest caps
     for (const sx of [-1, 1]) {
       const deltoid = new THREE.Mesh(new THREE.SphereGeometry(0.062, 12, 10), skinMat);
       deltoid.scale.set(1.06, 1.08, 0.96);
       deltoid.position.set(sx * 0.172, 0.352, 0);
-      this.spine.add(deltoid);
+      const shoulderCuff = new THREE.Mesh(new THREE.TorusGeometry(0.056, 0.011, 6, 14), leatherMat);
+      shoulderCuff.rotation.y = Math.PI / 2;
+      shoulderCuff.position.set(sx * 0.145, 0.355, 0);
+      this.spine.add(deltoid, shoulderCuff);
     }
+
+    const buildHand = (side: number): THREE.Group => {
+      const h = new THREE.Group();
+      const palm = new THREE.Mesh(new THREE.CapsuleGeometry(0.022, 0.026, 4, 8), skinMat);
+      palm.scale.set(0.92, 1.0, 1.12);
+      const fingers = new THREE.Mesh(new THREE.CapsuleGeometry(0.018, 0.024, 4, 8), skinMat);
+      fingers.position.set(0, -0.026, -0.014);
+      fingers.rotation.x = 0.42;
+      const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.0085, 0.022, 4, 6), skinMat);
+      thumb.position.set(side * -0.022, -0.004, -0.016);
+      thumb.rotation.set(0.45, 0, side * 0.55);
+      const gloveBand = new THREE.Mesh(new THREE.TorusGeometry(0.032, 0.007, 6, 12), leatherMat);
+      gloveBand.rotation.x = Math.PI / 2;
+      gloveBand.position.y = 0.03;
+      h.add(palm, fingers, thumb, gloveBand);
+      h.position.set(0, -0.232, -0.008);
+      return h;
+    };
 
     // Left Arm (Kinetix-IV magnetic piton grapple gauntlet)
     this.leftArm.position.set(-0.185, 0.352, 0);
@@ -456,32 +497,45 @@ export class CharacterRig {
     const lUpper = new THREE.Mesh(new THREE.CapsuleGeometry(0.044, 0.21, 6, 10), skinMat);
     lUpper.position.y = -0.132;
     lUpper.castShadow = true;
-    this.leftArm.add(lUpper);
+    const lElbowCuff = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.007, 6, 12), padMat);
+    lElbowCuff.rotation.x = Math.PI / 2;
+    lElbowCuff.position.y = -0.245;
+    this.leftArm.add(lUpper, lElbowCuff);
 
     this.leftForearm.position.set(0, -0.265, 0);
     this.leftArm.add(this.leftForearm);
     const lFore = new THREE.Mesh(new THREE.CapsuleGeometry(0.036, 0.19, 6, 10), skinMat);
     lFore.position.y = -0.115;
-    const lHand = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.068, 0.052), skinMat);
-    lHand.position.set(0, -0.235, -0.008);
+    const lHand = buildHand(-1);
     const lBracer = new THREE.Mesh(
       new THREE.CylinderGeometry(0.045, 0.039, 0.16, 12),
       leatherMat
     );
     lBracer.position.y = -0.14;
     const grappleHousing = new THREE.Mesh(
-      new THREE.BoxGeometry(0.052, 0.095, 0.058),
+      new THREE.CylinderGeometry(0.022, 0.03, 0.105, 8),
       this.grappleEmitterMat
     );
     grappleHousing.position.set(-0.026, -0.155, -0.036);
+    const grappleNozzle = new THREE.Mesh(
+      new THREE.TorusGeometry(0.018, 0.005, 6, 12),
+      brassMat
+    );
+    grappleNozzle.rotation.x = Math.PI / 2;
+    grappleNozzle.position.set(-0.026, -0.205, -0.036);
     const spool = new THREE.Mesh(
       new THREE.CylinderGeometry(0.022, 0.022, 0.035, 10),
       ropeMat
     );
     spool.rotation.z = Math.PI / 2;
     spool.position.set(-0.045, -0.125, -0.036);
+    const spoolFlangeL = new THREE.Mesh(new THREE.TorusGeometry(0.024, 0.004, 6, 12), brassMat);
+    spoolFlangeL.rotation.y = Math.PI / 2;
+    spoolFlangeL.position.set(-0.062, -0.125, -0.036);
+    const spoolFlangeR = spoolFlangeL.clone();
+    spoolFlangeR.position.x = -0.028;
     this.leftWristSocket.position.set(-0.03, -0.16, -0.058);
-    this.leftForearm.add(lFore, lHand, lBracer, grappleHousing, spool, this.leftWristSocket);
+    this.leftForearm.add(lFore, lHand, lBracer, grappleHousing, grappleNozzle, spool, spoolFlangeL, spoolFlangeR, this.leftWristSocket);
 
     // Right Arm (Ocular Pulse scanner wrist bezel)
     this.rightArm.position.set(0.185, 0.352, 0);
@@ -489,14 +543,16 @@ export class CharacterRig {
     const rUpper = new THREE.Mesh(new THREE.CapsuleGeometry(0.044, 0.21, 6, 10), skinMat);
     rUpper.position.y = -0.132;
     rUpper.castShadow = true;
-    this.rightArm.add(rUpper);
+    const rElbowCuff = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.007, 6, 12), padMat);
+    rElbowCuff.rotation.x = Math.PI / 2;
+    rElbowCuff.position.y = -0.245;
+    this.rightArm.add(rUpper, rElbowCuff);
 
     this.rightForearm.position.set(0, -0.265, 0);
     this.rightArm.add(this.rightForearm);
     const rFore = new THREE.Mesh(new THREE.CapsuleGeometry(0.035, 0.19, 6, 10), skinMat);
     rFore.position.y = -0.115;
-    const rHand = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.068, 0.052), skinMat);
-    rHand.position.set(0, -0.235, -0.008);
+    const rHand = buildHand(1);
     const rBracer = new THREE.Mesh(
       new THREE.CylinderGeometry(0.045, 0.039, 0.16, 12),
       leatherMat
@@ -516,19 +572,26 @@ export class CharacterRig {
     scannerBezel.position.set(0.045, -0.175, -0.02);
     this.rightForearm.add(rFore, rHand, rBracer, scannerBand, scannerBezel);
 
-    // Weapons — Kestrel-9 machined dual pistols with animated blowback slide
+    // Weapons — Kestrel-9 machined dual pistols with beveled barrel & animated blowback slide
     const makePistol = (): { group: THREE.Group; slide: THREE.Mesh } => {
       const g = new THREE.Group();
       const frame = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.022, 0.19), gunmetalMat);
       frame.position.set(0, -0.012, -0.068);
-      const slide = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.03, 0.21), gunmetalMat);
+      const slide = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.028, 0.21), gunmetalMat);
       slide.position.set(0, 0.008, -0.075);
-      const comp = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.032, 0.045), brassMat);
-      comp.position.set(0, 0.002, -0.195);
+      const slideTop = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.206, 8), gunmetalMat);
+      slideTop.rotation.x = Math.PI / 2;
+      slideTop.position.set(0, 0.014, 0);
+      slide.add(slideTop);
+      const comp = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.017, 0.048, 8), brassMat);
+      comp.rotation.x = Math.PI / 2;
+      comp.position.set(0, 0.006, -0.198);
+      const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.014, 0.012), brassMat);
+      frontSight.position.set(0, 0.028, -0.175);
       const grip = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.098, 0.044), leatherMat);
       grip.position.set(0, -0.052, 0.0);
       grip.rotation.x = 0.22;
-      g.add(frame, slide, comp, grip);
+      g.add(frame, slide, comp, frontSight, grip);
       g.position.set(0, -0.24, -0.02);
       g.rotation.x = Math.PI / 2;
       return { group: g, slide };
@@ -740,6 +803,55 @@ export class CharacterRig {
     buildLeg(-1, this.leftLeg, this.leftShin);
     buildLeg(1, this.rightLeg, this.rightShin);
     for (const gp of this.stowedPistols) gp.visible = false;
+
+    // Consolidate static sub-meshes per rigid bone so Nadia renders in far fewer draw calls
+    // while keeping every articulated limb, braid link, eyelid, brow, weapon slide, and sway prop intact.
+    batchGroupStaticMeshes(this.pelvis, {
+      exclude: new Set<THREE.Object3D>([this.spine, this.hipSatchel, ...this.stowedPistols]),
+    });
+    batchGroupStaticMeshes(this.spine, {
+      exclude: new Set<THREE.Object3D>([
+        this.head,
+        this.leftArm,
+        this.rightArm,
+        this.packCanteen,
+        this.packRope,
+        this.stowedBow,
+        this.stowedScattergun,
+      ]),
+    });
+    batchGroupStaticMeshes(this.head, {
+      exclude: new Set<THREE.Object3D>([
+        ...this.braidSegments,
+        ...this.looseHairCards,
+        ...this.eyelids,
+        ...this.brows,
+      ]),
+    });
+    batchGroupStaticMeshes(this.leftArm, { exclude: new Set<THREE.Object3D>([this.leftForearm]) });
+    batchGroupStaticMeshes(this.leftForearm, {
+      exclude: new Set<THREE.Object3D>([this.leftWristSocket, this.leftPistol, this.bowGroup]),
+    });
+    batchGroupStaticMeshes(this.rightArm, { exclude: new Set<THREE.Object3D>([this.rightForearm]) });
+    batchGroupStaticMeshes(this.rightForearm, {
+      exclude: new Set<THREE.Object3D>([this.rightPistol, this.scattergunGroup]),
+    });
+    batchGroupStaticMeshes(this.leftLeg, { exclude: new Set<THREE.Object3D>([this.leftShin]) });
+    batchGroupStaticMeshes(this.leftShin);
+    batchGroupStaticMeshes(this.rightLeg, { exclude: new Set<THREE.Object3D>([this.rightShin]) });
+    batchGroupStaticMeshes(this.rightShin);
+    batchGroupStaticMeshes(this.leftPistol, {
+      exclude: new Set<THREE.Object3D>([this.pistolSlideL, this.muzzleFlashL]),
+    });
+    batchGroupStaticMeshes(this.rightPistol, {
+      exclude: new Set<THREE.Object3D>([this.pistolSlideR, this.muzzleFlashR]),
+    });
+    batchGroupStaticMeshes(this.scattergunGroup, {
+      exclude: new Set<THREE.Object3D>([this.sgPump, this.muzzleFlashSG]),
+    });
+    batchGroupStaticMeshes(this.stowedBow);
+    batchGroupStaticMeshes(this.stowedScattergun);
+    batchGroupStaticMeshes(this.packCanteen);
   }
 
   public getLeftWristWorldPosition(out: THREE.Vector3): THREE.Vector3 {
@@ -844,8 +956,15 @@ export class CharacterRig {
     }
     this.bootMat.roughness = THREE.MathUtils.lerp(0.68 + this.dustLevel * 0.16, 0.18, this.wetness);
     this.trouserMat.roughness = THREE.MathUtils.lerp(0.88, 0.38, this.wetness * 0.72);
+    this.tankMat.roughness = THREE.MathUtils.lerp(0.92, 0.56, this.wetness * 0.58);
+    this.vestMat.roughness = THREE.MathUtils.lerp(0.9, 0.48, this.wetness * 0.65);
+    this.tankMat.envMapIntensity = THREE.MathUtils.lerp(1.0, 1.32, this.wetness * 0.55);
+    this.vestMat.envMapIntensity = THREE.MathUtils.lerp(1.0, 1.35, this.wetness * 0.6);
     const darken = 1 - this.wetness * 0.28;
+    const clothDarken = 1 - this.wetness * 0.22;
     this.trouserMat.color.setRGB(0.65 * darken, 0.58 * darken, 0.47 * darken);
+    this.tankMat.color.setRGB(0.87 * clothDarken, 0.83 * clothDarken, 0.74 * clothDarken);
+    this.vestMat.color.setRGB(0.6 * clothDarken, 0.64 * clothDarken, 0.56 * clothDarken);
 
     this.grappleEmitterMat.emissiveIntensity = state === 'grapple_swing' ? 1.45 : 0.16;
     this.scannerRingMat.emissiveIntensity = scannerActive ? 1.8 : 0.16;
@@ -1219,5 +1338,12 @@ export class CharacterRig {
       card.rotation.x = baseRx + flutter + Math.min(0.22, speed * 0.025);
       card.rotation.z = baseRz + localWindX * 0.08 * breezeGust + flutter * 0.65;
     }
+
+    // Damped micro-sway on hip satchel, canteen, and rope coil coupled to gait & landing impulse
+    const equipSwing = Math.sin(this.gaitPhase) * 0.09 * blend + this.landDip * 0.9;
+    this.hipSatchel.rotation.x = THREE.MathUtils.damp(this.hipSatchel.rotation.x, equipSwing * 0.85, 10, dt);
+    this.hipSatchel.rotation.z = THREE.MathUtils.damp(this.hipSatchel.rotation.z, -this.bankAngle * 0.5, 10, dt);
+    this.packCanteen.rotation.z = THREE.MathUtils.damp(this.packCanteen.rotation.z, Math.cos(this.gaitPhase) * 0.11 * blend + this.bankAngle * 0.7, 9, dt);
+    this.packRope.rotation.z = THREE.MathUtils.damp(this.packRope.rotation.z, -equipSwing * 0.65, 9, dt);
   }
 }

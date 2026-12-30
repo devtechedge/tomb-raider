@@ -66,6 +66,12 @@ const PostGradeShader = {
         col = vec3(col.r * 0.86, col.g * 0.95, col.b * 1.16);
       }
 
+      // Subtle warm-key / cool-shadow split-tone keeping sunlit sandstone bright and shadows rich
+      float shadowMask = 1.0 - smoothstep(0.05, 0.42, luma);
+      float highlightMask = smoothstep(0.55, 0.96, luma);
+      col += vec3(-0.008, -0.002, 0.014) * shadowMask * (1.0 - uUnderwater);
+      col += vec3(0.018, 0.009, -0.008) * highlightMask * (1.0 - uUnderwater);
+
       // Gentle vignette + low-HP crimson pulse
       float vig = smoothstep(0.48, 0.96, dist);
       col *= 1.0 - vig * (0.12 + uFocus * 0.24 + uUnderwater * 0.16);
@@ -133,6 +139,7 @@ export class PostFXPipeline {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly isSoftwareGl: boolean;
   private composer: EffectComposer | null = null;
+  private composerTarget: THREE.WebGLRenderTarget | null = null;
   private renderPass: RenderPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private gradePass: ShaderPass | null = null;
@@ -161,7 +168,16 @@ export class PostFXPipeline {
     this.lastHeight = Math.max(1, height);
 
     if (!isSoftwareGl) {
-      this.composer = new EffectComposer(renderer);
+      if (renderer.capabilities.isWebGL2) {
+        const samples = Math.min(4, renderer.capabilities.maxSamples || 0);
+        this.composerTarget = new THREE.WebGLRenderTarget(this.lastWidth, this.lastHeight, {
+          type: THREE.HalfFloatType,
+          samples,
+        });
+        this.composer = new EffectComposer(renderer, this.composerTarget);
+      } else {
+        this.composer = new EffectComposer(renderer);
+      }
       this.renderPass = new RenderPass(scene, camera);
       this.gradePass = new ShaderPass(PostGradeShader);
       this.outputPass = new OutputPass();
@@ -303,7 +319,9 @@ export class PostFXPipeline {
   public dispose(): void {
     this.bloomPass?.dispose();
     this.composer?.dispose();
+    this.composerTarget?.dispose();
     this.composer = null;
+    this.composerTarget = null;
     this.bloomPass = null;
     this.gradePass = null;
   }

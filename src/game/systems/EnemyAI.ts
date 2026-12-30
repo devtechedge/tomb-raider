@@ -88,6 +88,7 @@ export class EnemyManager {
       const wpRadius = kind === 'sentinel' ? 0.92 : kind === 'wolf' ? 0.34 : 0.28;
       const ring = makeRing(kind === 'sentinel' ? 4.4 : 1.15, kind === 'sentinel' ? 0xff5a2a : 0xff9a3c);
       ring.position.y = 0.06;
+      ring.visible = false;
       built.group.add(ring);
 
       const arcGeo = new THREE.RingGeometry(0.14, 0.22, 16, 1, 0, Math.PI);
@@ -100,6 +101,7 @@ export class EnemyManager {
       });
       const suspicionArc = new THREE.Mesh(arcGeo, arcMat);
       suspicionArc.position.y = height + 0.36;
+      suspicionArc.visible = false;
       built.group.add(suspicionArc);
 
       let sniperLaser: THREE.Mesh | undefined;
@@ -427,6 +429,8 @@ export class EnemyManager {
       darkness: boolean;
       cameraPos: THREE.Vector3;
       destructiblePillars?: DestructiblePillarDef[];
+      gate1Open?: boolean;
+      gate2Open?: boolean;
     }
   ): number {
     let combatLevel = 0;
@@ -448,6 +452,8 @@ export class EnemyManager {
     for (const e of this.enemies) {
       if (e.state === 'dead') {
         (e.suspicionArc.material as THREE.MeshBasicMaterial).opacity = 0;
+        e.suspicionArc.visible = false;
+        e.telegraphRing.visible = false;
         if (e.sniperLaser) e.sniperLaser.visible = false;
         if (e.deathTimer > 0) {
           e.deathTimer -= dt;
@@ -458,6 +464,11 @@ export class EnemyManager {
         }
         continue;
       }
+
+      // Cull distant interior-occluded enemies behind closed Gate 1 / Gate 2
+      const hideBehindGate1 = e.zone === 'zone2' && currentZone === 'zone1' && !(stealthCtx?.gate1Open ?? true);
+      const hideBehindGate2 = e.zone === 'zone3' && currentZone !== 'zone3' && !(stealthCtx?.gate2Open ?? true);
+      e.mesh.visible = !(hideBehindGate1 || hideBehindGate2);
 
       const baseSc = e.rig.baseScale ?? 1.0;
       if (e.flashTimer > 0) {
@@ -479,7 +490,11 @@ export class EnemyManager {
         e.rig.shieldCrackMat.opacity = frac;
       }
 
-      if (e.zone !== currentZone) continue;
+      if (e.zone !== currentZone) {
+        e.suspicionArc.visible = false;
+        e.telegraphRing.visible = false;
+        continue;
+      }
 
       const dx = playerPos.x - e.position.x;
       const dz = playerPos.z - e.position.z;
@@ -497,6 +512,7 @@ export class EnemyManager {
         const arcMat = e.suspicionArc.material as THREE.MeshBasicMaterial;
         if (e.suspicion > 0.05 && e.state !== 'chase' && e.state !== 'windup' && e.state !== 'attack') {
           arcMat.opacity = Math.min(0.9, e.suspicion * 1.25);
+          e.suspicionArc.visible = true;
           if (e.suspicion > 0.72) arcMat.color.setHex(0xef4444);
           else if (e.suspicion > 0.35) arcMat.color.setHex(0xf59e0b);
           else arcMat.color.setHex(0xf8fafc);
@@ -504,7 +520,10 @@ export class EnemyManager {
           if (stealthCtx) e.suspicionArc.lookAt(stealthCtx.cameraPos);
         } else {
           arcMat.opacity = 0;
+          e.suspicionArc.visible = false;
         }
+      } else {
+        e.suspicionArc.visible = false;
       }
 
       if (e.sniperLaser && e.state !== 'windup') e.sniperLaser.visible = false;
@@ -751,6 +770,7 @@ export class EnemyManager {
         e.rig.earR.rotation.x = THREE.MathUtils.damp(e.rig.earR.rotation.x, targetEarX, 12, dt);
       }
 
+      e.telegraphRing.visible = ringMat.opacity > 0.01;
       e.mesh.position.copy(e.position);
     }
 
