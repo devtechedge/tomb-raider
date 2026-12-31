@@ -170,6 +170,14 @@ export function ZoneMapModal({
                 <ellipse cx="120" cy={mapY(-136)} rx="68" ry="52" />
               </g>
 
+              {/* Procedural topographic elevation contours */}
+              <g fill="none" stroke="#d6b272" strokeOpacity="0.1" strokeWidth="0.7" strokeDasharray="2 3">
+                <ellipse cx="120" cy={mapY(-14)} rx="48" ry="26" />
+                <ellipse cx="120" cy={mapY(-14)} rx="64" ry="38" />
+                <ellipse cx="120" cy={mapY(-74)} rx="72" ry="44" stroke="#52c7c2" />
+                <ellipse cx="120" cy={mapY(-136)} rx="68" ry="52" />
+              </g>
+
               {/* Fog-of-war revealed wash cells */}
               <g>
                 {mapData.exploredCells.map((idx) => {

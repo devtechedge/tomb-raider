@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { BallisticsSystem } from './BallisticsSystem';
 import { ElementalChemistry } from './ElementalChemistry';
+import { BallisticsSystem } from './BallisticsSystem';
+import { ElementalChemistry } from './ElementalChemistry';
 import { SoundEngine } from '../audio/SoundEngine';
 import { CharacterRig } from '../rendering/CharacterRig';
 import { createProceduralTextureSet, type ProceduralTextureSet } from '../rendering/TextureFactory';
@@ -135,6 +137,8 @@ export class GameEngine {
   private readonly postFx: PostFXPipeline;
   private readonly particles: ParticlePool;
   private readonly debris: DebrisRigidBodySystem;
+  private readonly ballistics: BallisticsSystem;
+  private readonly elemental: ElementalChemistry;
   private readonly ballistics: BallisticsSystem;
   private readonly elemental: ElementalChemistry;
   private readonly vfx: VfxManager;
@@ -606,6 +610,8 @@ export class GameEngine {
     this.vfx.clear();
     this.particles.reset();
     this.debris.reset();
+    this.ballistics.reset();
+    this.elemental.reset();
     this.ballistics.reset();
     this.elemental.reset();
   }
@@ -1826,6 +1832,8 @@ export class GameEngine {
 
     this.particles.dispose();
     this.debris.dispose();
+    this.ballistics.dispose();
+    this.elemental.dispose();
     this.ballistics.dispose();
     this.elemental.dispose();
     this.traversal.dispose();
