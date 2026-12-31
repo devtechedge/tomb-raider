@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { WorldRefs } from '../rendering/WorldBuilder';
+import { updateWorldSharedUniforms } from '../rendering/world/WorldMaterials';
 import type { ZoneId } from '../types';
 import { getZoneEnvConfig, WIND_DIR } from './rules';
 
@@ -93,10 +94,19 @@ export class AtmosphereDirector {
       astrolabeGlow?: number;
       zone1GateOpen?: boolean;
       zone2Solved?: boolean;
+      waterLevelY?: number;
+      dryness?: number;
+      timeOfDayOverride?: number | null;
     }
   ): void {
     const { zone, darkness, underwater, scene, renderer, camera, cameraYaw, playerPos, world, envMaps } =
       params;
+    updateWorldSharedUniforms({
+      waterLevelY: params.waterLevelY ?? -0.25,
+      dryness: params.dryness ?? 0,
+      timeSec: totalTime,
+      zoneFloorY: zone === 'zone2' ? -2.2 : 0.0,
+    });
     const skyU = world.skyMat.uniforms;
     const lerpAmt = Math.min(1, dt * 1.8);
 
@@ -266,8 +276,17 @@ export class AtmosphereDirector {
     const snapX = Math.floor(playerPos.x / texelSize) * texelSize;
     const snapY = Math.floor(playerPos.y / texelSize) * texelSize;
     const snapZ = Math.floor(playerPos.z / texelSize) * texelSize;
+    const todAngle =
+      typeof params.timeOfDayOverride === 'number'
+        ? params.timeOfDayOverride
+        : zone === 'zone1'
+        ? Math.sin(totalTime * 0.015) * 0.22
+        : 0;
+    const sunOffX = 34 * Math.cos(todAngle) + 18 * Math.sin(todAngle);
+    const sunOffZ = -34 * Math.sin(todAngle) + 18 * Math.cos(todAngle);
+    const sunOffY = Math.max(16, 42 - Math.abs(todAngle) * 18);
     this.sunLight.target.position.set(snapX, snapY, snapZ);
-    this.sunLight.position.set(snapX + 34, snapY + 42, snapZ + 18);
+    this.sunLight.position.set(snapX + sunOffX, snapY + sunOffY, snapZ + sunOffZ);
 
     // Ambient motion (pennants, foliage, soaring birds, drifting dust, flames, campfires)
     for (let i = 0; i < world.pennants.length; i++) {

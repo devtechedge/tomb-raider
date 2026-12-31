@@ -2,7 +2,12 @@
 
 import { useEffect, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
-import { DEFAULT_KEYBINDS, formatKeyCode, KEYBIND_LABELS } from '../../game/core/rules';
+import {
+  DEFAULT_KEYBINDS,
+  detectKeybindConflicts,
+  formatKeyCode,
+  KEYBIND_LABELS,
+} from '../../game/core/rules';
 import type {
   ColorblindMode,
   CombatDifficulty,
@@ -387,6 +392,21 @@ export function SettingsModal({
                   );
                 })}
               </div>
+              {(() => {
+                const conflicts = detectKeybindConflicts({ ...DEFAULT_KEYBINDS, ...(s.keybinds ?? {}) });
+                if (conflicts.length === 0) return null;
+                return (
+                  <div
+                    role="alert"
+                    className="mt-2 px-2.5 py-1.5 text-[11px] font-mono border border-[#cf523c]/60 bg-[#3a1612]/70 text-[#f2b3a6]"
+                  >
+                    Keybind conflict:{' '}
+                    {conflicts
+                      .map((c) => `${formatKeyCode(c.code)} (${c.actions.join(' / ')})`)
+                      .join(', ')}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 

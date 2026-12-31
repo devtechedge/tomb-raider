@@ -1,3 +1,4 @@
+import { synthesizeKarplusStrongSamples } from '../core/rules/systemsMath';
 import type { ZoneId } from '../types';
 
 export type MusicState = 'exploration' | 'stealth' | 'combat' | 'boss';
@@ -6,15 +7,17 @@ export interface MusicDirectorContext {
   ctx: AudioContext;
   musicBus: GainNode;
   canyonSend: GainNode | null;
+  archwaySend?: GainNode | null;
   tombSend: GainNode | null;
+  vaultSend?: GainNode | null;
   autoDisconnect: (src: AudioScheduledSourceNode, nodes: AudioNode[]) => void;
 }
 
 /**
  * 4-state bar-synced adaptive music director:
- * exploration (sparse pentatonic bronze pluck) →
+ * exploration (Karplus-Strong plucked oud/lyre routed across zone convolvers) →
  * stealth (low heartbeat pulse) →
- * combat (escalating taiko pulse) →
+ * combat (escalating taiko + frame-drum pulse) →
  * boss (accelerated taiko + low brass stabs across phases 2–3).
  */
 export class MusicDirector {
@@ -26,6 +29,7 @@ export class MusicDirector {
   private barTimer = 0;
   private musicState: MusicState = 'exploration';
   private pendingMusicState: MusicState = 'exploration';
+  private readonly pluckCache = new Map<string, AudioBuffer>();
 
   public getState(): MusicState {
     return this.musicState;
@@ -40,6 +44,52 @@ export class MusicDirector {
     this.barTimer = 0;
     this.musicState = 'exploration';
     this.pendingMusicState = 'exploration';
+  }
+
+  private getPluckBuffer(ctx: AudioContext, freq: number, zone: ZoneId): AudioBuffer {
+    const key = `${zone}_${Math.round(freq)}`;
+    const existing = this.pluckCache.get(key);
+    if (existing) return existing;
+    const decay = zone === 'zone2' ? 0.994 : zone === 'zone3' ? 0.995 : 0.991;
+    const samples = synthesizeKarplusStrongSamples(freq, ctx.sampleRate, 1.5, decay, 0.52, Math.round(freq * 13));
+    const buf = ctx.createBuffer(1, samples.length, ctx.sampleRate);
+    buf.getChannelData(0).set(samples);
+    if (this.pluckCache.size > 24) {
+      this.pluckCache.clear();
+    }
+    this.pluckCache.set(key, buf);
+    return buf;
+  }
+
+  private routeToZoneReverb(
+    ctx: AudioContext,
+    sourceNode: AudioNode,
+    deps: MusicDirectorContext,
+    zone: ZoneId,
+    gainLevel: number
+  ): AudioNode[] {
+    const routed: AudioNode[] = [];
+    const target =
+      zone === 'zone1'
+        ? deps.canyonSend ?? deps.archwaySend
+        : zone === 'zone2'
+        ? deps.tombSend
+        : deps.vaultSend ?? deps.tombSend;
+    if (target) {
+      const send = ctx.createGain();
+      send.gain.value = gainLevel;
+      sourceNode.connect(send);
+      send.connect(target);
+      routed.push(send);
+    }
+    if (zone === 'zone1' && deps.archwaySend && deps.archwaySend !== target) {
+      const archSend = ctx.createGain();
+      archSend.gain.value = gainLevel * 0.42;
+      sourceNode.connect(archSend);
+      archSend.connect(deps.archwaySend);
+      routed.push(archSend);
+    }
+    return routed;
   }
 
   public update(
@@ -100,7 +150,8 @@ export class MusicDirector {
         this.playBronzeTensionPulse(
           deps,
           this.musicState === 'boss' ? 1.0 : combatIntensity,
-          this.musicState === 'boss' ? (Math.max(2, bossPhase) as 2 | 3) : bossPhase
+          this.musicState === 'boss' ? (Math.max(2, bossPhase) as 2 | 3) : bossPhase,
+          zone
         );
       }
     } else {
@@ -109,7 +160,7 @@ export class MusicDirector {
   }
 
   private playExplorationMotif(deps: MusicDirectorContext, zone: ZoneId): void {
-    const { ctx, musicBus, canyonSend, tombSend, autoDisconnect } = deps;
+    const { ctx, musicBus, autoDisconnect } = deps;
     const scale =
       zone === 'zone1'
         ? [293.66, 329.63, 392.0, 440.0, 523.25]
@@ -119,27 +170,24 @@ export class MusicDirector {
     const freq = scale[this.motifStep % scale.length];
     this.motifStep += 1 + (this.motifStep % 2);
     const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(freq, now);
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.getPluckBuffer(ctx, freq, zone);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(zone === 'zone1' ? 2400 : 1750, now);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.028, now + 0.03);
-    gain.gain.exponentialRampToValueAtTime(0.0005, now + 1.45);
-    osc.connect(gain);
+    gain.gain.linearRampToValueAtTime(0.11, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 1.48);
+
+    src.connect(filter);
+    filter.connect(gain);
     gain.connect(musicBus);
-    const routed: AudioNode[] = [gain];
-    if (canyonSend && tombSend) {
-      const send = ctx.createGain();
-      send.gain.value = 0.65;
-      gain.connect(send);
-      send.connect(canyonSend);
-      send.connect(tombSend);
-      routed.push(send);
-    }
-    autoDisconnect(osc, routed);
-    osc.start(now);
-    osc.stop(now + 1.5);
+    const routed = this.routeToZoneReverb(ctx, gain, deps, zone, zone === 'zone3' ? 0.72 : 0.58);
+    autoDisconnect(src, [filter, gain, ...routed]);
+    src.start(now);
+    src.stop(now + 1.52);
   }
 
   private playStealthHeartbeat(deps: MusicDirectorContext): void {
@@ -166,23 +214,26 @@ export class MusicDirector {
   public playBronzeTensionPulse(
     deps: MusicDirectorContext,
     intensity: number,
-    bossPhase: 0 | 1 | 2 | 3 = 0
+    bossPhase: 0 | 1 | 2 | 3 = 0,
+    zone: ZoneId = 'zone1'
   ): void {
     const { ctx, musicBus, autoDisconnect } = deps;
     const now = ctx.currentTime;
     const accent = this.beatStep % 4 === 0 ? 1.25 : 0.78;
+    const isOffBeat = this.beatStep % 2 === 1;
     this.beatStep++;
 
     const osc = ctx.createOscillator();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(accent > 1 ? 82 : 64, now);
-    osc.frequency.exponentialRampToValueAtTime(36, now + 0.28);
+    osc.frequency.setValueAtTime(accent > 1 ? 82 : isOffBeat ? 118 : 64, now);
+    osc.frequency.exponentialRampToValueAtTime(isOffBeat ? 56 : 36, now + (isOffBeat ? 0.16 : 0.28));
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.068 * Math.min(1, intensity) * accent, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
     osc.connect(gain);
     gain.connect(musicBus);
-    autoDisconnect(osc, [gain]);
+    const routed = this.routeToZoneReverb(ctx, gain, deps, zone, 0.28);
+    autoDisconnect(osc, [gain, ...routed]);
     osc.start(now);
     osc.stop(now + 0.38);
 
@@ -201,7 +252,8 @@ export class MusicDirector {
       brass.connect(bFilter);
       bFilter.connect(bGain);
       bGain.connect(musicBus);
-      autoDisconnect(brass, [bFilter, bGain]);
+      const bRouted = this.routeToZoneReverb(ctx, bGain, deps, zone, 0.45);
+      autoDisconnect(brass, [bFilter, bGain, ...bRouted]);
       brass.start(now);
       brass.stop(now + 0.54);
     }

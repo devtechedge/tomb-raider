@@ -10,6 +10,9 @@ export function PhotoModeOverlay({
   onSetFov,
   onSetRoll,
   onSetAperture,
+  onSetFocalDist,
+  onSetTimeOfDay,
+  onSetBokehEnabled,
   onCaptureScreenshot,
   onExit,
 }: {
@@ -18,12 +21,18 @@ export function PhotoModeOverlay({
   onSetFov?: (fov: number) => void;
   onSetRoll?: (rollDeg: number) => void;
   onSetAperture?: (aperture: number) => void;
+  onSetFocalDist?: (dist: number) => void;
+  onSetTimeOfDay?: (angleRad: number | null) => void;
+  onSetBokehEnabled?: (enabled: boolean) => void;
   onCaptureScreenshot: () => void;
   onExit: () => void;
 }) {
   const [fov, setFov] = useState(54);
   const [roll, setRoll] = useState(0);
   const [aperture, setAperture] = useState(0);
+  const [focalDist, setFocalDist] = useState(12);
+  const [sunHour, setSunHour] = useState(0);
+  const [bokehEnabled, setBokehEnabled] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
 
   return (
@@ -138,6 +147,56 @@ export function PhotoModeOverlay({
               />
               <span className="w-9 tabular-nums">{aperture}%</span>
             </label>
+            <label className="flex items-center gap-2 text-[10px] font-mono text-[#cbbda4]">
+              <span>FOCUS</span>
+              <input
+                type="range"
+                min={2}
+                max={48}
+                step={1}
+                value={focalDist}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setFocalDist(v);
+                  onSetFocalDist?.(v);
+                }}
+                className="vespera-range w-20"
+              />
+              <span className="w-8 tabular-nums">{focalDist}m</span>
+            </label>
+            <label className="flex items-center gap-2 text-[10px] font-mono text-[#cbbda4]">
+              <span>SUN</span>
+              <input
+                type="range"
+                min={-60}
+                max={60}
+                step={2}
+                value={sunHour}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setSunHour(v);
+                  onSetTimeOfDay?.(v === 0 ? null : (v * Math.PI) / 180);
+                }}
+                className="vespera-range w-20"
+              />
+              <span className="w-8 tabular-nums">{sunHour}°</span>
+            </label>
+            <button
+              type="button"
+              aria-pressed={bokehEnabled}
+              onClick={() => {
+                const next = !bokehEnabled;
+                setBokehEnabled(next);
+                onSetBokehEnabled?.(next);
+              }}
+              className={`px-2 py-0.5 text-[10px] font-mono uppercase border cursor-pointer ${
+                bokehEnabled
+                  ? 'border-[#52c7c2] text-[#52c7c2] bg-[#52c7c2]/15'
+                  : 'border-[#f4ede0]/20 text-[#9c907d]'
+              }`}
+            >
+              Bokeh {bokehEnabled ? 'On' : 'Off'}
+            </button>
           </div>
         </div>
       </div>

@@ -388,7 +388,7 @@ test('v2 to v3 save migration populates split audio sliders and personal-best sp
     },
   };
   const v3 = sanitizeSaveData(legacyV2);
-  assert.equal(v3.version, 4);
+  assert.equal(v3.version, 5);
   assert.equal(v3.patina, 'classic');
   assert.deepEqual(v3.discoveredRelics, ['relic_sun_tablet', 'relic_cistern_urn']);
   assert.equal(v3.settings.masterVolume, 0.6);
@@ -502,7 +502,7 @@ test('computeCustomWaypointBearing handles null, arrival, and cardinal direction
 
 test('v3 to v4 save migration sanitizes outfit patina and catalogs stay populated', () => {
   const valid = sanitizeSaveData({ version: 3, patina: 'obsidian' });
-  assert.equal(valid.version, 4);
+  assert.equal(valid.version, 5);
   assert.equal(valid.patina, 'obsidian');
 
   const invalid = sanitizeSaveData({ version: 3, patina: 'neon_pink' });

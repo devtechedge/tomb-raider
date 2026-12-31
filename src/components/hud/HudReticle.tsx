@@ -60,6 +60,14 @@ export function HudReticle({ hud }: HudReticleProps) {
                 <line x1="50" y1="32" x2="55" y2="32" stroke={pal.bowSweet} strokeWidth="1.8" />
               </>
             )}
+            {(hud.windStrength ?? 0) > 0.1 && (
+              <g
+                transform={`translate(32, 32) rotate(${(((hud.windAngleRad ?? 0) * 180) / Math.PI).toFixed(1)})`}
+                opacity={Math.min(0.85, 0.3 + (hud.windStrength ?? 0) * 0.28)}
+              >
+                <path d="M 18 -3 L 22 0 L 18 3" fill="none" stroke={pal.bowCharging} strokeWidth="1.3" />
+              </g>
+            )}
           </svg>
         )}
 

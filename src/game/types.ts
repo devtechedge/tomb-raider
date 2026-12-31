@@ -31,6 +31,17 @@ export type TraversalState =
 export type WeaponId = 'pistols' | 'bow' | 'scattergun';
 export type ArrowType = 'standard' | 'fire' | 'emp';
 export type OutfitPatina = 'classic' | 'slate' | 'obsidian';
+export type ScarfFinishId = 'crimson' | 'gilded' | 'cerulean';
+export type ChallengeShrineId = 'canyon_gale' | 'cistern_current';
+export type SluiceTier = 'high' | 'mid' | 'drained';
+export type ElementalZoneKind = 'fire' | 'steam' | 'electric_water' | 'oil';
+export type SquadTacticState =
+  | 'UNAWARE'
+  | 'SUSPICIOUS'
+  | 'SEARCHING'
+  | 'ENGAGED'
+  | 'FLANKING'
+  | 'SUPPRESSING';
 
 export type SurfaceType = 'sandstone' | 'basalt' | 'water' | 'bronze' | 'wood';
 
@@ -145,6 +156,8 @@ export interface SaveData {
   highestZone: ZoneId;
   checkpoint?: CheckpointState | null;
   patina?: OutfitPatina;
+  scarfFinish?: ScarfFinishId;
+  shrineBadges?: ChallengeShrineId[];
   settings: GameSettings;
 }
 
@@ -348,6 +361,8 @@ export interface EnemyHudState {
   exposedVents: boolean;
   finisherReady?: boolean;
   armorBreaks?: number;
+  detachedPlates?: string[];
+  limping?: boolean;
 }
 
 export interface ScannerTarget {
@@ -469,4 +484,16 @@ export interface HudSnapshot {
   colorblindMode?: ColorblindMode;
   activeArrowType?: ArrowType;
   waypointBearingRad?: number | null;
+  sluiceTier?: SluiceTier;
+  windStrength?: number;
+  windAngleRad?: number;
+  elementalEffects?: ElementalZoneKind[];
+  parryActive?: boolean;
+  scannerEchoes?: { x: number; z: number; agePct: number }[];
+  shrineTimerSec?: number | null;
+  activeShrineName?: string | null;
+  shrineBadges?: ChallengeShrineId[];
+  photoFocalDist?: number;
+  photoTimeOfDay?: number;
+  photoBokehEnabled?: boolean;
 }

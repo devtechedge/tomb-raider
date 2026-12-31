@@ -162,6 +162,14 @@ export function ZoneMapModal({
                 <line x1="120" y1="431" x2="120" y2="437" stroke="#d6b272" strokeOpacity="0.35" />
               </g>
 
+              {/* Procedural topographic elevation contours */}
+              <g fill="none" stroke="#d6b272" strokeOpacity="0.1" strokeWidth="0.7" strokeDasharray="2 3">
+                <ellipse cx="120" cy={mapY(-14)} rx="48" ry="26" />
+                <ellipse cx="120" cy={mapY(-14)} rx="64" ry="38" />
+                <ellipse cx="120" cy={mapY(-74)} rx="72" ry="44" stroke="#52c7c2" />
+                <ellipse cx="120" cy={mapY(-136)} rx="68" ry="52" />
+              </g>
+
               {/* Fog-of-war revealed wash cells */}
               <g>
                 {mapData.exploredCells.map((idx) => {
@@ -220,7 +228,20 @@ export function ZoneMapModal({
                 ZONE II · CISTERN ({mapData.waterState.toUpperCase()})
               </text>
 
-              {/* Zone 2 Mirrors */}
+              {/* Zone 2 Mirrors & Solar Beam Preview */}
+              {showMechanisms && mapData.mirrors.length >= 2 && (
+                <g stroke="#52c7c2" strokeOpacity="0.42" strokeWidth="1" strokeDasharray="3 2">
+                  {mapData.mirrors.slice(0, -1).map((m, i) => {
+                    const next = mapData.mirrors[i + 1];
+                    if (!m.receivesBeam && !m.locked) return null;
+                    const p1 = mapPt(m.x, m.z);
+                    const p2 = mapPt(next.x, next.z);
+                    const y1 = m.z <= -92 ? Math.max(p1.y, mapY(-102) + 21) : p1.y;
+                    const y2 = next.z <= -92 ? Math.max(p2.y, mapY(-102) + 21) : p2.y;
+                    return <line key={`beam-${m.id}`} x1={p1.x} y1={y1} x2={p2.x} y2={y2} />;
+                  })}
+                </g>
+              )}
               {showMechanisms && mapData.mirrors.map((m) => {
                 const mp = mapPt(m.x, m.z);
                 const my = m.z <= -92 ? Math.max(mp.y, mapY(-102) + 21) : mp.y;

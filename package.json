@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "tsx --test src/game/core/rules.test.ts src/game/core/HudAssembler.test.ts src/game/core/ZoneMapProjection.test.ts src/game/core/AtmosphereDirector.test.ts src/game/rendering/CharacterRig.test.ts src/game/rendering/world/GeometryBatcher.test.ts src/game/systems/CombatSystem.test.ts src/game/systems/PuzzleSystem.test.ts src/game/systems/TraversalSystem.test.ts src/game/audio/SpatialAmbience.test.ts src/game/storage/Persistence.test.ts",
+    "test": "tsx --test src/game/core/rules.test.ts src/game/core/rules/systemsMath.test.ts src/game/core/HudAssembler.test.ts src/game/core/ZoneMapProjection.test.ts src/game/core/AtmosphereDirector.test.ts src/game/rendering/CharacterRig.test.ts src/game/rendering/world/GeometryBatcher.test.ts src/game/systems/CombatSystem.test.ts src/game/systems/PuzzleSystem.test.ts src/game/systems/TraversalSystem.test.ts src/game/audio/SpatialAmbience.test.ts src/game/storage/Persistence.test.ts",
     "clean": "next clean"
   },
   "dependencies": {

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { PhysicsWorld } from './Physics';
+import { stepBuoyantCrate } from './rules/systemsMath';
 
 interface DebrisBody {
   active: boolean;
@@ -21,6 +22,7 @@ interface DebrisBody {
   maxLife: number;
   bounces: number;
   color: number;
+  buoyant?: boolean;
 }
 
 const _dummy = new THREE.Object3D();
@@ -175,7 +177,36 @@ export class DebrisRigidBodySystem {
     }
   }
 
-  public update(dt: number, physics: PhysicsWorld): DebrisStepSummary {
+  public spawnBuoyantShard(x: number, y: number, z: number, colorHex = 0x8b6239, scale = 1.65): void {
+    const idx = this.cursor;
+    this.cursor = (this.cursor + 1) % this.maxCount;
+    const b = this.bodies[idx];
+    b.active = true;
+    b.sleeping = false;
+    b.buoyant = true;
+    b.x = x;
+    b.y = y;
+    b.z = z;
+    b.vx = (Math.random() - 0.5) * 1.4;
+    b.vy = 1.2;
+    b.vz = (Math.random() - 0.5) * 1.4;
+    b.rx = 0;
+    b.ry = Math.random() * Math.PI * 2;
+    b.rz = 0;
+    b.vrx = 0.25;
+    b.vry = 0.18;
+    b.vrz = 0.2;
+    b.scale = scale;
+    b.maxLife = 45;
+    b.life = 45;
+    b.bounces = 0;
+    b.color = colorHex;
+    _col.setHex(colorHex);
+    this.mesh.setColorAt(idx, _col);
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+  }
+
+  public update(dt: number, physics: PhysicsWorld, waterLevelY?: number): DebrisStepSummary {
     let activeCount = 0;
     let bouncedThisStep = 0;
     let dirty = false;
@@ -198,16 +229,43 @@ export class DebrisRigidBodySystem {
       if (!b.sleeping) {
         const hit = physics.queryGroundHeight(b.x, b.z, b.y + 0.6);
         const floorY = hit ? hit.y : -4.0;
-        if (stepDebrisBody(b, floorY, dt)) {
-          bouncedThisStep++;
-        }
-        b.rx += b.vrx * dt;
-        b.ry += b.vry * dt;
-        b.rz += b.vrz * dt;
-        if (b.bounces >= 2) {
-          b.vrx *= 0.88;
-          b.vry *= 0.88;
-          b.vrz *= 0.88;
+        if (b.buoyant && typeof waterLevelY === 'number' && b.z < -48 && b.z > -104) {
+          const state = {
+            y: b.y,
+            vy: b.vy,
+            halfHeight: Math.max(0.14, b.scale * 0.14),
+            density: 0.58,
+            tiltX: b.rx,
+            tiltZ: b.rz,
+          };
+          const inW = stepBuoyantCrate(
+            state,
+            waterLevelY,
+            18.5,
+            Math.sin(b.life * 2.1 + b.x) * 0.22,
+            Math.cos(b.life * 1.7 + b.z) * 0.22,
+            dt
+          );
+          b.y = Math.max(floorY + state.halfHeight, state.y);
+          b.vy = state.vy;
+          b.rx = state.tiltX;
+          b.rz = state.tiltZ;
+          b.x += b.vx * dt;
+          b.z += b.vz * dt;
+          b.vx *= Math.max(0, 1 - (inW ? 1.8 : 0.4) * dt);
+          b.vz *= Math.max(0, 1 - (inW ? 1.8 : 0.4) * dt);
+        } else {
+          if (stepDebrisBody(b, floorY, dt)) {
+            bouncedThisStep++;
+          }
+          b.rx += b.vrx * dt;
+          b.ry += b.vry * dt;
+          b.rz += b.vrz * dt;
+          if (b.bounces >= 2) {
+            b.vrx *= 0.88;
+            b.vry *= 0.88;
+            b.vrz *= 0.88;
+          }
         }
       }
 

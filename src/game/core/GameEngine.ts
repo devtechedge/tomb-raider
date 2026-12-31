@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { BallisticsSystem } from './BallisticsSystem';
+import { ElementalChemistry } from './ElementalChemistry';
 import { SoundEngine } from '../audio/SoundEngine';
 import { CharacterRig } from '../rendering/CharacterRig';
 import { createProceduralTextureSet, type ProceduralTextureSet } from '../rendering/TextureFactory';
@@ -20,6 +22,7 @@ import type {
   OutfitPatina,
   RunStats,
   SaveData,
+  ScarfFinishId,
   StealthState,
   UpgradeId,
   WeaponId,
@@ -132,6 +135,8 @@ export class GameEngine {
   private readonly postFx: PostFXPipeline;
   private readonly particles: ParticlePool;
   private readonly debris: DebrisRigidBodySystem;
+  private readonly ballistics: BallisticsSystem;
+  private readonly elemental: ElementalChemistry;
   private readonly vfx: VfxManager;
   private readonly hazards = new HazardSystem();
   private readonly input: InputController;
@@ -204,6 +209,9 @@ export class GameEngine {
   private photoFov = 54;
   private photoRoll = 0;
   private photoAperture = 0;
+  private photoFocalDist = 12;
+  private photoTimeOfDay: number | null = null;
+  private photoBokehEnabled = true;
   private activeArrowType: ArrowType = 'standard';
   private customWaypoint: { x: number; z: number } | null = null;
   private wasInWaterPostFx = false;
@@ -356,6 +364,7 @@ export class GameEngine {
 
     this.character = new CharacterRig(this.textures);
     this.character.applyPatina(this.save.patina ?? 'classic');
+    this.character.applyScarfFinish(this.save.scarfFinish ?? 'crimson');
     this.scene.add(this.character.root);
 
     this.traversal = new TraversalSystem(this.scene);
@@ -369,6 +378,10 @@ export class GameEngine {
       this.isSoftwareGl
     );
     this.debris = new DebrisRigidBodySystem(this.scene);
+    this.ballistics = new BallisticsSystem(this.scene);
+    this.elemental = new ElementalChemistry(this.scene);
+    this.debris.spawnBuoyantShard(-5.5, -0.35, -72.0, 0x8d6338, 1.85);
+    this.debris.spawnBuoyantShard(5.5, -0.35, -78.0, 0x7e5832, 1.75);
     for (const light of this.world.braziers) {
       this.brazierOrigins.push({ x: light.position.x, y: light.position.y, z: light.position.z });
     }
@@ -593,6 +606,8 @@ export class GameEngine {
     this.vfx.clear();
     this.particles.reset();
     this.debris.reset();
+    this.ballistics.reset();
+    this.elemental.reset();
   }
 
   private resetRunState(): void {
@@ -875,6 +890,18 @@ export class GameEngine {
     this.photoAperture = THREE.MathUtils.clamp(aperture, 0, 1);
   }
 
+  public setPhotoFocalDist(dist: number): void {
+    this.photoFocalDist = THREE.MathUtils.clamp(dist, 2, 48);
+  }
+
+  public setPhotoTimeOfDay(angleRad: number | null): void {
+    this.photoTimeOfDay = angleRad === null ? null : THREE.MathUtils.clamp(angleRad, -1.2, 1.2);
+  }
+
+  public setPhotoBokehEnabled(enabled: boolean): void {
+    this.photoBokehEnabled = enabled;
+  }
+
   public cycleArrowType(): void {
     const order: ArrowType[] = ['standard', 'fire', 'emp'];
     const idx = order.indexOf(this.activeArrowType);
@@ -888,6 +915,16 @@ export class GameEngine {
   public setPatina(patina: OutfitPatina): void {
     this.save = { ...this.save, patina };
     this.character.applyPatina(patina);
+    persistSaveData(this.save);
+    this.savePulseId++;
+    this.onSaveUpdate(this.save);
+    this.sound.playUiChime();
+    this.emitHud();
+  }
+
+  public setScarfFinish(scarfFinish: ScarfFinishId): void {
+    this.save = { ...this.save, scarfFinish };
+    this.character.applyScarfFinish(scarfFinish);
     persistSaveData(this.save);
     this.savePulseId++;
     this.onSaveUpdate(this.save);
@@ -1207,6 +1244,7 @@ export class GameEngine {
       this.postFx.triggerWetLens(0.85);
     }
     this.wasInWaterPostFx = underwater;
+    const liveWaterY = this.physics.waterVolumes[0]?.surfaceY ?? -0.25;
     this.atmosphere.update(dt, this.totalTime, {
       zone: this.zone,
       darkness: this.save.settings.ngPlus.darknessDescent,
@@ -1219,6 +1257,9 @@ export class GameEngine {
       world: this.world,
       envMaps: this.envMaps,
       astrolabeGlow: this.puzzle.zone3RingsAligned.filter(Boolean).length / 3,
+      waterLevelY: liveWaterY,
+      dryness: this.puzzle.zone2WaterLow ? 0.65 : 0,
+      timeOfDayOverride: this.mode === 'photo' ? this.photoTimeOfDay : null,
     });
 
     this.particles.updateAmbientPlumes(dt, this.totalTime);
@@ -1235,7 +1276,10 @@ export class GameEngine {
       photoFilter: this.photoFilter,
       aiming: this.input.isAiming(),
       photoAperture: this.photoAperture,
+      photoFocalDist: this.photoFocalDist,
+      photoBokehEnabled: this.photoBokehEnabled,
       sunShafts: this.zone === 'zone1' ? 0.85 : 0,
+      sunPosition: this.atmosphere.sunLight.position,
     });
   }
 
@@ -1514,7 +1558,18 @@ export class GameEngine {
     this.particles.updateParticles(simDt);
     this.particles.updateShellCasings(realDt);
     this.particles.updateFootprints(realDt, this.traversal.inWater);
-    this.debris.update(simDt, this.physics);
+    const waterY = this.physics.waterVolumes[0]?.surfaceY ?? -0.25;
+    this.debris.update(simDt, this.physics, waterY);
+    this.ballistics.updateWind(this.totalTime, this.zone);
+    this.ballistics.updatePreview(
+      this.mode === 'playing' && this.combat.activeWeapon === 'bow' && this.input.isAiming() && this.combat.bowCharge > 0.08,
+      { x: this.traversal.position.x, y: this.traversal.position.y + 1.48, z: this.traversal.position.z },
+      _camDir,
+      this.combat.bowCharge,
+      this.activeArrowType
+    );
+    this.ballistics.update(simDt, this.physics);
+    this.elemental.update(simDt, this.totalTime);
     this.updateAtmosphere(realDt);
 
     const groundDist = this.physics.raycastWallDistance(
@@ -1771,6 +1826,8 @@ export class GameEngine {
 
     this.particles.dispose();
     this.debris.dispose();
+    this.ballistics.dispose();
+    this.elemental.dispose();
     this.traversal.dispose();
     this.scanner.dispose();
     this.enemies.dispose();

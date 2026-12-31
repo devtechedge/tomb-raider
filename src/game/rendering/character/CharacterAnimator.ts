@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { computeFootIkAdjustment } from '../../core/rules';
+import { computeFootIkAdjustment, createVerletChain, stepVerletChain } from '../../core/rules';
 import type { TraversalState, WeaponId } from '../../types';
 import type { BuiltCharacterRig } from './CharacterMeshBuilder';
 
@@ -50,6 +50,9 @@ export class CharacterAnimator {
   private braidVelZ = 0;
   private bankAngle = 0;
   private prevYaw = 0;
+  private readonly scarfChain = createVerletChain({ x: 0, y: 0, z: 0 }, 4, 0.24, 0.92);
+  private readonly scarfAnchor = { x: 0, y: 0, z: 0 };
+  private readonly scarfWind = { x: 0, y: 0, z: 0 };
 
   public getWetness(): number {
     return this.wetness;
@@ -358,17 +361,26 @@ export class CharacterAnimator {
       card.rotation.z = ((card.userData.baseRz as number) ?? 0) + localWindX * 0.08 * gust + flutter * 0.65;
     }
 
-    // Flowing expedition scarf sway (dampened underwater, whipped on sprints/slides/gusts)
-    const scarfDrag = inWater ? 0.45 : 1.0;
-    const scarfTargetX =
-      0.14 + Math.min(1.05, speed * 0.14) + Math.max(0, localWindZ) * 0.16 * gust + Math.sin(time * 3.8) * 0.08 * scarfDrag;
-    const scarfTargetZ =
-      (Math.sin(time * 4.4) * 0.09 + localWindX * 0.22 * gust - this.bankAngle * 0.9) * scarfDrag;
+    // 4-link Verlet cloth scarf solver (dampened underwater, whipped on sprints/slides/gusts)
+    const scarfDrag = inWater ? 0.35 : 1.0;
+    this.scarfWind.x = localWindX * 7.5 * gust * scarfDrag;
+    this.scarfWind.y = (Math.sin(time * 4.2) * 1.15 - (inWater ? -2.2 : 0)) * scarfDrag;
+    this.scarfWind.z = (localWindZ * 6.5 * gust + speed * 4.4 + (state === 'dodge' ? 12 : 0)) * scarfDrag;
+    stepVerletChain(this.scarfChain, this.scarfAnchor, this.scarfWind, inWater ? 2.4 : 11.2, Math.min(dt, 0.05), 3);
+    const n0 = this.scarfChain.nodes[0];
+    const n1 = this.scarfChain.nodes[1];
+    const n2 = this.scarfChain.nodes[2];
+    const n3 = this.scarfChain.nodes[3];
+    const pitch0 = Math.atan2(n1.z - n0.z, Math.max(0.08, n0.y - n1.y)) * 0.55 - 0.12;
+    const roll0 = Math.atan2(n1.x - n0.x, Math.max(0.08, n0.y - n1.y)) * 0.55;
+    const pitch1 = Math.atan2(n3.z - n2.z, Math.max(0.08, n2.y - n3.y)) * 0.45 - 0.08;
+    const roll1 = Math.atan2(n3.x - n2.x, Math.max(0.08, n2.y - n3.y)) * 0.45;
     for (let i = 0; i < rig.scarfSegments.length; i++) {
       const seg = rig.scarfSegments[i];
-      const mult = i === 0 ? 1 : 0.65;
-      seg.rotation.x = THREE.MathUtils.damp(seg.rotation.x, scarfTargetX * mult + (i === 1 ? Math.sin(time * 6.5) * 0.12 : 0), 10, dt);
-      seg.rotation.z = THREE.MathUtils.damp(seg.rotation.z, scarfTargetZ * mult, 10, dt);
+      const tx = i === 0 ? THREE.MathUtils.clamp(pitch0, -0.25, 0.85) : THREE.MathUtils.clamp(pitch1, -0.25, 0.75);
+      const tz = i === 0 ? THREE.MathUtils.clamp(roll0, -0.45, 0.45) : THREE.MathUtils.clamp(roll1, -0.45, 0.45);
+      seg.rotation.x = THREE.MathUtils.damp(seg.rotation.x, tx, 14, dt);
+      seg.rotation.z = THREE.MathUtils.damp(seg.rotation.z, tz, 14, dt);
     }
 
     // Live quiver arrow depletion matching reserve bow arrows

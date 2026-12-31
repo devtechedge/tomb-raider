@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { OUTFIT_PATINAS } from '../core/rules';
-import type { OutfitPatina, TraversalState, WeaponId } from '../types';
+import { OUTFIT_PATINAS, SCARF_FINISHES } from '../core/rules';
+import type { OutfitPatina, ScarfFinishId, TraversalState, WeaponId } from '../types';
 import type { ProceduralTextureSet } from './TextureFactory';
 import { CharacterAnimator, type CharacterUpdateOptions } from './character/CharacterAnimator';
 import { buildCharacterRig, type BuiltCharacterRig } from './character/CharacterMeshBuilder';
@@ -67,6 +67,13 @@ export class CharacterRig {
     this.rig.vestMat.color.setHex(def.vestHex);
     this.rig.trouserMat.color.setHex(def.trouserHex);
     this.rig.scarfMat.color.setHex(def.scarfHex);
+  }
+
+  public applyScarfFinish(scarfId: ScarfFinishId): void {
+    const def = SCARF_FINISHES.find((s) => s.id === scarfId) ?? SCARF_FINISHES[0];
+    this.rig.scarfMat.color.set(def.colorHex);
+    this.rig.scarfMat.emissive.set(def.emissiveHex);
+    this.rig.scarfMat.emissiveIntensity = scarfId === 'crimson' ? 0.08 : 0.24;
   }
 
   public setWeaponVisible(weapon: WeaponId): void {

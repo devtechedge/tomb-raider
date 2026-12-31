@@ -7,9 +7,18 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import type { GraphicsQuality, HudSnapshot } from '../types';
 
+const _sunWorld = new THREE.Vector3();
+const _sunProj = new THREE.Vector3();
+
 const PostGradeShader = {
   uniforms: {
     tDiffuse: { value: null },
+    tDepth: { value: null },
+    uHasDepth: { value: 0.0 },
+    uNear: { value: 0.1 },
+    uFar: { value: 240.0 },
+    uFocalDist: { value: 12.0 },
+    uBokehEnabled: { value: 1.0 },
     uFocus: { value: 0.0 },
     uLowHp: { value: 0.0 },
     uDamageFlash: { value: 0.0 },
@@ -19,6 +28,7 @@ const PostGradeShader = {
     uWetLens: { value: 0.0 },
     uDof: { value: 0.0 },
     uSunShafts: { value: 0.0 },
+    uSunUv: { value: new THREE.Vector2(0.54, 0.92) },
     uTime: { value: 0.0 },
     uFilterMode: { value: 0 }, // 0=natural, 1=golden, 2=mono, 3=indigo
   },
@@ -31,6 +41,12 @@ const PostGradeShader = {
   `,
   fragmentShader: /* glsl */ `
     uniform sampler2D tDiffuse;
+    uniform sampler2D tDepth;
+    uniform float uHasDepth;
+    uniform float uNear;
+    uniform float uFar;
+    uniform float uFocalDist;
+    uniform float uBokehEnabled;
     uniform float uFocus;
     uniform float uLowHp;
     uniform float uDamageFlash;
@@ -40,12 +56,18 @@ const PostGradeShader = {
     uniform float uWetLens;
     uniform float uDof;
     uniform float uSunShafts;
+    uniform vec2 uSunUv;
     uniform float uTime;
     uniform int uFilterMode;
     varying vec2 vUv;
 
     float rand(vec2 co) {
       return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453);
+    }
+
+    float linearizeDepth(float depthSample) {
+      float z = depthSample * 2.0 - 1.0;
+      return (2.0 * uNear * uFar) / max(0.0001, (uFar + uNear - z * (uFar - uNear)));
     }
 
     void main() {
@@ -71,25 +93,48 @@ const PostGradeShader = {
       col.g = texture2D(tDiffuse, uv).g;
       col.b = texture2D(tDiffuse, uv - centered * ca).b;
 
-      // Subtle radial bokeh Depth-of-Field for ADS Aim & Photo Mode Aperture
-      if (uDof > 0.01) {
-        float blurAmt = smoothstep(0.16, 0.62, dist) * uDof * 0.0085;
-        vec3 acc = col * 0.36;
-        acc += texture2D(tDiffuse, uv + vec2( blurAmt,  blurAmt * 0.6)).rgb * 0.16;
-        acc += texture2D(tDiffuse, uv + vec2(-blurAmt,  blurAmt * 0.6)).rgb * 0.16;
-        acc += texture2D(tDiffuse, uv + vec2( blurAmt, -blurAmt * 0.6)).rgb * 0.16;
-        acc += texture2D(tDiffuse, uv + vec2(-blurAmt, -blurAmt * 0.6)).rgb * 0.16;
-        col = acc;
+      // Depth-aware hexagonal bokeh DOF (falls back cleanly to radial aperture blur if no depth texture)
+      if (uDof > 0.01 && uBokehEnabled > 0.5) {
+        float coc = smoothstep(0.16, 0.62, dist);
+        if (uHasDepth > 0.5) {
+          float sceneDepth = linearizeDepth(texture2D(tDepth, uv).r);
+          coc = clamp(abs(sceneDepth - uFocalDist) / max(3.5, uFocalDist * 0.85), 0.0, 1.0);
+        }
+        float blurAmt = coc * uDof * 0.0095;
+        if (blurAmt > 0.0004) {
+          vec3 acc = col * 0.25;
+          acc += texture2D(tDiffuse, uv + vec2( blurAmt, 0.0)).rgb * 0.125;
+          acc += texture2D(tDiffuse, uv + vec2(-blurAmt, 0.0)).rgb * 0.125;
+          acc += texture2D(tDiffuse, uv + vec2( blurAmt * 0.5,  blurAmt * 0.866)).rgb * 0.125;
+          acc += texture2D(tDiffuse, uv + vec2(-blurAmt * 0.5,  blurAmt * 0.866)).rgb * 0.125;
+          acc += texture2D(tDiffuse, uv + vec2( blurAmt * 0.5, -blurAmt * 0.866)).rgb * 0.125;
+          acc += texture2D(tDiffuse, uv + vec2(-blurAmt * 0.5, -blurAmt * 0.866)).rgb * 0.125;
+          col = acc;
+        }
       }
 
-      // Subtle screen-space crepuscular sun glow in sunlit Zone 1 canyon
+      // Subtle screen-space contact AO from depth discontinuity when DepthTexture is active
+      if (uHasDepth > 0.5) {
+        float dC = linearizeDepth(texture2D(tDepth, uv).r);
+        float dR = linearizeDepth(texture2D(tDepth, uv + vec2(0.003, 0.0)).r);
+        float dU = linearizeDepth(texture2D(tDepth, uv + vec2(0.0, 0.004)).r);
+        float crease = clamp(abs(dC - dR) + abs(dC - dU), 0.0, 4.0);
+        float aoMask = smoothstep(0.08, 0.9, crease) * (1.0 - smoothstep(18.0, 55.0, dC));
+        col *= 1.0 - aoMask * 0.06;
+      }
+
+      // Camera-projected crepuscular volumetric god rays in sunlit Zone 1 canyon
       if (uSunShafts > 0.01) {
-        vec2 sunUv = vec2(0.54, 0.92);
-        vec2 toSun = uv - sunUv;
+        vec2 toSun = uv - uSunUv;
         float sunDist = length(toSun);
         float angle = atan(toSun.y, toSun.x);
-        float ray = 0.55 + 0.45 * sin(angle * 11.0 + uTime * 0.28);
-        float shaft = smoothstep(0.95, 0.04, sunDist) * ray * uSunShafts * 0.075;
+        float ray = 0.55 + 0.45 * sin(angle * 11.0 + uTime * 0.24);
+        float occlusion = 1.0;
+        if (uHasDepth > 0.5) {
+          float sunSampleDepth = linearizeDepth(texture2D(tDepth, clamp(uSunUv, 0.02, 0.98)).r);
+          occlusion = smoothstep(18.0, 75.0, sunSampleDepth);
+        }
+        float shaft = smoothstep(0.95, 0.04, sunDist) * ray * uSunShafts * 0.082 * occlusion;
         col += vec3(1.0, 0.84, 0.56) * shaft;
       }
 
@@ -174,8 +219,8 @@ export function resolveGraphicsTier(
 }
 
 /**
- * Manages EffectComposer, UnrealBloomPass, custom color-grading shader,
- * graphics quality tier scaling, resize updates, and clean GPU disposal.
+ * Manages EffectComposer, optional DepthTexture bokeh DOF, camera-projected sun shafts,
+ * UnrealBloomPass, FXAA, custom color-grading shader, quality scaling, and GPU disposal.
  */
 export class PostFXPipeline {
   private readonly renderer: THREE.WebGLRenderer;
@@ -184,6 +229,7 @@ export class PostFXPipeline {
   private readonly isSoftwareGl: boolean;
   private composer: EffectComposer | null = null;
   private composerTarget: THREE.WebGLRenderTarget | null = null;
+  private depthTexture: THREE.DepthTexture | null = null;
   private renderPass: RenderPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private fxaaPass: ShaderPass | null = null;
@@ -214,10 +260,12 @@ export class PostFXPipeline {
 
     if (!isSoftwareGl) {
       if (renderer.capabilities.isWebGL2) {
-        const samples = Math.min(4, renderer.capabilities.maxSamples || 0);
+        this.depthTexture = new THREE.DepthTexture(this.lastWidth, this.lastHeight);
+        this.depthTexture.type = THREE.UnsignedIntType;
         this.composerTarget = new THREE.WebGLRenderTarget(this.lastWidth, this.lastHeight, {
           type: THREE.HalfFloatType,
-          samples,
+          depthTexture: this.depthTexture,
+          samples: 0, // DepthTexture attachment requires single-sample FBO in WebGL2
         });
         this.composer = new EffectComposer(renderer, this.composerTarget);
       } else {
@@ -225,6 +273,10 @@ export class PostFXPipeline {
       }
       this.renderPass = new RenderPass(scene, camera);
       this.gradePass = new ShaderPass(PostGradeShader);
+      if (this.depthTexture) {
+        this.gradePass.uniforms.tDepth.value = this.depthTexture;
+        this.gradePass.uniforms.uHasDepth.value = 1.0;
+      }
       this.fxaaPass = new ShaderPass(FXAAShader);
       this.fxaaPass.material.uniforms.resolution.value.set(1 / this.lastWidth, 1 / this.lastHeight);
       this.outputPass = new OutputPass();
@@ -290,13 +342,9 @@ export class PostFXPipeline {
     return { mode: this.qualityMode, resolved: r.tier, pixelRatio: this.activePixelRatio };
   }
 
-  /**
-   * Rolling 60-frame governor for auto quality: steps pixelRatio smoothly down when
-   * average frame exceeds 24ms and recovers below 15ms (never below 0.75).
-   */
   public recordFrameMs(frameMs: number): void {
     if (this.isSoftwareGl || this.qualityMode !== 'auto' || !Number.isFinite(frameMs)) return;
-    if (frameMs > 120) return; // Ignore tab-switch spikes
+    if (frameMs > 120) return;
     this.frameTimeSum += frameMs;
     this.frameCount++;
     if (this.frameCount < 60) return;
@@ -359,11 +407,30 @@ export class PostFXPipeline {
       photoFilter: HudSnapshot['photoFilter'];
       aiming?: boolean;
       photoAperture?: number;
+      photoFocalDist?: number;
+      photoBokehEnabled?: boolean;
       sunShafts?: number;
+      sunPosition?: THREE.Vector3;
     }
   ): void {
     if (!this.gradePass) return;
     const u = this.gradePass.uniforms;
+    u.uNear.value = this.camera.near;
+    u.uFar.value = this.camera.far;
+    u.uFocalDist.value = params.photoFocalDist ?? 12.0;
+    u.uBokehEnabled.value = params.photoBokehEnabled === false ? 0.0 : 1.0;
+
+    if (params.sunPosition) {
+      _sunWorld.copy(params.sunPosition);
+      _sunProj.copy(_sunWorld).project(this.camera);
+      if (_sunProj.z < 1.0) {
+        u.uSunUv.value.set(
+          Math.max(-0.2, Math.min(1.2, _sunProj.x * 0.5 + 0.5)),
+          Math.max(-0.2, Math.min(1.2, _sunProj.y * 0.5 + 0.5))
+        );
+      }
+    }
+
     u.uFocus.value = THREE.MathUtils.damp(u.uFocus.value, params.focusActive ? 1.0 : 0.0, 8.0, dt);
     const lowHpTarget = params.hp < 35 ? 1 - params.hp / 35 : 0;
     u.uLowHp.value = THREE.MathUtils.damp(u.uLowHp.value, lowHpTarget, 6.0, dt);
@@ -401,10 +468,12 @@ export class PostFXPipeline {
 
   public dispose(): void {
     this.bloomPass?.dispose();
+    this.depthTexture?.dispose();
     this.composer?.dispose();
     this.composerTarget?.dispose();
     this.composer = null;
     this.composerTarget = null;
+    this.depthTexture = null;
     this.bloomPass = null;
     this.fxaaPass = null;
     this.gradePass = null;

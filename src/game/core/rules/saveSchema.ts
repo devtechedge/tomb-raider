@@ -1,4 +1,5 @@
 import type {
+  ChallengeShrineId,
   CheckpointState,
   GameSettings,
   GraphicsQuality,
@@ -6,6 +7,7 @@ import type {
   MasteryMedal,
   OutfitPatina,
   SaveData,
+  ScarfFinishId,
   UpgradeLevels,
   ZoneId,
 } from '../../types';
@@ -60,7 +62,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
 
 export function createDefaultSaveData(): SaveData {
   return {
-    version: 4,
+    version: 5,
     discoveredRelics: [],
     collectedShards: [],
     spentShards: 0,
@@ -72,6 +74,8 @@ export function createDefaultSaveData(): SaveData {
     highestZone: 'zone1',
     checkpoint: null,
     patina: 'classic',
+    scarfFinish: 'crimson',
+    shrineBadges: [],
     settings: {
       ...DEFAULT_SETTINGS,
       keybinds: { ...DEFAULT_KEYBINDS },
@@ -168,6 +172,28 @@ export function sanitizeSaveData(raw: unknown): SaveData {
 
   const patinas: OutfitPatina[] = ['classic', 'slate', 'obsidian'];
   base.patina = patinas.includes(r.patina as OutfitPatina) ? (r.patina as OutfitPatina) : 'classic';
+
+  const validBadges: ChallengeShrineId[] = ['canyon_gale', 'cistern_current'];
+  base.shrineBadges = Array.isArray(r.shrineBadges)
+    ? Array.from(
+        new Set(
+          r.shrineBadges.filter((id): id is ChallengeShrineId =>
+            validBadges.includes(id as ChallengeShrineId)
+          )
+        )
+      )
+    : [];
+
+  const validScarves: ScarfFinishId[] = ['crimson', 'gilded', 'cerulean'];
+  const requestedScarf = validScarves.includes(r.scarfFinish as ScarfFinishId)
+    ? (r.scarfFinish as ScarfFinishId)
+    : 'crimson';
+  base.scarfFinish =
+    requestedScarf === 'gilded' && !base.shrineBadges.includes('canyon_gale')
+      ? 'crimson'
+      : requestedScarf === 'cerulean' && !base.shrineBadges.includes('cistern_current')
+      ? 'crimson'
+      : requestedScarf;
 
   if (r.settings && typeof r.settings === 'object') {
     const s = r.settings as Partial<GameSettings> & { graphicsQuality?: unknown };

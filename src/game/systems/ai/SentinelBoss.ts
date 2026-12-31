@@ -138,7 +138,10 @@ export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
     }
   }
 
-  for (const sx of [-1.85, 1.85]) {
+  const detachablePlates: THREE.Object3D[] = [];
+  for (const [sx, pName] of [[-1.85, 'plate_pauldronL'], [1.85, 'plate_pauldronR']] as const) {
+    const pGroup = new THREE.Group();
+    pGroup.name = pName;
     const pauldron = new THREE.Mesh(new THREE.SphereGeometry(0.88, 12, 10), bronzeMat);
     pauldron.scale.set(1.05, 0.85, 1.18);
     pauldron.position.set(sx, 4.95, 0);
@@ -146,7 +149,31 @@ export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
     const band = new THREE.Mesh(new THREE.TorusGeometry(0.84, 0.08, 6, 16), brassMat);
     band.rotation.y = Math.PI / 2;
     band.position.set(sx, 4.88, 0);
-    g.add(pauldron, band);
+    pGroup.add(pauldron, band);
+    g.add(pGroup);
+    detachablePlates.push(pGroup);
+  }
+  const thighPlateL = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.92, 0.16), brassMat);
+  thighPlateL.name = 'plate_thighL';
+  thighPlateL.position.set(-0.98, 2.38, -0.52);
+  const thighPlateR = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.92, 0.16), brassMat);
+  thighPlateR.name = 'plate_thighR';
+  thighPlateR.position.set(0.98, 2.38, -0.52);
+  const chestLatch = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.42, 0.18), brassMat);
+  chestLatch.name = 'plate_chestLatch';
+  chestLatch.position.set(0, 4.18, -1.28);
+  g.add(thighPlateL, thighPlateR, chestLatch);
+  detachablePlates.push(thighPlateL, thighPlateR, chestLatch);
+
+  // Spline hydraulic hoses connecting backpack manifold to shoulder actuators
+  for (const sx of [-1, 1]) {
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(sx * 0.65, 4.85, 1.25),
+      new THREE.Vector3(sx * 1.32, 5.25, 0.95),
+      new THREE.Vector3(sx * 1.72, 4.78, 0.25),
+    ]);
+    const hose = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.065, 6, false), ironMat);
+    g.add(hose);
   }
 
   const crownOuter = new THREE.Group();
@@ -212,6 +239,7 @@ export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
       crownOuter,
       crownInner,
       core,
+      ...detachablePlates,
       ...steamPuffs,
     ]),
   });
@@ -244,7 +272,29 @@ export function updateSentinelVisuals(e: EnemyEntity, dt: number, nowSec: number
   }
   const crownSpeed = e.phase === 3 ? 2.1 : e.phase === 2 ? 1.25 : 0.48;
   if (e.rig.crownOuter) e.rig.crownOuter.rotation.z += dt * crownSpeed;
-  if (e.rig.crownInner) e.rig.crownInner.rotation.z -= dt * crownSpeed * 1.65;
+  if (e.rig.crownInner) {
+    e.rig.crownInner.rotation.z -= dt * crownSpeed * 1.65;
+    e.rig.crownInner.rotation.x = Math.sin(nowSec * 1.6) * 0.22;
+  }
+  // Detach physical 3D armor plates sequentially as HP crosses damage thresholds
+  const hpPct = e.maxHp > 0 ? e.hp / e.maxHp : 1;
+  const plateOrder: [string, number][] = [
+    ['plate_thighL', 0.85],
+    ['plate_thighR', 0.72],
+    ['plate_pauldronL', 0.56],
+    ['plate_pauldronR', 0.42],
+    ['plate_chestLatch', 0.28],
+  ];
+  for (const [name, thresh] of plateOrder) {
+    const pObj = e.mesh.getObjectByName(name);
+    if (pObj) pObj.visible = hpPct > thresh;
+  }
+  // Damaged limping tilt below 33% HP
+  if (hpPct < 0.33 && e.state !== 'dead') {
+    e.mesh.rotation.z = Math.sin(nowSec * 5.2) * 0.065 + 0.055;
+  } else {
+    e.mesh.rotation.z *= Math.max(0, 1 - dt * 6);
+  }
   if (e.rig.steamPuffs) {
     const venting = e.exposedVents || e.state === 'windup' || e.state === 'stagger' || e.phase >= 2;
     for (const puff of e.rig.steamPuffs) {

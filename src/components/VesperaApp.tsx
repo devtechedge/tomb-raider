@@ -163,6 +163,7 @@ export default function VesperaApp() {
           save={save}
           onPurchase={handlePurchaseUpgrade}
           onSetPatina={(p) => engineRef.current?.setPatina(p)}
+          onSetScarf={(sf) => engineRef.current?.setScarfFinish(sf)}
           onResupply={() => engineRef.current?.resupplyAtCampfire()}
           onClose={() => engineRef.current?.resumeGame()}
         />
@@ -201,6 +202,9 @@ export default function VesperaApp() {
           onSetFov={(fov) => engineRef.current?.setPhotoFov(fov)}
           onSetRoll={(deg) => engineRef.current?.setPhotoRoll(deg)}
           onSetAperture={(ap) => engineRef.current?.setPhotoAperture(ap)}
+          onSetFocalDist={(d) => engineRef.current?.setPhotoFocalDist(d)}
+          onSetTimeOfDay={(a) => engineRef.current?.setPhotoTimeOfDay(a)}
+          onSetBokehEnabled={(on) => engineRef.current?.setPhotoBokehEnabled(on)}
           onCaptureScreenshot={() => engineRef.current?.captureScreenshot()}
           onExit={() => engineRef.current?.resumeGame()}
         />

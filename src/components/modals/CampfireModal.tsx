@@ -6,21 +6,24 @@ import {
   canAffordUpgrade,
   getUpgradeCost,
   OUTFIT_PATINAS,
+  SCARF_FINISHES,
   UPGRADE_DEFS,
 } from '../../game/core/rules';
-import type { OutfitPatina, SaveData, UpgradeId } from '../../game/types';
+import type { OutfitPatina, SaveData, ScarfFinishId, UpgradeId } from '../../game/types';
 import { modalBackdrop, modalCard } from './shared';
 
 export function CampfireModal({
   save,
   onPurchase,
   onSetPatina,
+  onSetScarf,
   onResupply,
   onClose,
 }: {
   save: SaveData;
   onPurchase: (id: UpgradeId) => void;
   onSetPatina?: (patina: OutfitPatina) => void;
+  onSetScarf?: (scarf: ScarfFinishId) => void;
   onResupply?: () => void;
   onClose: () => void;
 }) {
@@ -28,6 +31,8 @@ export function CampfireModal({
   const [resupplied, setResupplied] = useState(false);
   const available = Math.max(0, save.collectedShards.length - save.spentShards);
   const activePatina = save.patina ?? 'classic';
+  const activeScarf = save.scarfFinish ?? 'crimson';
+  const badges = save.shrineBadges ?? [];
 
   return (
     <div className={modalBackdrop} role="dialog" aria-modal="true" aria-label="Field Campfire Hub">
@@ -173,6 +178,43 @@ export function CampfireModal({
                 </button>
               );
             })}
+            <div className="sm:col-span-3 pt-3 mt-1 border-t border-[#f4ede0]/10">
+              <div className="text-[10px] tracking-[0.18em] uppercase text-[#d6b272] mb-2">
+                Shrine Scarf Finishes
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {SCARF_FINISHES.map((sf) => {
+                  const unlocked = !sf.requiresShrine || badges.includes(sf.requiresShrine);
+                  const equipped = activeScarf === sf.id;
+                  return (
+                    <button
+                      key={sf.id}
+                      type="button"
+                      disabled={!unlocked}
+                      onClick={() => onSetScarf?.(sf.id)}
+                      className={`p-3 text-left border transition-colors ${
+                        equipped
+                          ? 'border-[#52c7c2] bg-[#52c7c2]/12 cursor-pointer'
+                          : unlocked
+                          ? 'border-[#f4ede0]/15 bg-[#151a20] hover:border-[#52c7c2]/50 cursor-pointer'
+                          : 'border-[#f4ede0]/10 bg-[#101318] opacity-60 cursor-not-allowed'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 mb-1">
+                        <span
+                          className="w-4 h-4 border border-[#f4ede0]/30 shrink-0"
+                          style={{ backgroundColor: sf.colorHex }}
+                        />
+                        <span className="text-xs font-semibold text-[#f4ede0]">{sf.name}</span>
+                      </div>
+                      <div className="text-[10px] text-[#a89c87]">
+                        {unlocked ? (equipped ? 'Equipped' : 'Equip Scarf') : sf.unlockHint}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
 
