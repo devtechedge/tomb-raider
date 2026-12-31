@@ -76,13 +76,6 @@ export class CharacterRig {
     this.rig.scarfMat.emissiveIntensity = scarfId === 'crimson' ? 0.08 : 0.24;
   }
 
-  public applyScarfFinish(scarfId: ScarfFinishId): void {
-    const def = SCARF_FINISHES.find((s) => s.id === scarfId) ?? SCARF_FINISHES[0];
-    this.rig.scarfMat.color.set(def.colorHex);
-    this.rig.scarfMat.emissive.set(def.emissiveHex);
-    this.rig.scarfMat.emissiveIntensity = scarfId === 'crimson' ? 0.08 : 0.24;
-  }
-
   public setWeaponVisible(weapon: WeaponId): void {
     if (weapon === this.lastWeapon) return;
     this.lastWeapon = weapon;

@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import type { WorldRefs } from '../rendering/WorldBuilder';
 import { updateWorldSharedUniforms } from '../rendering/world/WorldMaterials';
-import { updateWorldSharedUniforms } from '../rendering/world/WorldMaterials';
 import type { ZoneId } from '../types';
 import { getZoneEnvConfig, WIND_DIR } from './rules';
 
