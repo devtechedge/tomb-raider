@@ -5,6 +5,7 @@ import type { PuzzleSystem } from '../systems/PuzzleSystem';
 import type { ScannerSystem } from '../systems/ScannerSystem';
 import type { TraversalSystem } from '../systems/TraversalSystem';
 import type {
+  ArrowType,
   GameMode,
   HudSnapshot,
   InteractionPrompt,
@@ -92,6 +93,8 @@ export const INITIAL_HUD: HudSnapshot = {
   grappleStrikeTarget: false,
   cinematicActive: false,
   colorblindMode: 'default',
+  activeArrowType: 'standard',
+  waypointBearingRad: null,
 };
 
 export interface HudBuildInput {
@@ -135,6 +138,8 @@ export interface HudBuildInput {
   shortcutsCut: number;
   grappleStrikeTarget: boolean;
   cinematicActive: boolean;
+  activeArrowType?: ArrowType;
+  waypointBearingRad?: number | null;
 }
 
 export function buildHudSnapshot(input: HudBuildInput): HudSnapshot {
@@ -218,6 +223,8 @@ export function buildHudSnapshot(input: HudBuildInput): HudSnapshot {
     grappleStrikeTarget: input.grappleStrikeTarget,
     cinematicActive: input.cinematicActive,
     colorblindMode: input.save.settings.colorblindMode,
+    activeArrowType: input.activeArrowType ?? 'standard',
+    waypointBearingRad: input.waypointBearingRad ?? null,
   };
 }
 

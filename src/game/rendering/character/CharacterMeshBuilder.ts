@@ -40,6 +40,9 @@ export interface BuiltCharacterRig {
   trouserMat: THREE.MeshStandardMaterial;
   tankMat: THREE.MeshStandardMaterial;
   vestMat: THREE.MeshStandardMaterial;
+  scarfMat: THREE.MeshStandardMaterial;
+  scarfSegments: THREE.Group[];
+  quiverArrows: THREE.Object3D[];
   hipSatchel: THREE.Mesh;
   packCanteen: THREE.Group;
   packRope: THREE.Mesh;
@@ -184,6 +187,7 @@ export function buildCharacterRig(textures: ProceduralTextureSet): BuiltCharacte
   quiverLip.position.y = 0.16;
   quiverTube.add(quiverLip);
   const fletchMat = new THREE.MeshBasicMaterial({ color: 0xd9a84c });
+  const quiverArrows: THREE.Object3D[] = [];
   for (let ai = 0; ai < 3; ai++) {
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.004, 0.16, 5), leatherMat);
     shaft.position.set((ai - 1) * 0.012, 0.22, (ai % 2 === 0 ? 1 : -1) * 0.008);
@@ -191,7 +195,33 @@ export function buildCharacterRig(textures: ProceduralTextureSet): BuiltCharacte
     vane.position.y = 0.055;
     shaft.add(vane);
     quiverTube.add(shaft);
+    quiverArrows.push(shaft);
   }
+  // Flowing 2-segment expedition scarf trailing Nadia's collar
+  const scarfMat = new THREE.MeshStandardMaterial({
+    color: 0xb85236,
+    roughness: 0.9,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+  const scarfRing = new THREE.Mesh(new THREE.TorusGeometry(0.072, 0.017, 6, 14), scarfMat);
+  scarfRing.rotation.x = Math.PI / 2;
+  scarfRing.position.set(0, 0.445, 0.01);
+  spine.add(scarfRing);
+  const scarfSegments: THREE.Group[] = [];
+  const scarfTailA = new THREE.Group();
+  scarfTailA.position.set(0.095, 0.455, 0.218);
+  const sClothA = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.18, 0.015), scarfMat);
+  sClothA.position.set(0, -0.09, 0);
+  scarfTailA.add(sClothA);
+  const scarfTailB = new THREE.Group();
+  scarfTailB.position.set(0, -0.17, 0);
+  const sClothB = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.19, 0.012), scarfMat);
+  sClothB.position.set(0, -0.095, 0);
+  scarfTailB.add(sClothB);
+  scarfTailA.add(scarfTailB);
+  spine.add(scarfTailA);
+  scarfSegments.push(scarfTailA, scarfTailB);
   const packCanteen = new THREE.Group();
   packCanteen.position.set(-0.14, 0.255, 0.145);
   const canteen = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.038, 0.11, 10), gunmetalMat);
@@ -574,7 +604,7 @@ export function buildCharacterRig(textures: ProceduralTextureSet): BuiltCharacte
 
   // Batch rigid static sub-meshes per bone to keep draw calls minimal
   batchGroupStaticMeshes(pelvis, { exclude: new Set<THREE.Object3D>([spine, hipSatchel, ...stowedPistols]) });
-  batchGroupStaticMeshes(spine, { exclude: new Set<THREE.Object3D>([head, leftArm, rightArm, packCanteen, packRope, stowedBow, stowedScattergun]) });
+  batchGroupStaticMeshes(spine, { exclude: new Set<THREE.Object3D>([head, leftArm, rightArm, packCanteen, packRope, stowedBow, stowedScattergun, scarfTailA, ...quiverArrows]) });
   batchGroupStaticMeshes(head, { exclude: new Set<THREE.Object3D>([...braidSegments, ...looseHairCards, ...eyelids, ...brows]) });
   batchGroupStaticMeshes(leftArm, { exclude: new Set<THREE.Object3D>([leftForearm]) });
   batchGroupStaticMeshes(leftForearm, { exclude: new Set<THREE.Object3D>([leftWristSocket, leftPistol, bowGroup]) });
@@ -597,7 +627,7 @@ export function buildCharacterRig(textures: ProceduralTextureSet): BuiltCharacte
     leftWristSocket, leftPistol, rightPistol, pistolSlideL: pL.slide, pistolSlideR: pR.slide, pistolBarrelMat,
     bowGroup, bowUpperLimb, bowLowerLimb, bowStrTop, bowStrBot, nockedArrow,
     scattergunGroup, sgPump, grappleEmitterMat, scannerRingMat, scannerArcMesh,
-    bootMat, trouserMat, tankMat, vestMat, hipSatchel, packCanteen, packRope,
+    bootMat, trouserMat, tankMat, vestMat, scarfMat, scarfSegments, quiverArrows, hipSatchel, packCanteen, packRope,
     eyelids, brows, muzzleFlashL, muzzleFlashR, muzzleFlashSG,
     stowedBow, stowedScattergun, stowedPistols,
   };

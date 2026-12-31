@@ -1,4 +1,5 @@
 import type { SurfaceType, WeaponId, ZoneId } from '../types';
+import { computeAcousticZoneWeights } from '../core/rules';
 import { MusicDirector, type MusicState } from './MusicDirector';
 import { SfxBank, type SfxHost } from './SfxBank';
 import { SpatialAmbience, type SpatialVec3 } from './SpatialAmbience';
@@ -11,9 +12,13 @@ export class SoundEngine {
   private sfxBus: GainNode | null = null;
   private ambienceBus: GainNode | null = null;
   private canyonConvolver: ConvolverNode | null = null;
+  private archwayConvolver: ConvolverNode | null = null;
   private tombConvolver: ConvolverNode | null = null;
+  private vaultConvolver: ConvolverNode | null = null;
   private canyonSend: GainNode | null = null;
+  private archwaySend: GainNode | null = null;
   private tombSend: GainNode | null = null;
+  private vaultSend: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private ambientGain: GainNode | null = null;
   private ambientOscA: OscillatorNode | null = null;
@@ -98,12 +103,26 @@ export class SoundEngine {
       this.canyonSend.connect(this.canyonConvolver);
       this.canyonConvolver.connect(this.masterFilter);
 
+      this.archwayConvolver = this.ctx.createConvolver();
+      this.archwayConvolver.buffer = this.createImpulseResponse(0.7, 3.2);
+      this.archwaySend = this.ctx.createGain();
+      this.archwaySend.gain.value = 0.04;
+      this.archwaySend.connect(this.archwayConvolver);
+      this.archwayConvolver.connect(this.masterFilter);
+
       this.tombConvolver = this.ctx.createConvolver();
       this.tombConvolver.buffer = this.createImpulseResponse(2.7, 1.9);
       this.tombSend = this.ctx.createGain();
       this.tombSend.gain.value = 0.04;
       this.tombSend.connect(this.tombConvolver);
       this.tombConvolver.connect(this.masterFilter);
+
+      this.vaultConvolver = this.ctx.createConvolver();
+      this.vaultConvolver.buffer = this.createImpulseResponse(3.4, 1.5);
+      this.vaultSend = this.ctx.createGain();
+      this.vaultSend.gain.value = 0.02;
+      this.vaultSend.connect(this.vaultConvolver);
+      this.vaultConvolver.connect(this.masterFilter);
 
       this.startAmbientBeds();
       this.spatial.init(this.ctx, this.ambienceBus, this.noiseBuffer);
@@ -164,11 +183,14 @@ export class SoundEngine {
     if (this.masterFilter) {
       const cutoff = 420 + (1 - this.underwaterAmount) * (20000 - 420);
       this.masterFilter.frequency.setTargetAtTime(cutoff, now, 0.09);
-      this.masterFilter.Q.setTargetAtTime(0.8 + this.underwaterAmount * 2.2, now, 0.09);
+      this.masterFilter.Q.setTargetAtTime(0.8 + this.underwaterAmount * 2.6, now, 0.09);
     }
 
-    this.canyonSend.gain.setTargetAtTime(0.18 * (1 - this.enclosure * 0.7), now, 0.25);
-    this.tombSend.gain.setTargetAtTime(0.05 + this.enclosure * 0.26, now, 0.25);
+    const ac = computeAcousticZoneWeights(zone, this.enclosure);
+    this.canyonSend.gain.setTargetAtTime(ac.canyon * 0.22, now, 0.25);
+    this.archwaySend?.gain.setTargetAtTime(ac.archway * 0.2, now, 0.25);
+    this.tombSend.gain.setTargetAtTime(ac.cistern * 0.3, now, 0.25);
+    this.vaultSend?.gain.setTargetAtTime(ac.vault * 0.34, now, 0.25);
 
     const baseFreq = zone === 'zone1' ? 73.42 : zone === 'zone2' ? 58.27 : 51.91;
     this.ambientOscA.frequency.setTargetAtTime(baseFreq, now, 0.5);
@@ -327,7 +349,9 @@ export class SoundEngine {
       send.gain.value = sendAmount;
       tail.connect(send);
       send.connect(this.canyonSend);
+      if (this.archwaySend) send.connect(this.archwaySend);
       send.connect(this.tombSend);
+      if (this.vaultSend) send.connect(this.vaultSend);
       created.push(send);
     }
     return created;

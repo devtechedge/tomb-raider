@@ -43,6 +43,10 @@ const _shellColor = new THREE.Color();
 const _shellEuler = new THREE.Euler();
 const _shellQuat = new THREE.Quaternion();
 const _shellScale = new THREE.Vector3();
+const _decalUp = new THREE.Vector3(0, 1, 0);
+const _decalNorm = new THREE.Vector3();
+const _arrowDir = new THREE.Vector3();
+const _arrowUnitY = new THREE.Vector3(0, 1, 0);
 
 /**
  * Zero-GC pooled particle, shell casing, wet footprint, rising smoke, and ember manager.
@@ -65,6 +69,14 @@ export class ParticlePool {
   private footprintSide = 1;
   private wetBootsTimer = 0;
   private wasInWater = false;
+
+  private readonly scorchCount = 32;
+  private readonly scorchMesh: THREE.InstancedMesh;
+  private scorchCursor = 0;
+
+  private readonly arrowCount = 18;
+  private readonly arrowMesh: THREE.InstancedMesh;
+  private arrowCursor = 0;
 
   private readonly smokePoints: THREE.Points;
   private readonly smokeData: {
@@ -237,6 +249,48 @@ export class ParticlePool {
     this.emberPoints = new THREE.Points(emberGeo, emberMat);
     this.emberPoints.frustumCulled = false;
     scene.add(this.emberPoints);
+
+    // Pooled persistent bullet/blast impact scorch decals
+    const scGeo = new THREE.CircleGeometry(0.14, 10);
+    scGeo.rotateX(-Math.PI / 2);
+    const scMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.scorchMesh = new THREE.InstancedMesh(scGeo, scMat, this.scorchCount);
+    this.scorchMesh.frustumCulled = false;
+    scene.add(this.scorchMesh);
+    _sparkColor.setHex(0x1b1612);
+    for (let i = 0; i < this.scorchCount; i++) {
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.scorchMesh.setMatrixAt(i, _dummyMat);
+      this.scorchMesh.setColorAt(i, _sparkColor);
+    }
+    this.scorchMesh.instanceMatrix.needsUpdate = true;
+    if (this.scorchMesh.instanceColor) this.scorchMesh.instanceColor.needsUpdate = true;
+
+    // Pooled embedded recurve arrow shafts sticking out of stone/pillars
+    const arGeo = new THREE.CylinderGeometry(0.012, 0.016, 0.72, 6);
+    const arMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.55,
+      metalness: 0.25,
+    });
+    this.arrowMesh = new THREE.InstancedMesh(arGeo, arMat, this.arrowCount);
+    this.arrowMesh.frustumCulled = false;
+    scene.add(this.arrowMesh);
+    _sparkColor.setHex(0xd6b272);
+    for (let i = 0; i < this.arrowCount; i++) {
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.arrowMesh.setMatrixAt(i, _dummyMat);
+      this.arrowMesh.setColorAt(i, _sparkColor);
+    }
+    this.arrowMesh.instanceMatrix.needsUpdate = true;
+    if (this.arrowMesh.instanceColor) this.arrowMesh.instanceColor.needsUpdate = true;
   }
 
   public hasWetBoots(): boolean {
@@ -260,6 +314,67 @@ export class ParticlePool {
       this.footprintMesh.setMatrixAt(i, _dummyMat);
     }
     this.footprintMesh.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < this.scorchCount; i++) {
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.scorchMesh.setMatrixAt(i, _dummyMat);
+    }
+    this.scorchMesh.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < this.arrowCount; i++) {
+      _dummyMat.makeTranslation(0, -100, 0);
+      this.arrowMesh.setMatrixAt(i, _dummyMat);
+    }
+    this.arrowMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  public spawnImpactDecal(
+    x: number,
+    y: number,
+    z: number,
+    nx = 0,
+    ny = 1,
+    nz = 0,
+    scale = 1.0,
+    colorHex = 0x1b1612
+  ): void {
+    const idx = this.scorchCursor;
+    this.scorchCursor = (this.scorchCursor + 1) % this.scorchCount;
+    _decalNorm.set(nx, ny, nz);
+    if (_decalNorm.lengthSq() < 0.001) _decalNorm.set(0, 1, 0);
+    else _decalNorm.normalize();
+    _dummyQuat.setFromUnitVectors(_decalUp, _decalNorm);
+    _dummyPos.set(x + _decalNorm.x * 0.015, y + _decalNorm.y * 0.015, z + _decalNorm.z * 0.015);
+    _dummyScale.setScalar(scale);
+    _dummyMat.compose(_dummyPos, _dummyQuat, _dummyScale);
+    this.scorchMesh.setMatrixAt(idx, _dummyMat);
+    _sparkColor.setHex(colorHex);
+    this.scorchMesh.setColorAt(idx, _sparkColor);
+    this.scorchMesh.instanceMatrix.needsUpdate = true;
+    if (this.scorchMesh.instanceColor) this.scorchMesh.instanceColor.needsUpdate = true;
+  }
+
+  public spawnEmbeddedArrow(
+    x: number,
+    y: number,
+    z: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number,
+    colorHex = 0xd6b272
+  ): void {
+    const idx = this.arrowCursor;
+    this.arrowCursor = (this.arrowCursor + 1) % this.arrowCount;
+    _arrowDir.set(dirX, dirY, dirZ);
+    if (_arrowDir.lengthSq() < 0.001) _arrowDir.set(0, 0, -1);
+    else _arrowDir.normalize();
+    _dummyQuat.setFromUnitVectors(_arrowUnitY, _arrowDir);
+    _dummyPos.set(x - _arrowDir.x * 0.22, y - _arrowDir.y * 0.22, z - _arrowDir.z * 0.22);
+    _dummyScale.setScalar(1);
+    _dummyMat.compose(_dummyPos, _dummyQuat, _dummyScale);
+    this.arrowMesh.setMatrixAt(idx, _dummyMat);
+    _sparkColor.setHex(colorHex);
+    this.arrowMesh.setColorAt(idx, _sparkColor);
+    this.arrowMesh.instanceMatrix.needsUpdate = true;
+    if (this.arrowMesh.instanceColor) this.arrowMesh.instanceColor.needsUpdate = true;
   }
 
   public spawnBurst(
@@ -484,5 +599,9 @@ export class ParticlePool {
     (this.smokePoints.material as THREE.Material).dispose();
     this.emberPoints.geometry.dispose();
     (this.emberPoints.material as THREE.Material).dispose();
+    this.scorchMesh.geometry.dispose();
+    (this.scorchMesh.material as THREE.Material).dispose();
+    this.arrowMesh.geometry.dispose();
+    (this.arrowMesh.material as THREE.Material).dispose();
   }
 }

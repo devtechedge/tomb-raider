@@ -19,6 +19,7 @@ export interface CharacterUpdateOptions {
   slopePitch?: number;
   bowCharge?: number;
   scannerCooldownPct?: number;
+  bowReserve?: number;
 }
 
 /**
@@ -355,6 +356,27 @@ export class CharacterAnimator {
       const flutter = Math.sin(time * 5.2 + i * 1.4) * (0.04 + speed * 0.016);
       card.rotation.x = ((card.userData.baseRx as number) ?? 0) + flutter + Math.min(0.22, speed * 0.025);
       card.rotation.z = ((card.userData.baseRz as number) ?? 0) + localWindX * 0.08 * gust + flutter * 0.65;
+    }
+
+    // Flowing expedition scarf sway (dampened underwater, whipped on sprints/slides/gusts)
+    const scarfDrag = inWater ? 0.45 : 1.0;
+    const scarfTargetX =
+      0.14 + Math.min(1.05, speed * 0.14) + Math.max(0, localWindZ) * 0.16 * gust + Math.sin(time * 3.8) * 0.08 * scarfDrag;
+    const scarfTargetZ =
+      (Math.sin(time * 4.4) * 0.09 + localWindX * 0.22 * gust - this.bankAngle * 0.9) * scarfDrag;
+    for (let i = 0; i < rig.scarfSegments.length; i++) {
+      const seg = rig.scarfSegments[i];
+      const mult = i === 0 ? 1 : 0.65;
+      seg.rotation.x = THREE.MathUtils.damp(seg.rotation.x, scarfTargetX * mult + (i === 1 ? Math.sin(time * 6.5) * 0.12 : 0), 10, dt);
+      seg.rotation.z = THREE.MathUtils.damp(seg.rotation.z, scarfTargetZ * mult, 10, dt);
+    }
+
+    // Live quiver arrow depletion matching reserve bow arrows
+    if (options?.bowReserve !== undefined) {
+      const arrows = Math.max(0, options.bowReserve);
+      for (let i = 0; i < rig.quiverArrows.length; i++) {
+        rig.quiverArrows[i].visible = arrows > i * 2;
+      }
     }
 
     // Secondary prop sway

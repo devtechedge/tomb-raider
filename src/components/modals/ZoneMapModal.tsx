@@ -1,6 +1,7 @@
 'use client';
 
-import { Compass, Flame, Map as MapIcon, X } from 'lucide-react';
+import { useState, type MouseEvent } from 'react';
+import { Compass, Flame, Map as MapIcon, MapPin, X } from 'lucide-react';
 import {
   computeHeadingDeg,
   getCellRectInMap,
@@ -8,23 +9,48 @@ import {
   MAP_VIEWBOX_H,
   MAP_VIEWBOX_W,
   projectWorldToMap,
+  unprojectMapToWorld,
   type ZoneMapSnapshot,
 } from '../../game/core/ZoneMapProjection';
 import { modalBackdrop, modalCard } from './shared';
 
 export function ZoneMapModal({
   mapData,
+  waypoint = null,
+  onSetWaypoint,
   onFastTravel,
   onClose,
 }: {
   mapData: ZoneMapSnapshot;
+  waypoint?: { x: number; z: number } | null;
+  onSetWaypoint?: (wp: { x: number; z: number } | null) => void;
   onFastTravel?: (campfireId: string) => void;
   onClose: () => void;
 }) {
+  const [layerFilter, setLayerFilter] = useState<'all' | 'relics' | 'camps'>('all');
   const mapPt = (x: number, z: number) => projectWorldToMap(x, z);
   const mapY = (z: number) => projectWorldToMap(0, z).y;
   const headingDeg = computeHeadingDeg(mapData.playerYaw);
   const playerPt = mapPt(mapData.playerX, mapData.playerZ);
+  const wpPt = waypoint ? mapPt(waypoint.x, waypoint.z) : null;
+
+  const handleSvgClick = (e: MouseEvent<SVGSVGElement>) => {
+    if (!onSetWaypoint) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * MAP_VIEWBOX_W;
+    const svgY = ((e.clientY - rect.top) / rect.height) * MAP_VIEWBOX_H;
+    const world = unprojectMapToWorld(svgX, svgY);
+    if (waypoint && Math.hypot(world.x - waypoint.x, world.z - waypoint.z) < 3.2) {
+      onSetWaypoint(null);
+      return;
+    }
+    onSetWaypoint(world);
+  };
+
+  const showRelics = layerFilter === 'all' || layerFilter === 'relics';
+  const showCamps = layerFilter === 'all' || layerFilter === 'camps';
+  const showMechanisms = layerFilter === 'all';
 
   const zoneCounts = (z: 'zone1' | 'zone2' | 'zone3') => {
     const r = mapData.relics.filter((item) => item.zone === z);
@@ -76,8 +102,49 @@ export function ZoneMapModal({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-5 gap-6 items-start">
-          <div className="md:col-span-3 bg-[#0a0d11] border border-[#d6b272]/30 p-3 flex justify-center relative">
-            <svg viewBox={`0 0 ${MAP_VIEWBOX_W} ${MAP_VIEWBOX_H}`} className="w-full max-w-[250px] h-auto">
+          <div className="md:col-span-3 bg-[#0a0d11] border border-[#d6b272]/30 p-3 flex flex-col items-center relative gap-2">
+            <div className="flex w-full items-center justify-between gap-2 text-[10px] font-mono">
+              <div className="flex items-center gap-1">
+                {(['all', 'relics', 'camps'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setLayerFilter(f)}
+                    className={`px-2 py-0.5 uppercase tracking-wider border cursor-pointer ${
+                      layerFilter === f
+                        ? 'border-[#d6b272] bg-[#d6b272]/15 text-[#f4ede0]'
+                        : 'border-[#f4ede0]/15 text-[#9c907d] hover:text-[#f4ede0]'
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+              {onSetWaypoint && (
+                <div className="flex items-center gap-1.5 text-[#76c5c2]">
+                  {waypoint ? (
+                    <button
+                      type="button"
+                      onClick={() => onSetWaypoint(null)}
+                      className="px-1.5 py-0.5 border border-[#52c7c2]/50 hover:bg-[#52c7c2]/15 uppercase cursor-pointer"
+                    >
+                      Clear Pin
+                    </button>
+                  ) : (
+                    <span className="flex items-center gap-1 text-[#8f8472]">
+                      <MapPin className="w-3 h-3" /> Click map to pin
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+            <svg
+              data-testid="zone-map-svg"
+              aria-label="Expedition map chart"
+              viewBox={`0 0 ${MAP_VIEWBOX_W} ${MAP_VIEWBOX_H}`}
+              className={`w-full max-w-[250px] h-auto ${onSetWaypoint ? 'cursor-crosshair' : ''}`}
+              onClick={handleSvgClick}
+            >
               <defs>
                 <radialGradient id="fogReveal" cx="50%" cy="50%" r="50%">
                   <stop offset="0%" stopColor="#d6b272" stopOpacity="0.16" />
@@ -154,7 +221,7 @@ export function ZoneMapModal({
               </text>
 
               {/* Zone 2 Mirrors */}
-              {mapData.mirrors.map((m) => {
+              {showMechanisms && mapData.mirrors.map((m) => {
                 const mp = mapPt(m.x, m.z);
                 const my = m.z <= -92 ? Math.max(mp.y, mapY(-102) + 21) : mp.y;
                 return (
@@ -197,7 +264,7 @@ export function ZoneMapModal({
               </text>
 
               {/* Zone 1 Pressure Plates */}
-              {mapData.plates.map((pl) => {
+              {showMechanisms && mapData.plates.map((pl) => {
                 const pp = mapPt(pl.x, pl.z);
                 return (
                   <rect
@@ -214,7 +281,7 @@ export function ZoneMapModal({
               })}
 
               {/* Shards */}
-              {mapData.shards.map((sh) => {
+              {showRelics && mapData.shards.map((sh) => {
                 const sp = mapPt(sh.x, sh.z);
                 const hidden = sh.inFog && !sh.collected && !mapData.scannerActive;
                 if (hidden) return null;
@@ -238,7 +305,7 @@ export function ZoneMapModal({
               })}
 
               {/* Relics */}
-              {mapData.relics.map((rel) => {
+              {showRelics && mapData.relics.map((rel) => {
                 const rp = mapPt(rel.x, rel.z);
                 const hidden = rel.inFog && !rel.discovered && !mapData.scannerActive;
                 if (hidden) return null;
@@ -260,15 +327,18 @@ export function ZoneMapModal({
               })}
 
               {/* Campfires (clickable fast travel) */}
-              {mapData.campfires.map((cf) => {
+              {showCamps && mapData.campfires.map((cf) => {
                 const cp = mapPt(cf.x, cf.z);
                 const interactive = cf.discovered && canFastTravel;
                 return (
                   <g
                     key={cf.id}
                     className={interactive ? 'cursor-pointer' : undefined}
-                    onClick={() => {
-                      if (interactive) onFastTravel?.(cf.id);
+                    onClick={(ev) => {
+                      if (interactive) {
+                        ev.stopPropagation();
+                        onFastTravel?.(cf.id);
+                      }
                     }}
                   >
                     {cf.discovered && (
@@ -294,6 +364,14 @@ export function ZoneMapModal({
                   </g>
                 );
               })}
+
+              {/* Custom Waypoint Pin */}
+              {wpPt && (
+                <g transform={`translate(${wpPt.x}, ${wpPt.y})`}>
+                  <circle r="9" fill="none" stroke="#52c7c2" strokeOpacity="0.65" strokeWidth="1.2" strokeDasharray="3 2" />
+                  <polygon points="0,-6 5,0 0,6 -5,0" fill="#52c7c2" stroke="#f4ede0" strokeWidth="1" />
+                </g>
+              )}
 
               {/* Player Heading Cone + Arrow */}
               <g transform={`translate(${playerPt.x}, ${playerPt.y}) rotate(${headingDeg})`}>

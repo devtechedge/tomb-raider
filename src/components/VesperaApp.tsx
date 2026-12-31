@@ -30,6 +30,7 @@ export default function VesperaApp() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [save, setSave] = useState<SaveData>(() => createDefaultSaveData());
   const [mapSnapshot, setMapSnapshot] = useState<ZoneMapSnapshot | null>(null);
+  const [waypoint, setWaypoint] = useState<{ x: number; z: number } | null>(null);
   const [perfEnabled, setPerfEnabled] = useState(false);
   const [perfStats, setPerfStats] = useState<PerfStats | null>(null);
 
@@ -136,6 +137,7 @@ export default function VesperaApp() {
           onPhotoMode={() => engineRef.current?.setMode('photo')}
           onOpenMap={() => engineRef.current?.openMap('playing')}
           onSelectWeapon={handleSelectWeapon}
+          onCycleArrowType={() => engineRef.current?.cycleArrowType()}
           onTouchMove={(dx, dz) => engineRef.current?.touchMove(dx, dz)}
           onTouchLook={(dx, dy) => engineRef.current?.touchLook(dx, dy)}
           onTouchAction={(action) => engineRef.current?.touchAction(action)}
@@ -160,6 +162,8 @@ export default function VesperaApp() {
         <CampfireModal
           save={save}
           onPurchase={handlePurchaseUpgrade}
+          onSetPatina={(p) => engineRef.current?.setPatina(p)}
+          onResupply={() => engineRef.current?.resupplyAtCampfire()}
           onClose={() => engineRef.current?.resumeGame()}
         />
       )}
@@ -178,6 +182,11 @@ export default function VesperaApp() {
       {hud.mode === 'map' && mapSnapshot && (
         <ZoneMapModal
           mapData={mapSnapshot}
+          waypoint={waypoint}
+          onSetWaypoint={(wp) => {
+            setWaypoint(wp);
+            engineRef.current?.setCustomWaypoint(wp);
+          }}
           onFastTravel={(campfireId) => {
             engineRef.current?.fastTravelToCampfire(campfireId);
           }}
@@ -191,6 +200,7 @@ export default function VesperaApp() {
           onSetFilter={(f) => engineRef.current?.setPhotoFilter(f)}
           onSetFov={(fov) => engineRef.current?.setPhotoFov(fov)}
           onSetRoll={(deg) => engineRef.current?.setPhotoRoll(deg)}
+          onSetAperture={(ap) => engineRef.current?.setPhotoAperture(ap)}
           onCaptureScreenshot={() => engineRef.current?.captureScreenshot()}
           onExit={() => engineRef.current?.resumeGame()}
         />

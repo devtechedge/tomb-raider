@@ -66,6 +66,15 @@ export function applyWorldMacroVariation(
         float mMid = vMacroNoise(vMacroWorldPos.xz * 0.34 - vMacroWorldPos.y * 0.14);
         float mVar = (mBig * 0.65 + mMid * 0.35 - 0.5) * 2.0;
         diffuseColor.rgb *= 1.0 + mVar * ${drift};
+        // Geological horizontal strata breakup on steep vertical cliff faces (eliminates stretched UVs)
+        float steepMask = 1.0 - smoothstep(0.22, 0.62, abs(vMacroWorldNormal.y));
+        float strata = vMacroNoise(vec2(vMacroWorldPos.y * 0.92 + mBig * 1.4, (vMacroWorldPos.x + vMacroWorldPos.z) * 0.08));
+        diffuseColor.rgb *= mix(1.0, 0.84 + strata * 0.34, steepMask * 0.55);
+        // Subtle wall-to-floor crevice ambient occlusion darkening
+        float floorRef = vMacroWorldPos.z < -48.0 && vMacroWorldPos.z > -106.0 ? -2.2 : 0.0;
+        float distFloor = abs(vMacroWorldPos.y - floorRef);
+        float creviceAo = mix(0.76, 1.0, smoothstep(0.0, 0.95, distFloor));
+        diffuseColor.rgb *= mix(1.0, creviceAo, steepMask * 0.65);
         // Subtle upward-facing warm sandstone dust accumulation
         float upMask = smoothstep(0.55, 0.96, vMacroWorldNormal.y) * smoothstep(-42.0, -8.0, vMacroWorldPos.z);
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.76, 0.61, 0.44), upMask * ${dust} * (0.45 + 0.55 * mBig));

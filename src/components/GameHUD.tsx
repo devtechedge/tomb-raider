@@ -22,6 +22,7 @@ interface GameHUDProps {
   onPhotoMode: () => void;
   onOpenMap: () => void;
   onSelectWeapon: (id: WeaponId) => void;
+  onCycleArrowType?: () => void;
   onTouchMove: (dx: number, dz: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
   onTouchAction: (action: TouchActionId) => void;
@@ -38,6 +39,7 @@ export default function GameHUD({
   onPhotoMode,
   onOpenMap,
   onSelectWeapon,
+  onCycleArrowType,
   onTouchMove,
   onTouchLook,
   onTouchAction,
@@ -59,6 +61,7 @@ export default function GameHUD({
   const compassCardRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const compassObjRef = useRef<HTMLSpanElement | null>(null);
   const compassCfRef = useRef<HTMLSpanElement | null>(null);
+  const compassWpRef = useRef<HTMLSpanElement | null>(null);
 
   useEffect(() => {
     registerProjection((frame: ProjectionFrame) => {
@@ -94,6 +97,18 @@ export default function GameHUD({
         } else {
           compassCfRef.current.style.left = `${50 + (delta / fovSpanDeg) * 100}%`;
           compassCfRef.current.style.opacity = '0.9';
+        }
+      }
+
+      if (compassWpRef.current) {
+        if (frame.waypointBearing !== null) {
+          const wpDeg = (frame.waypointBearing * 180) / Math.PI;
+          const delta = wrapDegDelta(wpDeg - headingDeg);
+          const clamped = Math.max(-fovSpanDeg * 0.48, Math.min(fovSpanDeg * 0.48, delta));
+          compassWpRef.current.style.left = `${50 + (clamped / fovSpanDeg) * 100}%`;
+          compassWpRef.current.style.opacity = Math.abs(delta) > fovSpanDeg * 0.5 ? '0.65' : '1';
+        } else {
+          compassWpRef.current.style.opacity = '0';
         }
       }
 
@@ -175,7 +190,12 @@ export default function GameHUD({
           )
       )}
 
-      <HudCompass cardRefs={compassCardRefs} objRef={compassObjRef} cfRef={compassCfRef} />
+      <HudCompass
+        cardRefs={compassCardRefs}
+        objRef={compassObjRef}
+        cfRef={compassCfRef}
+        waypointRef={compassWpRef}
+      />
 
       <HudTopBar
         hud={hud}
@@ -288,7 +308,7 @@ export default function GameHUD({
       <div className="fixed inset-x-0 bottom-0 h-40 pointer-events-none" style={{ background: 'linear-gradient(0deg, rgba(9,11,14,0.72) 0%, rgba(9,11,14,0.28) 55%, rgba(9,11,14,0) 100%)' }} />
 
       <HudVitalsCluster hud={hud} />
-      <HudWeaponCluster hud={hud} onSelectWeapon={onSelectWeapon} />
+      <HudWeaponCluster hud={hud} onSelectWeapon={onSelectWeapon} onCycleArrowType={onCycleArrowType} />
 
       <HudTouchControls
         interactReady={Boolean(hud.prompt && hud.prompt.visible)}

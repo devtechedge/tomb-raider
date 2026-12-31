@@ -12,10 +12,12 @@ import { ScannerSystem } from '../systems/ScannerSystem';
 import { TraversalSystem } from '../systems/TraversalSystem';
 import { VfxManager } from '../systems/VfxManager';
 import type {
+  ArrowType,
   GameMode,
   GameSettings,
   HudSnapshot,
   InteractionPrompt,
+  OutfitPatina,
   RunStats,
   SaveData,
   StealthState,
@@ -28,6 +30,7 @@ import { AtmosphereDirector } from './AtmosphereDirector';
 import { CameraRig } from './CameraRig';
 import { CheckpointManager } from './CheckpointManager';
 import { CinematicDirector } from './CinematicDirector';
+import { DebrisRigidBodySystem } from './DebrisRigidBodySystem';
 import { InputController } from './InputController';
 import { ParticlePool } from './ParticlePool';
 import { PhysicsWorld } from './Physics';
@@ -45,6 +48,7 @@ import {
 } from './ZoneMapProjection';
 import {
   canContinueFromCheckpoint,
+  computeCustomWaypointBearing,
   computeModalFrameDecision,
   isOpaqueModalMode,
   canAffordUpgrade,
@@ -75,6 +79,7 @@ export interface ProjectionFrame {
   cameraYaw: number;
   objectiveBearing: number | null;
   campfireBearing: number | null;
+  waypointBearing: number | null;
   prompt: { sx: number; sy: number; visible: boolean } | null;
   weakpoints: WeakpointScreenMarker[];
   weakpointCount: number;
@@ -126,6 +131,7 @@ export class GameEngine {
   private readonly atmosphere: AtmosphereDirector;
   private readonly postFx: PostFXPipeline;
   private readonly particles: ParticlePool;
+  private readonly debris: DebrisRigidBodySystem;
   private readonly vfx: VfxManager;
   private readonly hazards = new HazardSystem();
   private readonly input: InputController;
@@ -197,6 +203,10 @@ export class GameEngine {
   private photoYawOffset = 0;
   private photoFov = 54;
   private photoRoll = 0;
+  private photoAperture = 0;
+  private activeArrowType: ArrowType = 'standard';
+  private customWaypoint: { x: number; z: number } | null = null;
+  private wasInWaterPostFx = false;
   private prompt: InteractionPrompt | null = null;
   private currentInteractAction: (() => void) | null = null;
   private bossDorsalActive = false;
@@ -345,6 +355,7 @@ export class GameEngine {
     this.postFx.applyQuality(this.save.settings.graphicsQuality, this.atmosphere.sunLight);
 
     this.character = new CharacterRig(this.textures);
+    this.character.applyPatina(this.save.patina ?? 'classic');
     this.scene.add(this.character.root);
 
     this.traversal = new TraversalSystem(this.scene);
@@ -357,6 +368,7 @@ export class GameEngine {
       this.world.campfireOrigins,
       this.isSoftwareGl
     );
+    this.debris = new DebrisRigidBodySystem(this.scene);
     for (const light of this.world.braziers) {
       this.brazierOrigins.push({ x: light.position.x, y: light.position.y, z: light.position.z });
     }
@@ -471,6 +483,7 @@ export class GameEngine {
       cinematics: this.cinematics,
       cameraRig: this.cameraRig,
       particles: this.particles,
+      debris: this.debris,
       vfx: this.vfx,
       postFx: this.postFx,
       world: this.world,
@@ -579,6 +592,7 @@ export class GameEngine {
   private clearHazards(): void {
     this.vfx.clear();
     this.particles.reset();
+    this.debris.reset();
   }
 
   private resetRunState(): void {
@@ -603,6 +617,8 @@ export class GameEngine {
     this.zoneSplits = { zone1: null, zone2: null, zone3: null };
     this.runStats = null;
     this.photoYawOffset = 0;
+    this.customWaypoint = null;
+    this.wasInWaterPostFx = false;
     this.prompt = null;
     this.currentInteractAction = null;
     this.bossDorsalActive = false;
@@ -855,6 +871,44 @@ export class GameEngine {
     this.photoRoll = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(rollDeg, -25, 25));
   }
 
+  public setPhotoAperture(aperture: number): void {
+    this.photoAperture = THREE.MathUtils.clamp(aperture, 0, 1);
+  }
+
+  public cycleArrowType(): void {
+    const order: ArrowType[] = ['standard', 'fire', 'emp'];
+    const idx = order.indexOf(this.activeArrowType);
+    this.activeArrowType = order[(idx + 1) % order.length];
+    this.sound.playWeaponSwap();
+    const label = this.activeArrowType === 'fire' ? 'Fire Arrows' : this.activeArrowType === 'emp' ? 'EMP Shock Arrows' : 'Broadhead Arrows';
+    this.showToast(`${label} armed`, this.activeArrowType === 'fire' ? 'warning' : 'gold');
+    this.emitHud();
+  }
+
+  public setPatina(patina: OutfitPatina): void {
+    this.save = { ...this.save, patina };
+    this.character.applyPatina(patina);
+    persistSaveData(this.save);
+    this.savePulseId++;
+    this.onSaveUpdate(this.save);
+    this.sound.playUiChime();
+    this.emitHud();
+  }
+
+  public resupplyAtCampfire(): void {
+    this.combat.refillAll();
+    this.hp = this.maxHp;
+    this.ghostHp = this.maxHp;
+    this.sound.playChime(523.25);
+    this.showToast('Health, ammo & bandages restocked.', 'gold');
+    this.emitHud();
+  }
+
+  public setCustomWaypoint(wp: { x: number; z: number } | null): void {
+    this.customWaypoint = wp;
+    this.emitHud();
+  }
+
   public triggerScanner(): void {
     if (this.mode !== 'playing') return;
     if (
@@ -1016,6 +1070,8 @@ export class GameEngine {
         this.shortcutsCut++;
       },
       onHitPulse: (strength) => this.postFx.triggerHitPulse(strength),
+      activeArrowType: this.activeArrowType,
+      onArmorDebris: (x, y, z, colorHex, count) => this.debris.spawnCluster(x, y, z, count, colorHex, 6.2, 0.95),
     });
   }
 
@@ -1147,6 +1203,10 @@ export class GameEngine {
     }
 
     const underwater = this.traversal.inWater && this.traversal.waterDepth > 0.72;
+    if (this.wasInWaterPostFx && !underwater) {
+      this.postFx.triggerWetLens(0.85);
+    }
+    this.wasInWaterPostFx = underwater;
     this.atmosphere.update(dt, this.totalTime, {
       zone: this.zone,
       darkness: this.save.settings.ngPlus.darknessDescent,
@@ -1173,6 +1233,9 @@ export class GameEngine {
       underwater,
       photoMode: this.mode === 'photo',
       photoFilter: this.photoFilter,
+      aiming: this.input.isAiming(),
+      photoAperture: this.photoAperture,
+      sunShafts: this.zone === 'zone1' ? 0.85 : 0,
     });
   }
 
@@ -1247,10 +1310,15 @@ export class GameEngine {
       this.cachedCampfireBearing = nextBearing;
     }
 
+    const waypointBearing = this.customWaypoint
+      ? Math.atan2(this.customWaypoint.x - p.x, -(this.customWaypoint.z - p.z))
+      : null;
+
     this.onProjectionFrame({
       cameraYaw: this.cameraRig.yaw,
       objectiveBearing,
       campfireBearing: this.cachedCampfireBearing,
+      waypointBearing,
       prompt: promptProj,
       weakpoints: this.weakpointPool,
       weakpointCount,
@@ -1446,6 +1514,7 @@ export class GameEngine {
     this.particles.updateParticles(simDt);
     this.particles.updateShellCasings(realDt);
     this.particles.updateFootprints(realDt, this.traversal.inWater);
+    this.debris.update(simDt, this.physics);
     this.updateAtmosphere(realDt);
 
     const groundDist = this.physics.raycastWallDistance(
@@ -1502,6 +1571,7 @@ export class GameEngine {
         baseGroundY: this.traversal.position.y,
         exhausted: this.traversal.staminaExhausted,
         bowCharge: this.combat.bowCharge,
+        bowReserve: this.combat.weapons.bow.reserve,
         scannerCooldownPct: this.scanner.getCooldownPct(),
         slopePitch:
           leftFootHitY !== null && rightFootHitY !== null
@@ -1596,6 +1666,12 @@ export class GameEngine {
         shortcutsCut: this.shortcutsCut,
         grappleStrikeTarget,
         cinematicActive: this.cinematics.isActive(),
+        activeArrowType: this.activeArrowType,
+        waypointBearingRad: computeCustomWaypointBearing(
+          this.traversal.position,
+          this.cameraRig.yaw,
+          this.customWaypoint
+        ),
       })
     );
   }
@@ -1694,6 +1770,7 @@ export class GameEngine {
     this.vfx.dispose();
 
     this.particles.dispose();
+    this.debris.dispose();
     this.traversal.dispose();
     this.scanner.dispose();
     this.enemies.dispose();

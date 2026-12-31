@@ -29,6 +29,8 @@ export type TraversalState =
   | 'dead';
 
 export type WeaponId = 'pistols' | 'bow' | 'scattergun';
+export type ArrowType = 'standard' | 'fire' | 'emp';
+export type OutfitPatina = 'classic' | 'slate' | 'obsidian';
 
 export type SurfaceType = 'sandstone' | 'basalt' | 'water' | 'bronze' | 'wood';
 
@@ -142,6 +144,7 @@ export interface SaveData {
   hasCompletedOnce: boolean;
   highestZone: ZoneId;
   checkpoint?: CheckpointState | null;
+  patina?: OutfitPatina;
   settings: GameSettings;
 }
 
@@ -344,6 +347,7 @@ export interface EnemyHudState {
   phase: number;
   exposedVents: boolean;
   finisherReady?: boolean;
+  armorBreaks?: number;
 }
 
 export interface ScannerTarget {
@@ -463,4 +467,6 @@ export interface HudSnapshot {
   grappleStrikeTarget?: boolean;
   cinematicActive?: boolean;
   colorblindMode?: ColorblindMode;
+  activeArrowType?: ArrowType;
+  waypointBearingRad?: number | null;
 }

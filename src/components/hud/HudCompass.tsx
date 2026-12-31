@@ -23,9 +23,10 @@ interface HudCompassProps {
   cardRefs: MutableRefObject<(HTMLSpanElement | null)[]>;
   objRef: MutableRefObject<HTMLSpanElement | null>;
   cfRef: MutableRefObject<HTMLSpanElement | null>;
+  waypointRef?: MutableRefObject<HTMLSpanElement | null>;
 }
 
-export function HudCompass({ cardRefs, objRef, cfRef }: HudCompassProps) {
+export function HudCompass({ cardRefs, objRef, cfRef, waypointRef }: HudCompassProps) {
   return (
     <div
       aria-hidden="true"
@@ -63,6 +64,11 @@ export function HudCompass({ cardRefs, objRef, cfRef }: HudCompassProps) {
       <span
         ref={cfRef}
         className="absolute bottom-1 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-[#52c7c2]"
+        style={{ left: '50%', opacity: 0 }}
+      />
+      <span
+        ref={waypointRef}
+        className="absolute bottom-0.5 -translate-x-1/2 w-2 h-2 rotate-45 bg-[#52c7c2] border border-[#f4ede0]"
         style={{ left: '50%', opacity: 0 }}
       />
     </div>

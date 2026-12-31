@@ -12,6 +12,7 @@ import {
   markExplored,
   projectWorldToMap,
   resetExplorationState,
+  unprojectMapToWorld,
 } from './ZoneMapProjection.ts';
 
 test('projectWorldToMap maps origin and north/south extremes predictably', () => {
@@ -63,3 +64,15 @@ test('getCellRectInMap returns positive dimensions inside SVG viewport bounds', 
   assert.ok(rect.x >= 0 && rect.x <= 240);
   assert.ok(rect.y >= 0 && rect.y <= 450);
 });
+
+test('unprojectMapToWorld inverts projectWorldToMap and clamps to world bounds', () => {
+  const pt = projectWorldToMap(-6.5, -74.2);
+  const back = unprojectMapToWorld(pt.x, pt.y);
+  assert.ok(Math.abs(back.x + 6.5) < 1e-5);
+  assert.ok(Math.abs(back.z + 74.2) < 1e-5);
+
+  const clamped = unprojectMapToWorld(-999, 9999);
+  assert.equal(clamped.x, -28);
+  assert.equal(clamped.z, 18);
+});
+

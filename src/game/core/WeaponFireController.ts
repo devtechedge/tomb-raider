@@ -10,7 +10,7 @@ import type { SaveData, ZoneId } from '../types';
 import type { CameraRig } from './CameraRig';
 import type { ParticlePool } from './ParticlePool';
 import type { PhysicsWorld } from './Physics';
-import { getCombatMultipliers, raySphereIntersect } from './rules';
+import { ARROW_TYPE_DEFS, computeArrowTypeEffects, getCombatMultipliers, raySphereIntersect } from './rules';
 
 const _aimDir = new THREE.Vector3();
 const _shotOrigin = new THREE.Vector3();
@@ -36,6 +36,8 @@ export interface FireWeaponContext {
   triggerHaptic: (weak: number, strong: number, durationMs: number) => void;
   onShortcutCut: () => void;
   onHitPulse?: (strength: number) => void;
+  activeArrowType?: import('../types').ArrowType;
+  onArmorDebris?: (x: number, y: number, z: number, colorHex: number, count: number) => void;
 }
 
 /**
@@ -184,15 +186,32 @@ export function resolveWeaponFire(ctx: FireWeaponContext): boolean {
       const hitY = _shotOrigin.y + ny * bestDist;
       const hitZ = _shotOrigin.z + nz * bestDist;
 
+      const arrowType = shot.weapon === 'bow' ? ctx.activeArrowType ?? 'standard' : 'standard';
+      const elem = shot.weapon === 'bow'
+        ? computeArrowTypeEffects(arrowType, bestEnemy.kind, ctx.enemies.checkShieldBlock(bestEnemy, _shotOrigin))
+        : null;
+
       if (!isCrit && ctx.enemies.checkShieldBlock(bestEnemy, _shotOrigin)) {
-        if (shot.shieldStaggerMult > 1.1) {
-          bestEnemy.stagger += shot.stagger * shot.shieldStaggerMult * 0.45;
-          bestEnemy.flashTimer = 0.09;
+        if (elem?.breaksShield) {
+          bestEnemy.state = 'stagger';
+          bestEnemy.stateTimer = 2.6;
+          bestEnemy.stagger = 0;
+          bestEnemy.exposedVents = true;
+          ctx.particles.spawnBurst(hitX, hitY, hitZ, 14, 6.8, 0x45e8dc);
+          ctx.sound.playChime(784);
+          ctx.showToast('EMP Arrow shattered Breacher shield!', 'gold');
+          hitAny = true;
+          critAny = true;
+        } else {
+          if (shot.shieldStaggerMult > 1.1) {
+            bestEnemy.stagger += shot.stagger * shot.shieldStaggerMult * 0.45;
+            bestEnemy.flashTimer = 0.09;
+          }
+          shieldBlocked = true;
+          ctx.particles.spawnBurst(hitX, hitY, hitZ, 9, 6.2, 0xffd27a);
+          ctx.sound.playShieldClang(bestEnemy.position);
+          continue;
         }
-        shieldBlocked = true;
-        ctx.particles.spawnBurst(hitX, hitY, hitZ, 9, 6.2, 0xffd27a);
-        ctx.sound.playShieldClang(bestEnemy.position);
-        continue;
       }
 
       hitAny = true;
@@ -203,13 +222,25 @@ export function resolveWeaponFire(ctx: FireWeaponContext): boolean {
         ctx.save.upgrades,
         shot.perfectDraw
       );
+      if (elem) {
+        dmg = Math.round(dmg * elem.damageMult);
+        if (elem.burnSec > 0) {
+          bestEnemy.burnTimer = Math.max(bestEnemy.burnTimer ?? 0, elem.burnSec);
+          bestEnemy.burnDps = elem.burnDps;
+        }
+        if (elem.overloadsVent && bestEnemy.kind === 'sentinel') {
+          bestEnemy.exposedVents = true;
+          bestEnemy.stagger += 42;
+          ctx.showToast('EMP Overload · Sentinel vents exposed!', 'gold');
+        }
+      }
       if (bestEnemy.kind === 'sentinel') {
         dmg = Math.max(1, Math.round(dmg * ctx.puzzle.getBossShieldMultiplier()));
       }
       const killed = ctx.enemies.applyDamage(
         bestEnemy,
         dmg,
-        shot.stagger * (isCrit ? 1.5 : 1),
+        shot.stagger * (isCrit ? 1.5 : 1) * (elem?.staggerMult ?? 1),
         'combat',
         shot.weapon === 'bow'
       );
@@ -221,37 +252,51 @@ export function resolveWeaponFire(ctx: FireWeaponContext): boolean {
         );
         ctx.combat.addFocus('crit', ctx.save.upgrades.focusDuration, mult.focusGain);
       }
+      const burstColor =
+        arrowType === 'fire'
+          ? 0xff7a2e
+          : arrowType === 'emp'
+          ? 0x45e8dc
+          : isCrit
+          ? 0xffc64b
+          : bestEnemy.kind === 'sentinel'
+          ? 0xf4a042
+          : 0xd9b282;
       ctx.particles.spawnBurst(
         hitX,
         hitY,
         hitZ,
-        isCrit ? 10 : 5,
-        isCrit ? 5.5 : 3.2,
-        isCrit ? 0xffc64b : bestEnemy.kind === 'sentinel' ? 0xf4a042 : 0xd9b282
+        isCrit ? 10 : arrowType !== 'standard' ? 9 : 5,
+        isCrit ? 5.5 : 3.6,
+        burstColor
       );
     } else if (wallHit.hit) {
+      const hx = _shotOrigin.x + nx * wallHit.dist;
+      const hy = _shotOrigin.y + ny * wallHit.dist;
+      const hz = _shotOrigin.z + nz * wallHit.dist;
       const color =
-        wallHit.surface === 'bronze'
+        shot.weapon === 'bow' && ctx.activeArrowType === 'fire'
+          ? 0xff7a2e
+          : shot.weapon === 'bow' && ctx.activeArrowType === 'emp'
+          ? 0x45e8dc
+          : wallHit.surface === 'bronze'
           ? 0xffd27a
           : wallHit.surface === 'water'
           ? 0x99e8ed
           : wallHit.surface === 'wood'
           ? 0x9c7248
           : 0xcab596;
-      ctx.particles.spawnBurst(
-        _shotOrigin.x + nx * wallHit.dist,
-        _shotOrigin.y + ny * wallHit.dist,
-        _shotOrigin.z + nz * wallHit.dist,
-        wallHit.surface === 'bronze' ? 7 : 4,
-        wallHit.surface === 'bronze' ? 4.8 : 3.4,
-        color
-      );
+      ctx.particles.spawnBurst(hx, hy, hz, wallHit.surface === 'bronze' ? 7 : 4, wallHit.surface === 'bronze' ? 4.8 : 3.4, color);
+      if (wallHit.surface !== 'water') {
+        if (shot.weapon === 'bow') {
+          const arrowDef = ARROW_TYPE_DEFS[ctx.activeArrowType ?? 'standard'];
+          ctx.particles.spawnEmbeddedArrow(hx, hy, hz, nx, ny, nz, arrowDef.hex);
+        } else if (p === 0) {
+          ctx.particles.spawnImpactDecal(hx, hy, hz, -nx, -ny, -nz, shot.weapon === 'scattergun' ? 1.55 : 0.9, 0x1b1612);
+        }
+      }
       if (p === 0) {
-        ctx.sound.playSurfaceImpact(wallHit.surface, {
-          x: _shotOrigin.x + nx * wallHit.dist,
-          y: _shotOrigin.y + ny * wallHit.dist,
-          z: _shotOrigin.z + nz * wallHit.dist,
-        });
+        ctx.sound.playSurfaceImpact(wallHit.surface, { x: hx, y: hy, z: hz });
       }
     }
   }

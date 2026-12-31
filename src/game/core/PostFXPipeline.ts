@@ -4,6 +4,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import type { GraphicsQuality, HudSnapshot } from '../types';
 
 const PostGradeShader = {
@@ -15,6 +16,9 @@ const PostGradeShader = {
     uHitPulse: { value: 0.0 },
     uReducedMotion: { value: 0.0 },
     uUnderwater: { value: 0.0 },
+    uWetLens: { value: 0.0 },
+    uDof: { value: 0.0 },
+    uSunShafts: { value: 0.0 },
     uTime: { value: 0.0 },
     uFilterMode: { value: 0 }, // 0=natural, 1=golden, 2=mono, 3=indigo
   },
@@ -33,6 +37,9 @@ const PostGradeShader = {
     uniform float uHitPulse;
     uniform float uReducedMotion;
     uniform float uUnderwater;
+    uniform float uWetLens;
+    uniform float uDof;
+    uniform float uSunShafts;
     uniform float uTime;
     uniform int uFilterMode;
     varying vec2 vUv;
@@ -42,22 +49,57 @@ const PostGradeShader = {
     }
 
     void main() {
-      vec2 centered = vUv - 0.5;
+      vec2 uv = vUv;
+      vec2 centered = uv - 0.5;
       float dist = length(centered);
+
+      // Wet-lens droplet & condensation streak distortion after leaving Zone 2 cistern
+      if (uWetLens > 0.01 && uReducedMotion < 0.5) {
+        float colId = floor(uv.x * 26.0);
+        float dropSpeed = 0.25 + fract(sin(colId * 91.7) * 43.1) * 0.45;
+        float dropY = fract(uv.y * 2.2 + uTime * dropSpeed + fract(sin(colId * 13.7) * 19.3));
+        float dropX = abs(fract(uv.x * 26.0) - 0.5);
+        float droplet = smoothstep(0.32, 0.06, dropX) * smoothstep(0.24, 0.02, abs(dropY - 0.5));
+        uv += vec2((fract(uv.x * 26.0) - 0.5) * -0.018, -0.022) * droplet * uWetLens;
+      }
+
       // Reduced motion disables chromatic aberration safely
       float caScale = 1.0 - uReducedMotion;
       float ca = (uLowHp * 0.0045 + uDamageFlash * 0.006 + uHitPulse * 0.0085) * dist * caScale;
       vec3 col;
-      col.r = texture2D(tDiffuse, vUv + centered * ca).r;
-      col.g = texture2D(tDiffuse, vUv).g;
-      col.b = texture2D(tDiffuse, vUv - centered * ca).b;
+      col.r = texture2D(tDiffuse, uv + centered * ca).r;
+      col.g = texture2D(tDiffuse, uv).g;
+      col.b = texture2D(tDiffuse, uv - centered * ca).b;
+
+      // Subtle radial bokeh Depth-of-Field for ADS Aim & Photo Mode Aperture
+      if (uDof > 0.01) {
+        float blurAmt = smoothstep(0.16, 0.62, dist) * uDof * 0.0085;
+        vec3 acc = col * 0.36;
+        acc += texture2D(tDiffuse, uv + vec2( blurAmt,  blurAmt * 0.6)).rgb * 0.16;
+        acc += texture2D(tDiffuse, uv + vec2(-blurAmt,  blurAmt * 0.6)).rgb * 0.16;
+        acc += texture2D(tDiffuse, uv + vec2( blurAmt, -blurAmt * 0.6)).rgb * 0.16;
+        acc += texture2D(tDiffuse, uv + vec2(-blurAmt, -blurAmt * 0.6)).rgb * 0.16;
+        col = acc;
+      }
+
+      // Subtle screen-space crepuscular sun glow in sunlit Zone 1 canyon
+      if (uSunShafts > 0.01) {
+        vec2 sunUv = vec2(0.54, 0.92);
+        vec2 toSun = uv - sunUv;
+        float sunDist = length(toSun);
+        float angle = atan(toSun.y, toSun.x);
+        float ray = 0.55 + 0.45 * sin(angle * 11.0 + uTime * 0.28);
+        float shaft = smoothstep(0.95, 0.04, sunDist) * ray * uSunShafts * 0.075;
+        col += vec3(1.0, 0.84, 0.56) * shaft;
+      }
 
       // Focus slow-mo desaturation & warm amber edge vignette
       float luma = dot(col, vec3(0.299, 0.587, 0.114));
       col = mix(col, vec3(luma * 1.04, luma * 0.99, luma * 0.90), uFocus * 0.48);
 
-      // Subtle teal tint when submerged in Zone 2 cistern
+      // Subtle teal tint when submerged in Zone 2 cistern & faint condensation haze
       col = mix(col, vec3(col.r * 0.62, col.g * 0.92, col.b * 1.05), uUnderwater * 0.52);
+      col = mix(col, vec3(0.68, 0.84, 0.86), uWetLens * smoothstep(0.3, 0.95, dist) * 0.14);
 
       // Photo mode color grades (in-shader — zero CSS filter!)
       if (uFilterMode == 1) {
@@ -68,7 +110,7 @@ const PostGradeShader = {
         col = vec3(col.r * 0.86, col.g * 0.95, col.b * 1.16);
       }
 
-      // Subtle warm-key / cool-shadow split-tone keeping sunlit sandstone bright and shadows rich
+      // Warm-key / cool-shadow split-tone
       float shadowMask = 1.0 - smoothstep(0.05, 0.42, luma);
       float highlightMask = smoothstep(0.55, 0.96, luma);
       col += vec3(-0.008, -0.002, 0.014) * shadowMask * (1.0 - uUnderwater);
@@ -144,6 +186,7 @@ export class PostFXPipeline {
   private composerTarget: THREE.WebGLRenderTarget | null = null;
   private renderPass: RenderPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private fxaaPass: ShaderPass | null = null;
   private gradePass: ShaderPass | null = null;
   private outputPass: OutputPass | null = null;
   private qualityMode: GraphicsQuality = 'auto';
@@ -182,9 +225,12 @@ export class PostFXPipeline {
       }
       this.renderPass = new RenderPass(scene, camera);
       this.gradePass = new ShaderPass(PostGradeShader);
+      this.fxaaPass = new ShaderPass(FXAAShader);
+      this.fxaaPass.material.uniforms.resolution.value.set(1 / this.lastWidth, 1 / this.lastHeight);
       this.outputPass = new OutputPass();
       this.composer.addPass(this.renderPass);
       this.composer.addPass(this.gradePass);
+      this.composer.addPass(this.fxaaPass);
       this.composer.addPass(this.outputPass);
     }
   }
@@ -198,11 +244,15 @@ export class PostFXPipeline {
         0.45,
         0.92
       );
-      this.composer.passes = [this.renderPass, this.bloomPass, this.gradePass, this.outputPass];
+      this.composer.passes = this.fxaaPass
+        ? [this.renderPass, this.bloomPass, this.gradePass, this.fxaaPass, this.outputPass]
+        : [this.renderPass, this.bloomPass, this.gradePass, this.outputPass];
     } else if (!bloomEnabled && this.bloomPass) {
       this.bloomPass.dispose();
       this.bloomPass = null;
-      this.composer.passes = [this.renderPass, this.gradePass, this.outputPass];
+      this.composer.passes = this.fxaaPass
+        ? [this.renderPass, this.gradePass, this.fxaaPass, this.outputPass]
+        : [this.renderPass, this.gradePass, this.outputPass];
     } else if (this.bloomPass) {
       this.bloomPass.strength = bloomStrength;
     }
@@ -274,6 +324,14 @@ export class PostFXPipeline {
     );
   }
 
+  public triggerWetLens(strength = 1.0): void {
+    if (!this.gradePass) return;
+    this.gradePass.uniforms.uWetLens.value = Math.max(
+      this.gradePass.uniforms.uWetLens.value,
+      Math.min(1.0, Math.max(0, strength))
+    );
+  }
+
   public resize(width: number, height: number): void {
     this.lastWidth = Math.max(1, width);
     this.lastHeight = Math.max(1, height);
@@ -282,6 +340,9 @@ export class PostFXPipeline {
     }
     if (this.bloomPass) {
       this.bloomPass.resolution.set(Math.max(1, this.lastWidth >> 1), Math.max(1, this.lastHeight >> 1));
+    }
+    if (this.fxaaPass) {
+      this.fxaaPass.material.uniforms.resolution.value.set(1 / this.lastWidth, 1 / this.lastHeight);
     }
   }
 
@@ -296,6 +357,9 @@ export class PostFXPipeline {
       underwater: boolean;
       photoMode: boolean;
       photoFilter: HudSnapshot['photoFilter'];
+      aiming?: boolean;
+      photoAperture?: number;
+      sunShafts?: number;
     }
   ): void {
     if (!this.gradePass) return;
@@ -305,6 +369,14 @@ export class PostFXPipeline {
     u.uLowHp.value = THREE.MathUtils.damp(u.uLowHp.value, lowHpTarget, 6.0, dt);
     u.uDamageFlash.value = params.damageFlash;
     u.uHitPulse.value = THREE.MathUtils.damp(u.uHitPulse.value, 0.0, 12.0, dt);
+    u.uWetLens.value = THREE.MathUtils.damp(u.uWetLens.value, params.underwater ? 0.55 : 0.0, 0.65, dt);
+    const dofTarget = params.photoMode
+      ? Math.max(0, Math.min(1, params.photoAperture ?? 0))
+      : params.aiming
+      ? 0.28
+      : 0.0;
+    u.uDof.value = THREE.MathUtils.damp(u.uDof.value, dofTarget, 8.0, dt);
+    u.uSunShafts.value = THREE.MathUtils.damp(u.uSunShafts.value, params.sunShafts ?? 0.0, 2.0, dt);
     u.uReducedMotion.value = params.reducedMotion ? 1.0 : 0.0;
     u.uUnderwater.value = THREE.MathUtils.damp(u.uUnderwater.value, params.underwater ? 1.0 : 0.0, 6.0, dt);
     u.uTime.value = params.totalTime;
@@ -334,6 +406,7 @@ export class PostFXPipeline {
     this.composer = null;
     this.composerTarget = null;
     this.bloomPass = null;
+    this.fxaaPass = null;
     this.gradePass = null;
   }
 }

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { PhysicsWorld } from '../core/Physics';
 import type { ProceduralTextureSet } from '../rendering/TextureFactory';
-import { computeStealthFillRate, getBossPhase, isBossFinisherReady } from '../core/rules';
+import { computeStealthFillRate, getBossPhase, getSentinelArmorBreakCount, isBossFinisherReady } from '../core/rules';
 import type {
   DestructiblePillarDef,
   EnemyHudState,
@@ -36,6 +36,7 @@ export class EnemyManager {
   public onPlayerHit?: (damage: number, sourcePos: THREE.Vector3) => void;
   public onBossTelegraph?: () => void;
   public onBossPhaseChange?: (phase: 1 | 2 | 3) => void;
+  public onBossArmorBreak?: (breaks: number, pos: THREE.Vector3) => void;
   public onSniperGlint?: (pos: THREE.Vector3) => void;
   public onScoutAlert?: (pos: THREE.Vector3) => void;
   public onEnemyDefeated?: (enemy: EnemyEntity, source?: 'combat' | 'stealth' | 'trap') => void;
@@ -186,6 +187,7 @@ export class EnemyManager {
       phase: boss.phase,
       exposedVents: boss.exposedVents || boss.state === 'stagger',
       finisherReady: isBossFinisherReady(boss.hp, boss.maxHp, boss.state === 'stagger'),
+      armorBreaks: boss.armorBreaks ?? 0,
     };
   }
 
@@ -266,13 +268,16 @@ export class EnemyManager {
     enemy.deathTimer = 0.65;
     enemy.suspicion = 0;
     this.onEnemyDefeated?.(enemy, source);
+    if (source !== 'stealth') {
+      this.notifySound(enemy.position.x, enemy.position.z, 13, enemy.zone);
+    }
     if (enemy.arrowRecoverable) {
-      this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 1);
+      this.onSpawnAmmoPickup?.(enemy.position, 'bow', 1);
       enemy.arrowRecoverable = false;
     }
-    if (enemy.kind === 'scout') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'pistols', 18);
-    else if (enemy.kind === 'sniper') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 3);
-    else if (enemy.kind === 'breacher') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'scattergun', 4);
+    if (enemy.kind === 'scout') this.onSpawnAmmoPickup?.(enemy.position, 'pistols', 18);
+    else if (enemy.kind === 'sniper') this.onSpawnAmmoPickup?.(enemy.position, 'bow', 3);
+    else if (enemy.kind === 'breacher') this.onSpawnAmmoPickup?.(enemy.position, 'scattergun', 4);
     return true;
   }
 
@@ -311,7 +316,7 @@ export class EnemyManager {
       boss.state === 'windup' ||
       boss.state === 'attack' ||
       boss.phase >= 2;
-    return { position: _dorsalWorldPos.clone(), grappleable, finisherReady };
+    return { position: _dorsalWorldPos, grappleable, finisherReady };
   }
 
   public checkShieldBlock(enemy: EnemyEntity, shotOrigin: THREE.Vector3): boolean {
@@ -349,6 +354,13 @@ export class EnemyManager {
     }
 
     if (enemy.kind === 'sentinel') {
+      const nextBreaks = getSentinelArmorBreakCount(enemy.hp, enemy.maxHp);
+      const prevBreaks = enemy.armorBreaks ?? 0;
+      if (nextBreaks > prevBreaks) {
+        enemy.armorBreaks = nextBreaks;
+        enemy.exposedVents = true;
+        this.onBossArmorBreak?.(nextBreaks, enemy.position);
+      }
       const nextPhase = getBossPhase(enemy.hp, enemy.maxHp);
       if (nextPhase > enemy.phase) {
         enemy.phase = nextPhase;
@@ -364,13 +376,14 @@ export class EnemyManager {
       enemy.state = 'dead';
       enemy.deathTimer = 0.65;
       this.onEnemyDefeated?.(enemy, source);
+      this.notifySound(enemy.position.x, enemy.position.z, 13, enemy.zone);
       if (enemy.arrowRecoverable) {
-        this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 1);
+        this.onSpawnAmmoPickup?.(enemy.position, 'bow', 1);
         enemy.arrowRecoverable = false;
       }
-      if (enemy.kind === 'scout') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'pistols', 18);
-      else if (enemy.kind === 'sniper') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'bow', 3);
-      else if (enemy.kind === 'breacher') this.onSpawnAmmoPickup?.(enemy.position.clone(), 'scattergun', 4);
+      if (enemy.kind === 'scout') this.onSpawnAmmoPickup?.(enemy.position, 'pistols', 18);
+      else if (enemy.kind === 'sniper') this.onSpawnAmmoPickup?.(enemy.position, 'bow', 3);
+      else if (enemy.kind === 'breacher') this.onSpawnAmmoPickup?.(enemy.position, 'scattergun', 4);
       return true;
     }
     if (enemy.state === 'patrol' || enemy.state === 'investigate') enemy.state = 'chase';
@@ -489,6 +502,32 @@ export class EnemyManager {
       if (e.rig.shieldCrackMat) {
         const frac = e.state === 'stagger' ? 0.95 : Math.min(0.85, e.stagger / 58);
         e.rig.shieldCrackMat.opacity = frac;
+      }
+
+      // Tick burn damage-over-time from Fire Arrows
+      if (e.burnTimer && e.burnTimer > 0) {
+        e.burnTimer = Math.max(0, e.burnTimer - dt);
+        const dps = e.burnDps ?? 0;
+        if (dps > 0) {
+          e.hp -= dps * dt;
+          if (Math.floor((e.burnTimer + dt) * 3) !== Math.floor(e.burnTimer * 3)) {
+            e.flashTimer = Math.max(e.flashTimer, 0.05);
+          }
+          if (e.kind === 'sentinel') {
+            const nextBreaks = getSentinelArmorBreakCount(e.hp, e.maxHp);
+            const prevBreaks = e.armorBreaks ?? 0;
+            if (nextBreaks > prevBreaks) {
+              e.armorBreaks = nextBreaks;
+              e.exposedVents = true;
+              this.onBossArmorBreak?.(nextBreaks, e.position);
+            }
+          }
+          if (e.hp <= 0) {
+            this.applyDamage(e, 1, 0, 'combat');
+            continue;
+          }
+        }
+        if (e.burnTimer <= 0) e.burnDps = 0;
       }
 
       if (e.zone !== currentZone) {

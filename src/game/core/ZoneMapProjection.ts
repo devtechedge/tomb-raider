@@ -57,6 +57,16 @@ export function projectWorldToMap(x: number, z: number): { x: number; y: number 
   };
 }
 
+/** Inverse projection from 240x450 SVG map space back to clamped world XZ coordinates. */
+export function unprojectMapToWorld(svgX: number, svgY: number): { x: number; z: number } {
+  const x = (svgX - 120) / 4.2;
+  const z = (svgY - 420) / 2.15 + 10;
+  return {
+    x: Math.max(MAP_WORLD_MIN_X, Math.min(MAP_WORLD_MAX_X, x)),
+    z: Math.max(MAP_WORLD_MIN_Z, Math.min(MAP_WORLD_MAX_Z, z)),
+  };
+}
+
 /** Converts player world yaw (radians, 0 = -Z north) into clockwise SVG heading degrees [0, 360). */
 export function computeHeadingDeg(yaw: number): number {
   const raw = (-yaw * 180) / Math.PI;

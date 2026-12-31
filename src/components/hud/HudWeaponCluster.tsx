@@ -1,16 +1,18 @@
 'use client';
 
-import { WEAPON_DEFS } from '../../game/core/rules';
+import { ARROW_TYPE_DEFS, WEAPON_DEFS } from '../../game/core/rules';
 import type { HudSnapshot, WeaponId } from '../../game/types';
 
 interface HudWeaponClusterProps {
   hud: HudSnapshot;
   onSelectWeapon: (id: WeaponId) => void;
+  onCycleArrowType?: () => void;
 }
 
-export function HudWeaponCluster({ hud, onSelectWeapon }: HudWeaponClusterProps) {
+export function HudWeaponCluster({ hud, onSelectWeapon, onCycleArrowType }: HudWeaponClusterProps) {
   const activeWeaponDef = WEAPON_DEFS[hud.activeWeapon];
   const activeWeaponState = hud.weapons[hud.activeWeapon];
+  const activeArrowDef = ARROW_TYPE_DEFS[hud.activeArrowType ?? 'standard'];
 
   return (
     <div
@@ -35,6 +37,20 @@ export function HudWeaponCluster({ hud, onSelectWeapon }: HudWeaponClusterProps)
         </div>
       )}
       <div className="flex items-center gap-1.5 pointer-events-auto">
+        {hud.activeWeapon === 'bow' && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onCycleArrowType?.();
+            }}
+            className="px-2 py-1 text-[10px] font-mono font-semibold tracking-wider uppercase cursor-pointer border bg-[#0b0e11]/85"
+            style={{ borderColor: activeArrowDef.color, color: activeArrowDef.color }}
+            title="Cycle Arrow Type"
+          >
+            {activeArrowDef.shortLabel}
+          </button>
+        )}
         {(['pistols', 'bow', 'scattergun'] as WeaponId[]).map((wid, idx) => {
           const active = hud.activeWeapon === wid;
           return (

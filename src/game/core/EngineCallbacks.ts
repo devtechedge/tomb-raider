@@ -10,6 +10,7 @@ import type { GameMode, SaveData, ZoneId } from '../types';
 import type { CameraRig } from './CameraRig';
 import type { CheckpointManager } from './CheckpointManager';
 import type { CinematicDirector } from './CinematicDirector';
+import type { DebrisRigidBodySystem } from './DebrisRigidBodySystem';
 import type { ParticlePool } from './ParticlePool';
 import type { PhysicsWorld } from './Physics';
 import type { PostFXPipeline } from './PostFXPipeline';
@@ -52,6 +53,7 @@ export interface EngineCallbackBridge {
   cinematics: CinematicDirector;
   cameraRig: CameraRig;
   particles: ParticlePool;
+  debris?: DebrisRigidBodySystem;
   vfx: VfxManager;
   postFx: PostFXPipeline;
   world: WorldRefs;
@@ -223,6 +225,14 @@ export function wireEngineCallbacks(b: EngineCallbackBridge): void {
       phase === 3 ? 'warning' : 'gold'
     );
   };
+  enemies.onBossArmorBreak = (breaks, pos) => {
+    cameraRig.addShake(0.42);
+    b.triggerHaptic(0.35, 0.75, 140);
+    sound.playMechanismStone();
+    particles.spawnBurst(pos.x, pos.y + 3.4, pos.z, 18, 7.2, 0xd9a050);
+    b.debris?.spawnCluster(pos.x, pos.y + 3.4, pos.z, 16, 0xc89548, 8.2, 1.15);
+    b.showToast(`Sentinel armor plate sheared (${breaks}/4)!`, 'gold');
+  };
   enemies.onSniperGlint = (pos) => sound.playSniperGlint(pos);
   enemies.onScoutAlert = (pos) => sound.playAlertChirp(pos);
   enemies.onEnemyDefeated = (enemy, source) => {
@@ -254,6 +264,7 @@ export function wireEngineCallbacks(b: EngineCallbackBridge): void {
     b.triggerHaptic(0.3, 0.65, 140);
     sound.playMechanismStone();
     particles.spawnBurst(pos.x, pos.y + 2.0, pos.z, 24, 7.5, 0xb89c78);
+    b.debris?.spawnCluster(pos.x, pos.y + 1.8, pos.z, 18, 0xb89c78, 7.2, 1.35);
     b.showToast('Pillar shattered — Sentinel exposed!', 'gold');
   };
   enemies.onShockwave = (pos, maxRadius, damage) => {

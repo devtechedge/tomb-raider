@@ -9,6 +9,7 @@ export function PhotoModeOverlay({
   onSetFilter,
   onSetFov,
   onSetRoll,
+  onSetAperture,
   onCaptureScreenshot,
   onExit,
 }: {
@@ -16,11 +17,13 @@ export function PhotoModeOverlay({
   onSetFilter: (f: HudSnapshot['photoFilter']) => void;
   onSetFov?: (fov: number) => void;
   onSetRoll?: (rollDeg: number) => void;
+  onSetAperture?: (aperture: number) => void;
   onCaptureScreenshot: () => void;
   onExit: () => void;
 }) {
   const [fov, setFov] = useState(54);
   const [roll, setRoll] = useState(0);
+  const [aperture, setAperture] = useState(0);
   const [showGrid, setShowGrid] = useState(false);
 
   return (
@@ -117,6 +120,23 @@ export function PhotoModeOverlay({
                 className="vespera-range w-24"
               />
               <span className="w-8 tabular-nums">{roll}°</span>
+            </label>
+            <label className="flex items-center gap-2 text-[10px] font-mono text-[#cbbda4]">
+              <span>DOF</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={aperture}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setAperture(v);
+                  onSetAperture?.(v / 100);
+                }}
+                className="vespera-range w-24"
+              />
+              <span className="w-9 tabular-nums">{aperture}%</span>
             </label>
           </div>
         </div>

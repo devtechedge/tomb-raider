@@ -5,6 +5,7 @@ import { batchGroupStaticMeshes } from '../../rendering/world/GeometryBatcher';
 import { addEnemyContactShadow, type EnemyEntity, type EnemyRigRefs } from './Archetypes';
 
 const _pillarPos = new THREE.Vector3();
+const _shockPos = new THREE.Vector3();
 
 export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
   group: THREE.Group;
@@ -311,7 +312,8 @@ export function stepSentinelSpecialState(
     if (e.stateTimer <= 0) {
       // Phase 3 overdrive triggers sweeping larger shockwave + falling debris telegraph
       const shockRadius = e.phase === 3 ? 15.0 : 12.5;
-      callbacks.onShockwave?.(e.position.clone(), shockRadius, Math.round((e.phase === 3 ? 25 : 22) * enemyDmgMult));
+      _shockPos.copy(e.position);
+      callbacks.onShockwave?.(_shockPos, shockRadius, Math.round((e.phase === 3 ? 25 : 22) * enemyDmgMult));
       if (e.phase === 3) {
         callbacks.onCeilingDebris?.(currentZone, playerPos.x + (Math.random() - 0.5) * 4, playerPos.z + (Math.random() - 0.5) * 4);
         callbacks.onCeilingDebris?.(currentZone, playerPos.x + (Math.random() - 0.5) * 9, playerPos.z + (Math.random() - 0.5) * 9);

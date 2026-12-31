@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type { TraversalState, WeaponId } from '../types';
+import { OUTFIT_PATINAS } from '../core/rules';
+import type { OutfitPatina, TraversalState, WeaponId } from '../types';
 import type { ProceduralTextureSet } from './TextureFactory';
 import { CharacterAnimator, type CharacterUpdateOptions } from './character/CharacterAnimator';
 import { buildCharacterRig, type BuiltCharacterRig } from './character/CharacterMeshBuilder';
@@ -58,6 +59,14 @@ export class CharacterRig {
 
   public getWetness(): number {
     return this.animator.getWetness();
+  }
+
+  public applyPatina(patina: OutfitPatina): void {
+    const def = OUTFIT_PATINAS.find((p) => p.id === patina) ?? OUTFIT_PATINAS[0];
+    this.rig.tankMat.color.setHex(def.tankHex);
+    this.rig.vestMat.color.setHex(def.vestHex);
+    this.rig.trouserMat.color.setHex(def.trouserHex);
+    this.rig.scarfMat.color.setHex(def.scarfHex);
   }
 
   public setWeaponVisible(weapon: WeaponId): void {

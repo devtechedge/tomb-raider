@@ -62,6 +62,9 @@ export interface EnemyEntity {
   weakpointRadius: number;
   exposedVents: boolean;
   arrowRecoverable: boolean;
+  burnTimer?: number;
+  burnDps?: number;
+  armorBreaks?: number;
 }
 
 export function addEnemyContactShadow(

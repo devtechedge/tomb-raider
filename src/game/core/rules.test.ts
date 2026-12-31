@@ -1,16 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PhysicsWorld } from './Physics';
+import { stepDebrisBody } from './DebrisRigidBodySystem';
 import {
+  ARROW_TYPE_DEFS,
   calculateFocusGain,
   calculateMasteryMedal,
   canAffordUpgrade,
+  computeAcousticZoneWeights,
+  computeArrowTypeEffects,
+  computeCustomWaypointBearing,
   computeDamage,
   computeFootIkAdjustment,
   computeStealthFillRate,
   createDefaultSaveData,
   createSeededRng,
   DEFAULT_KEYBINDS,
+  ENEMY_DOSSIER,
   formatKeyCode,
   formatSplitDelta,
   formatTime,
@@ -21,6 +27,7 @@ import {
   getReticlePalette,
   getScannerEchoDuration,
   getScannerRange,
+  getSentinelArmorBreakCount,
   getZoneEnvConfig,
   getZoneFromZ,
   isBossFinisherReady,
@@ -29,6 +36,7 @@ import {
   isSteamVentActive,
   isValidTextureSize,
   normalizeGraphicsQuality,
+  OUTFIT_PATINAS,
   raySphereIntersect,
   reflectDirection,
   resolveCylinderAABB,
@@ -380,7 +388,8 @@ test('v2 to v3 save migration populates split audio sliders and personal-best sp
     },
   };
   const v3 = sanitizeSaveData(legacyV2);
-  assert.equal(v3.version, 3);
+  assert.equal(v3.version, 4);
+  assert.equal(v3.patina, 'classic');
   assert.deepEqual(v3.discoveredRelics, ['relic_sun_tablet', 'relic_cistern_urn']);
   assert.equal(v3.settings.masterVolume, 0.6);
   assert.equal(v3.settings.musicVolume, 0.75);
@@ -422,6 +431,84 @@ test('createDefaultSaveData includes complete default keybinds', () => {
   const save = createDefaultSaveData();
   assert.deepEqual(save.settings.keybinds, DEFAULT_KEYBINDS);
   assert.equal(save.settings.colorblindMode, 'default');
+  assert.equal(save.patina, 'classic');
 });
 
+test('stepDebrisBody bounces on floor and enters sleeping state cleanly', () => {
+  const body = { x: 0, y: 0.25, z: 0, vx: 0.1, vy: -4.0, vz: 0, scale: 1.0, bounces: 0, sleeping: false };
+  const bounced = stepDebrisBody(body, 0, 0.05, 0.42);
+  assert.equal(bounced, true);
+  assert.equal(body.bounces, 1);
+  assert.ok(body.vy > 0);
+  assert.ok(body.y >= 0.16);
 
+  for (let i = 0; i < 80; i++) stepDebrisBody(body, 0, 0.05, 0.42);
+  assert.equal(body.sleeping, true);
+});
+
+test('computeArrowTypeEffects differentiates standard, fire, and EMP arrows', () => {
+  const std = computeArrowTypeEffects('standard', 'scout', false);
+  assert.equal(std.damageMult, 1.0);
+  assert.equal(std.burnDps, 0);
+  assert.equal(std.breaksShield, false);
+
+  const fireWolf = computeArrowTypeEffects('fire', 'wolf', false);
+  assert.ok(fireWolf.damageMult > 1.3);
+  assert.ok(fireWolf.burnDps > 0 && fireWolf.burnSec > 0);
+
+  const empShield = computeArrowTypeEffects('emp', 'breacher', true);
+  assert.equal(empShield.breaksShield, true);
+  assert.ok(empShield.staggerMult > 2.0);
+
+  const empBoss = computeArrowTypeEffects('emp', 'sentinel', false);
+  assert.equal(empBoss.overloadsVent, true);
+});
+
+test('getSentinelArmorBreakCount advances cleanly across 20% HP thresholds', () => {
+  assert.equal(getSentinelArmorBreakCount(620, 620), 0);
+  assert.equal(getSentinelArmorBreakCount(480, 620), 1);
+  assert.equal(getSentinelArmorBreakCount(360, 620), 2);
+  assert.equal(getSentinelArmorBreakCount(240, 620), 3);
+  assert.equal(getSentinelArmorBreakCount(100, 620), 4);
+  assert.equal(getSentinelArmorBreakCount(0, 620), 4);
+});
+
+test('computeAcousticZoneWeights blends 4 convolution zones and sums to ~1', () => {
+  const z1Open = computeAcousticZoneWeights('zone1', 0);
+  assert.equal(z1Open.canyon, 1);
+  assert.equal(z1Open.vault, 0);
+
+  const z1Arch = computeAcousticZoneWeights('zone1', 0.9);
+  assert.ok(z1Arch.archway > 0.5 && z1Arch.canyon > 0.2);
+
+  const z2 = computeAcousticZoneWeights('zone2', 0.8);
+  assert.ok(z2.cistern > 0.85);
+
+  const z3 = computeAcousticZoneWeights('zone3', 0.95);
+  assert.ok(z3.vault > 0.95);
+
+  for (const w of [z1Open, z1Arch, z2, z3]) {
+    const sum = w.canyon + w.archway + w.cistern + w.vault;
+    assert.ok(Math.abs(sum - 1) < 1e-6);
+  }
+});
+
+test('computeCustomWaypointBearing handles null, arrival, and cardinal directions', () => {
+  assert.equal(computeCustomWaypointBearing({ x: 0, y: 0, z: 0 }, 0, null), null);
+  assert.equal(computeCustomWaypointBearing({ x: 0, y: 0, z: 0 }, 0, { x: 0.4, z: 0.4 }), null);
+  assert.ok(Math.abs(computeCustomWaypointBearing({ x: 0, y: 0, z: 0 }, 0, { x: 0, z: -20 })! - 0) < 1e-6);
+  assert.ok(Math.abs(computeCustomWaypointBearing({ x: 0, y: 0, z: 0 }, 0, { x: 20, z: 0 })! + Math.PI / 2) < 1e-6);
+});
+
+test('v3 to v4 save migration sanitizes outfit patina and catalogs stay populated', () => {
+  const valid = sanitizeSaveData({ version: 3, patina: 'obsidian' });
+  assert.equal(valid.version, 4);
+  assert.equal(valid.patina, 'obsidian');
+
+  const invalid = sanitizeSaveData({ version: 3, patina: 'neon_pink' });
+  assert.equal(invalid.patina, 'classic');
+
+  assert.equal(OUTFIT_PATINAS.length, 3);
+  assert.equal(Object.keys(ARROW_TYPE_DEFS).length, 3);
+  assert.ok(ENEMY_DOSSIER.length >= 4);
+});

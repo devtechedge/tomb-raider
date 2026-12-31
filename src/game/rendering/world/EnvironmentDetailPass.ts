@@ -78,7 +78,7 @@ export function applyEnvironmentDetailPass(state: WorldBuildState): void {
   const foamGeo = new THREE.PlaneGeometry(40.2, 0.65);
   foamGeo.rotateX(-Math.PI / 2);
   for (const fz of [-54.2, -102.2]) {
-    const f = new THREE.Mesh(foamGeo.clone(), foamMat);
+    const f = new THREE.Mesh(foamGeo, foamMat);
     f.position.set(0, -1.04, fz);
     f.renderOrder = 2;
     f.userData.allowBatch = true;
@@ -87,14 +87,12 @@ export function applyEnvironmentDetailPass(state: WorldBuildState): void {
   const foamSideGeo = new THREE.PlaneGeometry(0.65, 48.0);
   foamSideGeo.rotateX(-Math.PI / 2);
   for (const fx of [-19.4, 19.4]) {
-    const f = new THREE.Mesh(foamSideGeo.clone(), foamMat);
+    const f = new THREE.Mesh(foamSideGeo, foamMat);
     f.position.set(fx, -1.04, -78.2);
     f.renderOrder = 2;
     f.userData.allowBatch = true;
     group.add(f);
   }
-  foamGeo.dispose();
-  foamSideGeo.dispose();
 
   // Zone 3 astrolabe sanctum floor ring seam
   const sanctumSeam = new THREE.Mesh(new THREE.RingGeometry(19.6, 21.8, 40), seamMat);

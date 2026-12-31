@@ -298,16 +298,20 @@ export function buildWorld(
     roughness: 0.2,
     metalness: 0.05,
   });
+  const chainGeo = new THREE.CylinderGeometry(0.025, 0.025, 1.4, 5);
+  const capGeo = new THREE.ConeGeometry(0.24, 0.18, 6);
+  const globeGeo = new THREE.CylinderGeometry(0.13, 0.12, 0.28, 6);
+  const baseGeo = new THREE.CylinderGeometry(0.16, 0.19, 0.08, 6);
   for (const lc of lanternCoords) {
     const lg = new THREE.Group();
     lg.position.set(lc.x, lc.y, lc.z);
-    const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 1.4, 5), mats.verdigrisMat);
+    const chain = new THREE.Mesh(chainGeo, mats.verdigrisMat);
     chain.position.y = -0.7;
-    const cap = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.18, 6), mats.verdigrisMat);
+    const cap = new THREE.Mesh(capGeo, mats.verdigrisMat);
     cap.position.y = -1.42;
-    const globe = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.12, 0.28, 6), lanternGlassMat);
+    const globe = new THREE.Mesh(globeGeo, lanternGlassMat);
     globe.position.y = -1.62;
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.19, 0.08, 6), mats.brassMat);
+    const base = new THREE.Mesh(baseGeo, mats.brassMat);
     base.position.y = -1.8;
     lg.add(chain, cap, globe, base);
     group.add(lg);
