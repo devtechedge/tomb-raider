@@ -2,9 +2,11 @@ import type {
   AABB,
   CheckpointState,
   ChronicleRelicDef,
+  ColorblindMode,
   CombatDifficulty,
   GameSettings,
   GraphicsQuality,
+  KeybindAction,
   MasteryMedal,
   OrreryShardDef,
   PuzzleDifficulty,
@@ -116,6 +118,84 @@ export function normalizeGraphicsQuality(raw: unknown): GraphicsQuality {
   if (raw === 'balanced') return 'medium';
   if (raw === 'performance') return 'low';
   return 'auto';
+}
+
+export const DEFAULT_KEYBINDS: Record<KeybindAction, string> = {
+  interact: 'KeyE',
+  scanner: 'KeyV',
+  focus: 'KeyF',
+  reload: 'KeyR',
+  bandage: 'KeyH',
+  distraction: 'KeyG',
+  shoulderSwap: 'KeyQ',
+};
+
+export const KEYBIND_LABELS: { action: KeybindAction; label: string }[] = [
+  { action: 'interact', label: 'Interact / Grapple' },
+  { action: 'scanner', label: 'Ocular Pulse' },
+  { action: 'focus', label: 'Focus Slow-Mo' },
+  { action: 'reload', label: 'Reload' },
+  { action: 'bandage', label: 'Bandage' },
+  { action: 'distraction', label: 'Throw Pebble' },
+  { action: 'shoulderSwap', label: 'Swap Shoulder' },
+];
+
+export function formatKeyCode(code: string): string {
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  return code;
+}
+
+export interface ReticlePalette {
+  bowBase: string;
+  bowCharging: string;
+  bowSweet: string;
+  lockPrimary: string;
+  lockAccent: string;
+  danger: string;
+  bossPip: string;
+  sniperPip: string;
+  enemyPip: string;
+}
+
+export function getReticlePalette(mode: ColorblindMode = 'default'): ReticlePalette {
+  if (mode === 'deuteranopia' || mode === 'protanopia') {
+    return {
+      bowBase: '#f4d38c',
+      bowCharging: '#ffb000',
+      bowSweet: '#64b5ff',
+      lockPrimary: '#64b5ff',
+      lockAccent: '#ffb000',
+      danger: '#dc267f',
+      bossPip: '#ffb000',
+      sniperPip: '#64b5ff',
+      enemyPip: '#fe6100',
+    };
+  }
+  if (mode === 'tritanopia') {
+    return {
+      bowBase: '#f4ede0',
+      bowCharging: '#ff8a80',
+      bowSweet: '#00e5ff',
+      lockPrimary: '#00e5ff',
+      lockAccent: '#ff5252',
+      danger: '#ff5252',
+      bossPip: '#ffab40',
+      sniperPip: '#00e5ff',
+      enemyPip: '#ff5252',
+    };
+  }
+  return {
+    bowBase: '#d6b272',
+    bowCharging: '#f4c65c',
+    bowSweet: '#52e0d4',
+    lockPrimary: '#52c7c2',
+    lockAccent: '#f4c052',
+    danger: '#e85842',
+    bossPip: '#f4a842',
+    sniperPip: '#52c7c2',
+    enemyPip: '#e85842',
+  };
 }
 
 export const UPGRADE_DEFS: UpgradeDefinition[] = [
@@ -275,6 +355,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   reducedMotion: false,
   audioCaptions: false,
   highContrastScanner: false,
+  colorblindMode: 'default',
+  keybinds: { ...DEFAULT_KEYBINDS },
   ngPlus: {
     oneLife: false,
     darknessDescent: false,
@@ -297,6 +379,7 @@ export function createDefaultSaveData(): SaveData {
     checkpoint: null,
     settings: {
       ...DEFAULT_SETTINGS,
+      keybinds: { ...DEFAULT_KEYBINDS },
       ngPlus: { ...DEFAULT_SETTINGS.ngPlus },
     },
   };
@@ -417,6 +500,23 @@ export function sanitizeSaveData(raw: unknown): SaveData {
     if (typeof s.reducedMotion === 'boolean') base.settings.reducedMotion = s.reducedMotion;
     if (typeof s.audioCaptions === 'boolean') base.settings.audioCaptions = s.audioCaptions;
     if (typeof s.highContrastScanner === 'boolean') base.settings.highContrastScanner = s.highContrastScanner;
+    if (
+      s.colorblindMode === 'default' ||
+      s.colorblindMode === 'deuteranopia' ||
+      s.colorblindMode === 'protanopia' ||
+      s.colorblindMode === 'tritanopia'
+    ) {
+      base.settings.colorblindMode = s.colorblindMode;
+    }
+    if (s.keybinds && typeof s.keybinds === 'object') {
+      const kb = s.keybinds as Partial<Record<KeybindAction, unknown>>;
+      for (const { action } of KEYBIND_LABELS) {
+        const val = kb[action];
+        if (typeof val === 'string' && /^(Key[A-Z]|Digit[0-9]|Tab|Space)$/.test(val)) {
+          base.settings.keybinds[action] = val;
+        }
+      }
+    }
     if (s.ngPlus && typeof s.ngPlus === 'object') {
       base.settings.ngPlus.oneLife = Boolean(s.ngPlus.oneLife) && base.hasCompletedOnce;
       base.settings.ngPlus.darknessDescent = Boolean(s.ngPlus.darknessDescent) && base.hasCompletedOnce;

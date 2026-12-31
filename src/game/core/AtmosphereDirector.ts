@@ -240,6 +240,14 @@ export class AtmosphereDirector {
     for (const gm of world.godRayMats) {
       gm.uniforms.uTime.value = totalTime;
     }
+    if (world.flameShaderMat) {
+      world.flameShaderMat.uniforms.uTime.value = totalTime;
+    }
+    if (world.foliageWindUniforms) {
+      for (let i = 0; i < world.foliageWindUniforms.length; i++) {
+        world.foliageWindUniforms[i].uTime.value = totalTime;
+      }
+    }
 
     // Update Fresnel water shader uniforms
     const wu = world.waterMat.uniforms;
@@ -407,6 +415,12 @@ export class AtmosphereDirector {
       updateGroup(world.godRays);
       updateGroup(world.dustSheets);
       updateGroup(world.heatShimmers);
+      if (world.zone2Batches) {
+        for (const z2 of world.zone2Batches) z2.visible = !hideZ2;
+      }
+      if (world.zone3Batches) {
+        for (const z3 of world.zone3Batches) z3.visible = !hideZ3;
+      }
     }
   }
 }

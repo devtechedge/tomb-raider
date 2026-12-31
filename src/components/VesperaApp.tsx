@@ -189,6 +189,8 @@ export default function VesperaApp() {
         <PhotoModeOverlay
           filter={hud.photoFilter}
           onSetFilter={(f) => engineRef.current?.setPhotoFilter(f)}
+          onSetFov={(fov) => engineRef.current?.setPhotoFov(fov)}
+          onSetRoll={(deg) => engineRef.current?.setPhotoRoll(deg)}
           onCaptureScreenshot={() => engineRef.current?.captureScreenshot()}
           onExit={() => engineRef.current?.resumeGame()}
         />

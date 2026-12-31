@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 
 const _contactShadowMatCache = new WeakMap<THREE.Texture, Map<number, THREE.MeshBasicMaterial>>();
+const _contactShadowCacheKeys = new Set<THREE.Texture>();
+const _allContactShadowMats = new Set<THREE.MeshBasicMaterial>();
 
 export function addContactShadow(
   parent: THREE.Object3D,
@@ -18,6 +20,7 @@ export function addContactShadow(
   if (!texMap) {
     texMap = new Map();
     _contactShadowMatCache.set(tex, texMap);
+    _contactShadowCacheKeys.add(tex);
   }
   let mat = texMap.get(bucket);
   if (!mat) {
@@ -29,6 +32,7 @@ export function addContactShadow(
       depthWrite: false,
     });
     texMap.set(bucket, mat);
+    _allContactShadowMats.add(mat);
   }
   const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y + 0.018, z);
@@ -185,6 +189,8 @@ const _flameMatCache = new WeakMap<
   object,
   { outer: THREE.SpriteMaterial; mid: THREE.SpriteMaterial; core: THREE.SpriteMaterial }
 >();
+const _allFlameMats = new Set<THREE.SpriteMaterial>();
+const _flameCacheKeys = new Set<object>();
 const _noTexKey = {};
 
 function getFlameMaterials(sparkTex?: THREE.Texture) {
@@ -218,8 +224,23 @@ function getFlameMaterials(sparkTex?: THREE.Texture) {
       }),
     };
     _flameMatCache.set(key, cached);
+    _flameCacheKeys.add(key);
+    _allFlameMats.add(cached.outer);
+    _allFlameMats.add(cached.mid);
+    _allFlameMats.add(cached.core);
   }
   return cached;
+}
+
+export function disposeCachedSkyPropMaterials(): void {
+  for (const m of _allContactShadowMats) m.dispose();
+  _allContactShadowMats.clear();
+  for (const t of _contactShadowCacheKeys) _contactShadowMatCache.delete(t);
+  _contactShadowCacheKeys.clear();
+  for (const m of _allFlameMats) m.dispose();
+  _allFlameMats.clear();
+  for (const k of _flameCacheKeys) _flameMatCache.delete(k);
+  _flameCacheKeys.clear();
 }
 
 export function addFlamePlume(

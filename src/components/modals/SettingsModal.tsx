@@ -1,12 +1,15 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
+import { DEFAULT_KEYBINDS, formatKeyCode, KEYBIND_LABELS } from '../../game/core/rules';
 import type {
+  ColorblindMode,
   CombatDifficulty,
   GameSettings,
   GraphicsQuality,
   InputTriggerMode,
+  KeybindAction,
   PuzzleDifficulty,
   SaveData,
 } from '../../game/types';
@@ -24,7 +27,32 @@ export function SettingsModal({
   onClose: () => void;
 }) {
   const [confirmReset, setConfirmReset] = useState(false);
+  const [rebinding, setRebinding] = useState<KeybindAction | null>(null);
   const s = save.settings;
+
+  useEffect(() => {
+    if (!rebinding) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === 'Escape') {
+        setRebinding(null);
+        return;
+      }
+      if (/^(Key[A-Z]|Digit[0-9]|Tab|Space)$/.test(e.code)) {
+        onUpdate({
+          keybinds: {
+            ...DEFAULT_KEYBINDS,
+            ...(s.keybinds ?? {}),
+            [rebinding]: e.code,
+          },
+        });
+        setRebinding(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [rebinding, s.keybinds, onUpdate]);
   const segBtn = (active: boolean) =>
     `px-3 py-1.5 text-xs tracking-wider uppercase cursor-pointer transition-colors whitespace-nowrap ${
       active
@@ -297,6 +325,68 @@ export function SettingsModal({
                 />
                 <span>High-Contrast Scanner</span>
               </label>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+              <div>
+                <div className="text-xs font-medium text-[#dfd5c5]">Reticle &amp; Threat Palette</div>
+                <div className="text-[11px] text-[#9c907d]">Colorblind-safe cues for bow draw, lock-on, and threat pips.</div>
+              </div>
+              <div className="flex flex-wrap sm:flex-nowrap shrink-0 items-center gap-1">
+                {(
+                  [
+                    { id: 'default', label: 'Default' },
+                    { id: 'deuteranopia', label: 'Deutan' },
+                    { id: 'protanopia', label: 'Protan' },
+                    { id: 'tritanopia', label: 'Tritan' },
+                  ] as { id: ColorblindMode; label: string }[]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onUpdate({ colorblindMode: opt.id })}
+                    className={segBtn((s.colorblindMode ?? 'default') === opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-[#f4ede0]/10">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs text-[#d6b272] tracking-[0.16em] uppercase">Key Bindings</span>
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ keybinds: { ...DEFAULT_KEYBINDS } })}
+                  className="text-[10px] tracking-[0.14em] uppercase text-[#cbbda4] hover:text-[#f4ede0] cursor-pointer"
+                >
+                  Reset Defaults
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {KEYBIND_LABELS.map(({ action, label }) => {
+                  const active = rebinding === action;
+                  const code = s.keybinds?.[action] ?? DEFAULT_KEYBINDS[action];
+                  return (
+                    <button
+                      key={action}
+                      type="button"
+                      onClick={() => setRebinding(active ? null : action)}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] border cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-[#d6b272] text-[#0d1014] border-[#d6b272] font-semibold'
+                          : 'bg-[#1a1f25] text-[#dfd5c5] border-[#f4ede0]/15 hover:border-[#d6b272]/60'
+                      }`}
+                    >
+                      <span className="truncate">{label}</span>
+                      <span className="font-mono text-[10px] px-1 py-0.5 bg-black/25">
+                        {active ? '…' : formatKeyCode(code)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 

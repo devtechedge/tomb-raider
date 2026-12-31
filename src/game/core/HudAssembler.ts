@@ -91,6 +91,7 @@ export const INITIAL_HUD: HudSnapshot = {
   bowSweetSpot: false,
   grappleStrikeTarget: false,
   cinematicActive: false,
+  colorblindMode: 'default',
 };
 
 export interface HudBuildInput {
@@ -216,6 +217,7 @@ export function buildHudSnapshot(input: HudBuildInput): HudSnapshot {
     bowSweetSpot: input.combat.isBowPerfectDraw(),
     grappleStrikeTarget: input.grappleStrikeTarget,
     cinematicActive: input.cinematicActive,
+    colorblindMode: input.save.settings.colorblindMode,
   };
 }
 

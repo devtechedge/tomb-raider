@@ -35,6 +35,7 @@ export interface FireWeaponContext {
   showToast: (text: string, tone?: 'neutral' | 'gold' | 'warning') => void;
   triggerHaptic: (weak: number, strong: number, durationMs: number) => void;
   onShortcutCut: () => void;
+  onHitPulse?: (strength: number) => void;
 }
 
 /**
@@ -241,15 +242,32 @@ export function resolveWeaponFire(ctx: FireWeaponContext): boolean {
         _shotOrigin.x + nx * wallHit.dist,
         _shotOrigin.y + ny * wallHit.dist,
         _shotOrigin.z + nz * wallHit.dist,
-        4,
-        3.4,
+        wallHit.surface === 'bronze' ? 7 : 4,
+        wallHit.surface === 'bronze' ? 4.8 : 3.4,
         color
       );
+      if (p === 0) {
+        ctx.sound.playSurfaceImpact(wallHit.surface, {
+          x: _shotOrigin.x + nx * wallHit.dist,
+          y: _shotOrigin.y + ny * wallHit.dist,
+          z: _shotOrigin.z + nz * wallHit.dist,
+        });
+      }
     }
   }
 
   if (hitAny) {
     ctx.combat.triggerHitFeedback(critAny, killedAny);
+    const tunedHitstop =
+      shot.weapon === 'bow' && critAny
+        ? 0.045
+        : shot.weapon === 'scattergun'
+        ? 0.032
+        : 0.012;
+    ctx.combat.hitstopTimer = Math.max(ctx.combat.hitstopTimer, tunedHitstop);
+    if (critAny || killedAny || shot.weapon === 'scattergun') {
+      ctx.onHitPulse?.(killedAny ? 0.72 : critAny ? 0.58 : 0.34);
+    }
     ctx.sound.playImpact(critAny, hitAny && !critAny);
   } else if (shieldBlocked) {
     ctx.showToast('Shield blocked — flank or aim for weakpoint!', 'warning');

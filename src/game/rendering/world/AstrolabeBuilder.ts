@@ -65,6 +65,23 @@ export function buildAstrolabeZone(state: WorldBuildState): {
   dialDisc.receiveShadow = true;
   group.add(dialDisc);
 
+  // Subtle rotating amber astrolabe light reflection projected across vault floor
+  const floorReflectMat = new THREE.MeshBasicMaterial({
+    map: textures.astrolabeDial,
+    color: 0xffc670,
+    transparent: true,
+    opacity: 0.14,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const floorReflectGeo = new THREE.CircleGeometry(14.8, 40);
+  floorReflectGeo.rotateX(-Math.PI / 2);
+  const floorReflectDisc = new THREE.Mesh(floorReflectGeo, floorReflectMat);
+  floorReflectDisc.position.set(0, -1.945, -134);
+  floorReflectDisc.userData.isReflectOverlay = true;
+  group.add(floorReflectDisc);
+  state.underfloorGears.push(floorReflectDisc);
+
   // Four destructible cover pillars
   const pillarCoords = [
     [-9.5, -124],

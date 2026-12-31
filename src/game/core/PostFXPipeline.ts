@@ -12,6 +12,7 @@ const PostGradeShader = {
     uFocus: { value: 0.0 },
     uLowHp: { value: 0.0 },
     uDamageFlash: { value: 0.0 },
+    uHitPulse: { value: 0.0 },
     uReducedMotion: { value: 0.0 },
     uUnderwater: { value: 0.0 },
     uTime: { value: 0.0 },
@@ -29,6 +30,7 @@ const PostGradeShader = {
     uniform float uFocus;
     uniform float uLowHp;
     uniform float uDamageFlash;
+    uniform float uHitPulse;
     uniform float uReducedMotion;
     uniform float uUnderwater;
     uniform float uTime;
@@ -44,7 +46,7 @@ const PostGradeShader = {
       float dist = length(centered);
       // Reduced motion disables chromatic aberration safely
       float caScale = 1.0 - uReducedMotion;
-      float ca = (uLowHp * 0.0045 + uDamageFlash * 0.006) * dist * caScale;
+      float ca = (uLowHp * 0.0045 + uDamageFlash * 0.006 + uHitPulse * 0.0085) * dist * caScale;
       vec3 col;
       col.r = texture2D(tDiffuse, vUv + centered * ca).r;
       col.g = texture2D(tDiffuse, vUv).g;
@@ -252,9 +254,9 @@ export class PostFXPipeline {
     this.frameTimeSum = 0;
     this.frameCount = 0;
     let next = this.activePixelRatio;
-    if (avg > 24 && next > 0.75) {
+    if (avg > 22 && next > 0.75) {
       next = Math.max(0.75, next - 0.15);
-    } else if (avg < 15 && next < this.basePixelRatio) {
+    } else if (avg < 13 && next < this.basePixelRatio) {
       next = Math.min(this.basePixelRatio, next + 0.1);
     }
     if (Math.abs(next - this.activePixelRatio) > 0.01) {
@@ -262,6 +264,14 @@ export class PostFXPipeline {
       this.renderer.setPixelRatio(next);
       this.composer?.setPixelRatio(next);
     }
+  }
+
+  public triggerHitPulse(strength = 1.0): void {
+    if (!this.gradePass) return;
+    this.gradePass.uniforms.uHitPulse.value = Math.max(
+      this.gradePass.uniforms.uHitPulse.value,
+      Math.min(1.2, Math.max(0, strength))
+    );
   }
 
   public resize(width: number, height: number): void {
@@ -294,6 +304,7 @@ export class PostFXPipeline {
     const lowHpTarget = params.hp < 35 ? 1 - params.hp / 35 : 0;
     u.uLowHp.value = THREE.MathUtils.damp(u.uLowHp.value, lowHpTarget, 6.0, dt);
     u.uDamageFlash.value = params.damageFlash;
+    u.uHitPulse.value = THREE.MathUtils.damp(u.uHitPulse.value, 0.0, 12.0, dt);
     u.uReducedMotion.value = params.reducedMotion ? 1.0 : 0.0;
     u.uUnderwater.value = THREE.MathUtils.damp(u.uUnderwater.value, params.underwater ? 1.0 : 0.0, 6.0, dt);
     u.uTime.value = params.totalTime;

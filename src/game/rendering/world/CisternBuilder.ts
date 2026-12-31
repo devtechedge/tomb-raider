@@ -244,17 +244,28 @@ export function buildCisternZone(state: WorldBuildState): {
 
         float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
         float depthFactor = clamp(edgeDist * 3.1, 0.0, 1.0);
-        float foam = (1.0 - smoothstep(0.0, 0.065, edgeDist)) * (0.45 + 0.3 * sin(vWorldPos.x * 3.0 + uTime * 2.0));
+        float shoreWave = 0.5 + 0.5 * sin(vWorldPos.x * 2.4 + vWorldPos.z * 1.9 + uTime * 2.2);
+        float foamBand = 1.0 - smoothstep(0.0, 0.072, edgeDist + sin(uTime * 1.6 + vWorldPos.x * 1.5) * 0.01);
+        float foam = foamBand * (0.42 + 0.38 * shoreWave);
 
         vec3 sunDir = normalize(vec3(0.2, 0.95, 0.1));
         vec3 halfVec = normalize(sunDir + viewDir);
-        float spec = pow(max(dot(n, halfVec), 0.0), 92.0) * 0.9;
+        float spec = pow(max(dot(n, halfVec), 0.0), 92.0) * 0.95;
+
+        // Warm reflected campfire/lantern shimmer across north-west basin edge
+        vec3 lanternDir = normalize(vec3(-7.0, 3.2, -55.0) - vWorldPos);
+        vec3 lanternHalf = normalize(lanternDir + viewDir);
+        float lanternSpec = pow(max(dot(n, lanternHalf), 0.0), 42.0) * 0.42 * exp(-distance(vWorldPos.xz, vec2(-7.0, -55.0)) * 0.04);
 
         vec3 baseCol = mix(uShallowColor, uDeepColor, depthFactor);
         // Subtle turquoise subsurface scatter beneath oculus shaft
-        baseCol += vec3(0.08, 0.32, 0.31) * exp(-oculusDist * 0.09) * (1.0 - depthFactor * 0.45);
-        vec3 col = mix(baseCol, uSkyColor, fresnel * 0.56) + uSunColor * (caustics + spec) + vec3(0.85, 0.95, 0.94) * foam * 0.5;
-        gl_FragColor = vec4(col, clamp(uOpacity + fresnel * 0.12 + foam * 0.14, 0.0, 0.95));
+        baseCol += vec3(0.09, 0.36, 0.34) * exp(-oculusDist * 0.085) * (1.0 - depthFactor * 0.42);
+        vec3 col =
+          mix(baseCol, uSkyColor, fresnel * 0.58) +
+          uSunColor * (caustics * 1.15 + spec) +
+          vec3(1.0, 0.64, 0.28) * lanternSpec +
+          vec3(0.86, 0.96, 0.95) * foam * 0.52;
+        gl_FragColor = vec4(col, clamp(uOpacity + fresnel * 0.12 + foam * 0.16, 0.0, 0.96));
       }
     `,
   });
@@ -270,6 +281,30 @@ export function buildCisternZone(state: WorldBuildState): {
     surfaceY: -2.35,
     minY: -4.2,
   });
+
+  // Low-lying subterranean cistern mist wisps drifting gently above the water
+  const mistMat = new THREE.MeshBasicMaterial({
+    map: textures.contactShadow,
+    color: 0x8ccad2,
+    transparent: true,
+    opacity: 0.16,
+    depthWrite: false,
+  });
+  const mistGeo = new THREE.PlaneGeometry(11.5, 8.5);
+  mistGeo.rotateX(-Math.PI / 2);
+  const mistSpots: [number, number, number][] = [
+    [-5.5, -72.0, 0.2],
+    [6.0, -76.5, 1.9],
+    [-4.0, -85.0, 3.4],
+    [4.5, -91.0, 5.1],
+  ];
+  for (const [mx, mz, mp] of mistSpots) {
+    const mist = new THREE.Mesh(mistGeo, mistMat);
+    mist.position.set(mx, -2.02, mz);
+    mist.userData = { baseX: mx, baseZ: mz, phase: mp };
+    group.add(mist);
+    state.dustSheets.push(mist);
+  }
 
   // Campfire #2
   const cf2Pos = { x: -11.5, y: -2.0, z: -56.5 };

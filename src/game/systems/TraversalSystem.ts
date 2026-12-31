@@ -50,6 +50,8 @@ export class TraversalSystem {
   public dodgeTimer = 0;
   public dodgeDuration = 0.36;
   public dodgeCooldown = 0;
+  public slideTimer = 0;
+  public slideCooldown = 0;
   public ledgeTimer = 0;
   public invulnTimer = 0;
   public hurtTimer = 0;
@@ -76,6 +78,8 @@ export class TraversalSystem {
   private readonly wristWorldFallback = new THREE.Vector3();
 
   private dodgeDir = new THREE.Vector3(0, 0, -1);
+  private slideDir = new THREE.Vector3(0, 0, -1);
+  private prevCrouchHeld = false;
   private stepAccum = 0;
   private wasGrounded = true;
   private wasInWater = false;
@@ -137,6 +141,9 @@ export class TraversalSystem {
     this.jumpBufferTimer = 0;
     this.dodgeTimer = 0;
     this.dodgeCooldown = 0;
+    this.slideTimer = 0;
+    this.slideCooldown = 0;
+    this.prevCrouchHeld = false;
     this.ledgeTimer = 0;
     this.invulnTimer = 0;
     this.hurtTimer = 0;
@@ -284,6 +291,7 @@ export class TraversalSystem {
     wristWorldPos?: THREE.Vector3
   ): void {
     this.dodgeCooldown = Math.max(0, this.dodgeCooldown - dt);
+    this.slideCooldown = Math.max(0, this.slideCooldown - dt);
     this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     this.hurtTimer = Math.max(0, this.hurtTimer - dt);
 
@@ -477,12 +485,42 @@ export class TraversalSystem {
       this.onDodge?.(isBackflip);
     }
 
+    const crouchJustPressed = input.crouch && !this.prevCrouchHeld;
+    this.prevCrouchHeld = input.crouch;
+    const hSpeedNow = Math.hypot(this.velocity.x, this.velocity.z);
+    if (
+      crouchJustPressed &&
+      input.sprint &&
+      this.grounded &&
+      !this.inWater &&
+      hSpeedNow > 5.8 &&
+      this.dodgeTimer <= 0 &&
+      this.slideTimer <= 0 &&
+      this.slideCooldown <= 0 &&
+      !this.staminaExhausted &&
+      this.stamina >= 12
+    ) {
+      this.stamina = Math.max(0, this.stamina - 12);
+      if (this.stamina <= 0) this.staminaExhausted = true;
+      this.slideTimer = 0.42;
+      this.slideCooldown = 0.72;
+      this.invulnTimer = Math.max(this.invulnTimer, 0.2);
+      this.slideDir.set(this.velocity.x / hSpeedNow, 0, this.velocity.z / hSpeedNow);
+      this.onDodge?.(false);
+    }
+
     if (this.dodgeTimer > 0) {
       this.dodgeTimer = Math.max(0, this.dodgeTimer - dt);
       this.backflipProgress = 1 - this.dodgeTimer / this.dodgeDuration;
       const dodgeSpeed = this.state === 'backflip' ? 8.2 : 10.6;
       this.velocity.x = this.dodgeDir.x * dodgeSpeed;
       this.velocity.z = this.dodgeDir.z * dodgeSpeed;
+    } else if (this.slideTimer > 0) {
+      this.slideTimer = Math.max(0, this.slideTimer - dt);
+      const slideT = this.slideTimer / 0.42;
+      const slideSpeed = 4.2 + slideT * 6.8;
+      this.velocity.x = this.slideDir.x * slideSpeed;
+      this.velocity.z = this.slideDir.z * slideSpeed;
     } else if (this.ledgeTimer > 0) {
       this.ledgeTimer -= dt;
       this.velocity.set(0, 0, 0);
@@ -664,6 +702,8 @@ export class TraversalSystem {
       this.state = 'swim';
     } else if (!this.grounded) {
       this.state = this.velocity.y > 0.5 ? 'jump' : 'fall';
+    } else if (this.slideTimer > 0) {
+      this.state = 'crouch';
     } else if (input.crouch) {
       this.state = 'crouch';
     } else if (hSpeed < 0.3) {

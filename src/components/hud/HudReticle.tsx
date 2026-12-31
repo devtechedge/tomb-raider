@@ -1,5 +1,6 @@
 'use client';
 
+import { getReticlePalette } from '../../game/core/rules';
 import type { HudSnapshot } from '../../game/types';
 
 interface HudReticleProps {
@@ -7,11 +8,12 @@ interface HudReticleProps {
 }
 
 export function HudReticle({ hud }: HudReticleProps) {
+  const pal = getReticlePalette(hud.colorblindMode);
   const bowPct = Math.max(0, Math.min(1, hud.bowDrawPct ?? 0));
   const showBowRing = hud.activeWeapon === 'bow' && bowPct > 0.03;
   const bowSweet = Boolean(hud.bowSweetSpot);
   const bowRadius = 26 - bowPct * 12;
-  const bowStroke = bowSweet ? '#52e0d4' : bowPct > 0.55 ? '#f4c65c' : '#d6b272';
+  const bowStroke = bowSweet ? pal.bowSweet : bowPct > 0.55 ? pal.bowCharging : pal.bowBase;
 
   return (
     <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
@@ -52,10 +54,10 @@ export function HudReticle({ hud }: HudReticleProps) {
             />
             {bowSweet && (
               <>
-                <line x1="32" y1="9" x2="32" y2="14" stroke="#52e0d4" strokeWidth="1.8" />
-                <line x1="32" y1="50" x2="32" y2="55" stroke="#52e0d4" strokeWidth="1.8" />
-                <line x1="9" y1="32" x2="14" y2="32" stroke="#52e0d4" strokeWidth="1.8" />
-                <line x1="50" y1="32" x2="55" y2="32" stroke="#52e0d4" strokeWidth="1.8" />
+                <line x1="32" y1="9" x2="32" y2="14" stroke={pal.bowSweet} strokeWidth="1.8" />
+                <line x1="32" y1="50" x2="32" y2="55" stroke={pal.bowSweet} strokeWidth="1.8" />
+                <line x1="9" y1="32" x2="14" y2="32" stroke={pal.bowSweet} strokeWidth="1.8" />
+                <line x1="50" y1="32" x2="55" y2="32" stroke={pal.bowSweet} strokeWidth="1.8" />
               </>
             )}
           </svg>
@@ -69,13 +71,13 @@ export function HudReticle({ hud }: HudReticleProps) {
               cy="24"
               r="19"
               fill="none"
-              stroke="#52c7c2"
+              stroke={pal.lockPrimary}
               strokeWidth="1.5"
               strokeDasharray="6 6"
             />
             <path
               d="M24 2 L24 8 M24 40 L24 46 M2 24 L8 24 M40 24 L46 24"
-              stroke="#f4c052"
+              stroke={pal.lockAccent}
               strokeWidth="2"
               strokeLinecap="round"
             />
@@ -111,7 +113,7 @@ export function HudReticle({ hud }: HudReticleProps) {
           <path
             d="M 38 14 A 52 52 0 0 1 82 14"
             fill="none"
-            stroke="#e85842"
+            stroke={pal.danger}
             strokeWidth="4.5"
             strokeLinecap="round"
           />
@@ -134,7 +136,7 @@ export function HudReticle({ hud }: HudReticleProps) {
                 className="block w-0 h-0 border-l-[4px] border-l-transparent border-r-[4px] border-r-transparent border-b-[7px]"
                 style={{
                   borderBottomColor:
-                    pip.kind === 'boss' ? '#f4a842' : pip.kind === 'sniper' ? '#52c7c2' : '#e85842',
+                    pip.kind === 'boss' ? pal.bossPip : pip.kind === 'sniper' ? pal.sniperPip : pal.enemyPip,
                 }}
               />
             </div>
@@ -149,7 +151,7 @@ export function HudReticle({ hud }: HudReticleProps) {
               className="h-full"
               style={{
                 width: `${Math.max(0, Math.min(100, hud.breathPct ?? 100))}%`,
-                backgroundColor: (hud.breathPct ?? 100) < 35 ? '#e85842' : '#52c7c2',
+                backgroundColor: (hud.breathPct ?? 100) < 35 ? pal.danger : pal.lockPrimary,
               }}
             />
           </div>

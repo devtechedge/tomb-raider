@@ -76,6 +76,10 @@ export interface WorldRefs {
   shortcuts: ShootableShortcutDef[];
   shortcutMeshes: Map<string, { platform: THREE.Mesh; rope: THREE.Mesh; knot: THREE.Mesh }>;
   scannableMeshes: { id: string; obj: THREE.Object3D; baseEmissive: number }[];
+  flameShaderMat?: THREE.ShaderMaterial | null;
+  foliageWindUniforms?: { uTime: { value: number } }[];
+  zone2Batches?: THREE.Object3D[];
+  zone3Batches?: THREE.Object3D[];
   dispose: () => void;
 }
 

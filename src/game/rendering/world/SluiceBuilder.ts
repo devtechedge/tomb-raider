@@ -210,6 +210,23 @@ export function buildSluiceZone(state: WorldBuildState): { gate1Mesh: THREE.Grou
   addBox(group, physics, 32, 4, 25, 0, -2, -34.5, sandstoneMat, 'sandstone', { castShadow: false, tileMeters: 4.5 });
   addBox(group, physics, 4.8, 0.14, 18, 0, 0.07, -34, travertineMat, 'sandstone', { collider: false, castShadow: false, tileMeters: 2.6 });
 
+  // Chipped step nosing bevels & bronze relief glyph plaques along Zone 1 sightline
+  for (let i = 0; i < 4; i++) {
+    const zPos = -2 - i * 4.5;
+    addBox(group, physics, 5.4, 0.06, 0.24, 0, 0.145, zPos, travertineMat, 'sandstone', { collider: false, castShadow: false, tileMeters: 1.8 });
+  }
+  const grimeMat = new THREE.MeshBasicMaterial({ color: 0x261d14, transparent: true, opacity: 0.26, depthWrite: false });
+  for (const side of [-1, 1]) {
+    const plaque = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.8, 1.35), inscriptionMat);
+    plaque.position.set(side * 15.88, 2.2, -12.0);
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.04, 1.58), verdigrisMat);
+    frame.position.set(side * 15.93, 2.2, -12.0);
+    const grime = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 5.8), grimeMat);
+    grime.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2;
+    grime.position.set(side * 15.94, 3.1, -27.8);
+    group.add(frame, plaque, grime);
+  }
+
   const tabletMesh = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(2.6, 3.2, 0.44), 2.6, 3.2, 0.44, 2.6), inscriptionMat);
   tabletMesh.position.set(-10, 1.6, -26);
   tabletMesh.rotation.y = 0.4;

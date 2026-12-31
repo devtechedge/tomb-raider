@@ -76,3 +76,44 @@ test('Persistence round-trips save data, checkpoints, and resets cleanly', () =>
     else delete (globalThis as { window?: Window }).window;
   }
 });
+
+test('Persistence migrates legacy saves missing colorblindMode and keybinds and rejects invalid codes', () => {
+  const prevWindow = (globalThis as { window?: Window }).window;
+  try {
+    const { store, win } = createMockWindow();
+    (globalThis as { window?: Window }).window = win;
+
+    // Legacy v3 save without new accessibility fields
+    store.set(
+      'vespera_sunken_astrolabe_save_v3',
+      JSON.stringify({
+        version: 3,
+        discoveredRelics: [],
+        collectedShards: [],
+        spentShards: 0,
+        settings: {
+          combatDifficulty: 'raider',
+          colorblindMode: 'not_a_mode',
+          keybinds: {
+            interact: 'KeyK',
+            scanner: 'INVALID_SCRIPT',
+          },
+        },
+      })
+    );
+    const loaded = loadSaveData();
+    assert.equal(loaded.settings.colorblindMode, 'default');
+    assert.equal(loaded.settings.keybinds.interact, 'KeyK');
+    assert.equal(loaded.settings.keybinds.scanner, 'KeyV');
+
+    // Valid colorblind mode round-trips
+    loaded.settings.colorblindMode = 'deuteranopia';
+    persistSaveData(loaded);
+    const reloaded = loadSaveData();
+    assert.equal(reloaded.settings.colorblindMode, 'deuteranopia');
+  } finally {
+    if (prevWindow !== undefined) (globalThis as { window?: Window }).window = prevWindow;
+    else delete (globalThis as { window?: Window }).window;
+  }
+});
+

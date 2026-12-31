@@ -33,7 +33,10 @@ import { ParticlePool } from './ParticlePool';
 import { PhysicsWorld } from './Physics';
 import { PostFXPipeline, resolveGraphicsTier } from './PostFXPipeline';
 import { buildHudSnapshot, buildZoneMapSnapshot } from './HudAssembler';
+import { wireEngineCallbacks } from './EngineCallbacks';
+import { updateCollectiblesAndInteractions } from './InteractionController';
 import { buildFinishRunResult, resetRunSystems } from './RunLifecycleController';
+import { runTrapsAndHazards } from './TrapHazardRunner';
 import { hasGrappleStrikeTarget, resolveWeaponFire } from './WeaponFireController';
 import {
   createExplorationState,
@@ -41,19 +44,16 @@ import {
   type ZoneMapSnapshot,
 } from './ZoneMapProjection';
 import {
-  BANDAGE_HEAL_AMOUNT,
   canContinueFromCheckpoint,
   computeModalFrameDecision,
   isOpaqueModalMode,
   canAffordUpgrade,
-  CHRONICLE_RELICS,
   createDefaultSaveData,
   FIXED_DT,
   getCombatMultipliers,
   getUpgradeCost,
   getZoneEnvConfig,
   getZoneFromZ,
-  ORRERY_SHARDS,
   WIND_DIR,
   ZONE_METADATA,
 } from './rules';
@@ -89,20 +89,12 @@ const _tetherFrom = new THREE.Vector3();
 const _tetherTo = new THREE.Vector3();
 const _tetherDir = new THREE.Vector3();
 const _tetherUp = new THREE.Vector3(0, 1, 0);
-const _hurtSrc = new THREE.Vector3();
 
 const TETHER_ORIGINS: [number, number, number][] = [
   [-12.5, 5.5, -134],
   [12.5, 5.5, -134],
   [0, 10.5, -144],
 ];
-
-const _cinGateCam = new THREE.Vector3(6.5, 5.2, -32);
-const _cinGateLook = new THREE.Vector3(0, 3.2, -43);
-const _cinDrainCam = new THREE.Vector3(14, 4.8, -56);
-const _cinDrainLook = new THREE.Vector3(0, -1.8, -76);
-const _cinAstroCam = new THREE.Vector3(18, 9.5, -118);
-const _cinAstroLook = new THREE.Vector3(0, 3.8, -140);
 
 /**
  * Thin simulation & rendering orchestrator delegating input, post-FX,
@@ -203,6 +195,8 @@ export class GameEngine {
   private runStats: RunStats | null = null;
   private photoFilter: HudSnapshot['photoFilter'] = 'natural';
   private photoYawOffset = 0;
+  private photoFov = 54;
+  private photoRoll = 0;
   private prompt: InteractionPrompt | null = null;
   private currentInteractAction: (() => void) | null = null;
   private bossDorsalActive = false;
@@ -440,239 +434,48 @@ export class GameEngine {
   }
 
   private wireSystemCallbacks(): void {
-    this.sound.onCaption = (text, tone) => {
-      if (!this.save.settings.audioCaptions) return;
-      this.audioCaption = { text, id: this.captionSeq++, tone };
-      this.captionTimer = 2.6;
-    };
-
-    this.traversal.onFootstep = (surface, intensity) => {
-      this.sound.playFootstep(surface, intensity);
-      const p = this.traversal.position;
-      if (surface === 'water') {
-        this.particles.spawnBurst(p.x, p.y + 0.15, p.z, 5, 3.2, 0xa6e8eb);
-      } else if (this.traversal.state === 'sprint') {
-        this.particles.spawnBurst(p.x, p.y + 0.08, p.z, 3, 2.2, surface === 'basalt' ? 0x6f675f : 0xcab084);
-        this.enemies.notifySound(p.x, p.z, 11.5, this.zone);
-      }
-      if (this.particles.hasWetBoots() && !this.traversal.inWater && this.traversal.grounded) {
-        this.particles.spawnWetFootprint(p.x, p.y + 0.025, p.z, this.traversal.yaw);
-      }
-    };
-    this.traversal.onLand = (impactSpeed, surface) => {
-      this.sound.playFootstep(surface, Math.min(1.5, impactSpeed / 6));
-      this.cameraRig.triggerLandingDip(Math.min(0.4, impactSpeed * 0.032));
-      this.particles.spawnBurst(
-        this.traversal.position.x,
-        this.traversal.position.y + 0.08,
-        this.traversal.position.z,
-        6,
-        3.8,
-        0xc8ae84
-      );
-      if (impactSpeed > 6.5) {
-        this.enemies.notifySound(this.traversal.position.x, this.traversal.position.z, 12.0, this.zone);
-      }
-    };
-    this.traversal.onJump = (fromWater) => {
-      if (fromWater) this.sound.playWaterSplash(0.75);
-      else this.sound.playJumpEffort();
-    };
-    this.traversal.onLedgeGrab = () => {
-      this.sound.playLedgeGrab();
-      this.showContextPrompt('Press Space to mantle ledge', 'Space');
-    };
-    this.traversal.onExhausted = () => {
-      this.sound.playExhaustionBreath();
-    };
-    this.traversal.onWaterSplash = (intensity) => {
-      this.sound.playWaterSplash(intensity);
-      const u = this.world.waterMat.uniforms;
-      u.uSplashPos.value.set(this.traversal.position.x, this.traversal.position.z);
-      u.uSplashTime.value = 0;
-    };
-    this.traversal.onSwimWake = (intensity) => {
-      const p = this.traversal.position;
-      this.particles.spawnBurst(p.x, p.y + 0.25, p.z, 3, 1.8 * intensity, 0x9de6ec);
-    };
-    this.traversal.onFatalFall = () => {
-      if (this.mode !== 'playing') return;
-      this.sound.playPlayerHurt();
-      if (this.checkpoints.canReload(this.save.settings.ngPlus.oneLife)) {
-        this.respawnAtCheckpoint();
-        return;
-      }
-      this.hp = 0;
-      this.finishRun('defeat');
-    };
-    this.traversal.onDodge = (isBackflip) => {
-      const mult = getCombatMultipliers(
-        this.save.settings.combatDifficulty,
-        this.save.settings.ngPlus.glassCannon
-      );
-      this.combat.addFocus('dodge', this.save.upgrades.focusDuration, mult.focusGain);
-      this.sound.playDodgeWhoosh(isBackflip);
-      if (isBackflip) this.showToast('Acrobatic Flip · +Focus', 'gold');
-    };
-    this.traversal.onGrappleStart = () => {
-      this.sound.playGrappleFire();
-      this.cameraRig.addShake(0.18);
-      if (this.bossDorsalActive) {
-        this.bossDorsalActive = false;
-        this.enemies.staggerBossFromGrapple();
-        const mult = getCombatMultipliers(
-          this.save.settings.combatDifficulty,
-          this.save.settings.ngPlus.glassCannon
-        );
-        this.combat.addFocus('grapple_kick', this.save.upgrades.focusDuration, mult.focusGain);
-        this.showToast('Sentinel destabilized — strike the exposed core!', 'gold');
-      }
-    };
-
-    this.combat.onReloadComplete = () => this.sound.playReloadClick();
-    this.combat.onEmptyClick = () => this.sound.playEmptyClick();
-    this.combat.onWeaponSwap = () => this.sound.playWeaponSwap();
-    this.combat.onBandageComplete = () => {
-      this.hp = Math.min(this.maxHp, this.hp + BANDAGE_HEAL_AMOUNT);
-      this.sound.playChime(587.33);
-      this.showToast(`Bandage applied · +${BANDAGE_HEAL_AMOUNT} HP`, 'gold');
-    };
-
-    this.puzzle.onMechanismTrigger = (text, tone) => {
-      this.showToast(text, tone);
-      if (tone === 'gold') this.saveCheckpoint();
-    };
-    this.puzzle.onPlayStone = () => {
-      this.sound.playMechanismStone();
-      this.cameraRig.addShake(0.28);
-    };
-    this.puzzle.onPlayChime = (pitch) => this.sound.playChime(pitch);
-    this.puzzle.onMirrorHum = () => this.sound.playMirrorHum();
-    this.puzzle.onMirrorApproach = (closeness) => this.sound.playMirrorApproachChime(closeness);
-    this.puzzle.onGate1Open = () => {
-      this.cinematics.playBeat({
-        id: 'zone1_gate',
-        camPos: _cinGateCam,
-        lookAt: _cinGateLook,
-        duration: 2.3,
-        label: 'Hydraulic Gate Opening',
-      });
-    };
-    this.puzzle.onWaterDrain = () => {
-      this.sound.playWaterDrainRumble();
-      this.cinematics.playBeat({
-        id: 'zone2_drain',
-        camPos: _cinDrainCam,
-        lookAt: _cinDrainLook,
-        duration: 2.5,
-        label: 'Aquifer Draining',
-      });
-    };
-    this.puzzle.onRingAlignmentPulse = (ringIdx) => {
-      this.enemies.pulseRingStun(this.zone);
-      this.cameraRig.addShake(0.35);
-      this.particles.spawnBurst(0, 2.5, -138, 22, 8.0, 0xffd27a);
-      this.sound.playRingLockBell(ringIdx);
-      if (this.puzzle.zone3RingsAligned.filter(Boolean).length >= 3) {
-        this.cinematics.playBeat({
-          id: 'zone3_awakening',
-          camPos: _cinAstroCam,
-          lookAt: _cinAstroLook,
-          duration: 2.8,
-          label: 'Astrolabe Awakened',
-        });
-      }
-    };
-
-    this.enemies.onPlayerHit = (dmg, srcPos) => {
-      if (this.mode !== 'playing' || this.hp <= 0) return;
-      this.combat.cancelBandage();
-      this.hp = Math.max(0, this.hp - dmg);
-      this.damageTaken += dmg;
-      this.damageFlash = 0.72;
-      const ddx = srcPos.x - this.traversal.position.x;
-      const ddz = srcPos.z - this.traversal.position.z;
-      let relAngle = Math.atan2(-ddx, -ddz) - this.cameraRig.yaw;
-      while (relAngle > Math.PI) relAngle -= Math.PI * 2;
-      while (relAngle < -Math.PI) relAngle += Math.PI * 2;
-      this.damageArc = { angleRad: relAngle, intensity: 1.0, id: this.damageArcSeq++ };
-      this.cameraRig.addShake(0.45);
-      this.triggerHaptic(0.45, 0.85, 160);
-      this.sound.playPlayerHurt();
-      const kbDx = this.traversal.position.x - srcPos.x;
-      const kbDz = this.traversal.position.z - srcPos.z;
-      const kbLen = Math.max(0.1, Math.hypot(kbDx, kbDz));
-      this.traversal.triggerHurt((kbDx / kbLen) * 3.8, (kbDz / kbLen) * 3.8);
-      if (this.hp <= 0) {
-        this.finishRun('defeat');
-      }
-    };
-    this.enemies.onBossTelegraph = () => {
-      const boss = this.enemies.enemies.find((e) => e.kind === 'sentinel');
-      this.sound.playBossTelegraph(boss?.position);
-    };
-    this.enemies.onBossPhaseChange = (phase) => {
-      this.cameraRig.addShake(phase === 3 ? 0.65 : 0.45);
-      this.sound.playRingLockBell(phase - 1);
-      this.showToast(
-        phase === 3
-          ? 'Sentinel Phase III — Overdrive!'
-          : 'Sentinel Phase II — Vent seals broken!',
-        phase === 3 ? 'warning' : 'gold'
-      );
-    };
-    this.enemies.onSniperGlint = (pos) => {
-      this.sound.playSniperGlint(pos);
-    };
-    this.enemies.onEnemyDefeated = (enemy, source) => {
-      this.enemiesDefeated++;
-      if (source === 'stealth') this.silentTakedowns++;
-      else if (source === 'trap') this.trapKills++;
-      const mult = getCombatMultipliers(
-        this.save.settings.combatDifficulty,
-        this.save.settings.ngPlus.glassCannon
-      );
-      this.combat.addFocus('kill', this.save.upgrades.focusDuration, mult.focusGain);
-      this.particles.spawnBurst(enemy.position.x, enemy.position.y + 1.2, enemy.position.z, 18, 6.2, 0xffaa44);
-      if (enemy.kind === 'sentinel') {
-        this.sound.playChime(523.25);
-        this.showToast('The Bronze Sentinel falls — claim the Crown of Vespera!', 'gold');
-      } else if (source === 'stealth') {
-        this.showToast('Silent Takedown · +Focus', 'gold');
-      } else if (source === 'trap') {
-        this.showToast('Thermal Trap Kill!', 'gold');
-      }
-    };
-    this.enemies.onPillarShatter = (pillarIndex, pos) => {
-      const pm = this.world.coverPillars[pillarIndex];
-      if (pm) pm.visible = false;
-      const dp = this.world.destructiblePillars[pillarIndex];
-      if (dp) {
-        dp.broken = true;
-        const col = this.physics.colliders[dp.colliderIndex];
-        if (col) {
-          col.minY = -999;
-          col.maxY = -998;
-          this.physics.markDirty();
-        }
-      }
-      this.pillarStaggers++;
-      this.cameraRig.addShake(0.55);
-      this.triggerHaptic(0.3, 0.65, 140);
-      this.sound.playMechanismStone();
-      this.particles.spawnBurst(pos.x, pos.y + 2.0, pos.z, 24, 7.5, 0xb89c78);
-      this.showToast('Pillar shattered — Sentinel exposed!', 'gold');
-    };
-    this.enemies.onShockwave = (pos, maxRadius, damage) => {
-      this.vfx.spawnShockwave(pos.x, pos.y, pos.z, maxRadius, damage);
-      this.cameraRig.addShake(0.32);
-    };
-    this.enemies.onCeilingDebris = (_zone, x, z) => {
-      this.vfx.spawnDebrisTelegraph(x, -1.92, z, 1.15);
-    };
-    this.enemies.onSpawnAmmoPickup = (pos, weapon, amount) => {
-      this.vfx.spawnAmmoPickup(pos.x, pos.y, pos.z, weapon, amount);
-    };
+    wireEngineCallbacks({
+      getMode: () => this.mode,
+      getZone: () => this.zone,
+      getHp: () => this.hp,
+      getMaxHp: () => this.maxHp,
+      getSave: () => this.save,
+      getBossDorsalActive: () => this.bossDorsalActive,
+      setBossDorsalActive: (v) => { this.bossDorsalActive = v; },
+      setHp: (hp) => { this.hp = hp; },
+      addDamageTaken: (dmg) => { this.damageTaken += dmg; },
+      setDamageFlash: (v) => { this.damageFlash = v; },
+      setDamageArc: (angleRad) => { this.damageArc = { angleRad, intensity: 1.0, id: this.damageArcSeq++ }; },
+      onEnemyDefeatedStat: (source) => {
+        this.enemiesDefeated++;
+        if (source === 'stealth') this.silentTakedowns++;
+        else if (source === 'trap') this.trapKills++;
+      },
+      onPillarStaggerStat: () => { this.pillarStaggers++; },
+      onCaption: (text, tone) => {
+        this.audioCaption = { text, id: this.captionSeq++, tone };
+        this.captionTimer = 2.6;
+      },
+      showToast: (text, tone) => this.showToast(text, tone),
+      showContextPrompt: (text, key) => this.showContextPrompt(text, key),
+      triggerHaptic: (w, s, ms) => this.triggerHaptic(w, s, ms),
+      saveCheckpoint: () => this.saveCheckpoint(),
+      respawnAtCheckpoint: () => this.respawnAtCheckpoint(),
+      finishDefeat: () => this.finishRun('defeat'),
+      sound: this.sound,
+      traversal: this.traversal,
+      combat: this.combat,
+      puzzle: this.puzzle,
+      enemies: this.enemies,
+      checkpoints: this.checkpoints,
+      cinematics: this.cinematics,
+      cameraRig: this.cameraRig,
+      particles: this.particles,
+      vfx: this.vfx,
+      postFx: this.postFx,
+      world: this.world,
+      physics: this.physics,
+    });
   }
 
   public applyGraphicsQuality(quality: GameSettings['graphicsQuality']): void {
@@ -705,6 +508,21 @@ export class GameEngine {
     this.damageFlash = 0.45;
     this.puzzle.applyCheckpoint(this.world, this.physics, cp);
     this.cameraRig.resetBehindPlayer(cp.yaw);
+    this.character.root.position.copy(this.traversal.position);
+    this.character.root.rotation.y = cp.yaw;
+    this.cameraRig.updateGameplay(this.camera, this.traversal.position, this.physics, 0.016, {
+      aiming: false,
+      sprinting: false,
+      focusActive: false,
+      grappling: false,
+      crouching: false,
+      photoMode: false,
+      photoYawOffset: 0,
+      baseFov: this.save.settings.baseFov,
+      reducedMotion: this.save.settings.reducedMotion,
+    });
+    this.updateAtmosphere(0.016);
+    this.postFx.render();
     this.showToast('Restored at last checkpoint — puzzle progress preserved', 'gold');
     this.emitHud();
   }
@@ -1029,6 +847,14 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public setPhotoFov(fov: number): void {
+    this.photoFov = THREE.MathUtils.clamp(fov, 28, 95);
+  }
+
+  public setPhotoRoll(rollDeg: number): void {
+    this.photoRoll = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(rollDeg, -25, 25));
+  }
+
   public triggerScanner(): void {
     if (this.mode !== 'playing') return;
     if (
@@ -1189,6 +1015,7 @@ export class GameEngine {
       onShortcutCut: () => {
         this.shortcutsCut++;
       },
+      onHitPulse: (strength) => this.postFx.triggerHitPulse(strength),
     });
   }
 
@@ -1224,280 +1051,49 @@ export class GameEngine {
   }
 
   private updateCollectiblesAndInteractions(dt: number, crouching: boolean): void {
-    const p = this.traversal.position;
-
-    for (const r of CHRONICLE_RELICS) {
-      const m = this.world.relicMeshes.get(r.id);
-      if (!m || !m.visible) continue;
-      m.rotation.y += dt * 1.4;
-      m.position.y = r.position.y + Math.sin(this.totalTime * 2.2 + r.position.x) * 0.14;
-      if (r.id === 'relic_cistern_urn' && !this.puzzle.zone2WaterLow) continue;
-      if (Math.hypot(p.x - r.position.x, p.z - r.position.z) < 1.9 && Math.abs(p.y - r.position.y) < 2.2) {
-        m.visible = false;
-        if (!this.save.discoveredRelics.includes(r.id)) {
-          this.save = { ...this.save, discoveredRelics: [...this.save.discoveredRelics, r.id] };
-          persistSaveData(this.save);
-          this.savePulseId++;
-          this.onSaveUpdate(this.save);
-        }
-        this.sound.playChime(659.25);
-        this.particles.spawnBurst(r.position.x, r.position.y, r.position.z, 12, 4.2, 0xf4cf78);
-        this.showToast(`Relic Found: ${r.name}`, 'gold');
-      }
-    }
-
-    for (const s of ORRERY_SHARDS) {
-      const m = this.world.shardMeshes.get(s.id);
-      if (!m || !m.visible) continue;
-      m.rotation.y += dt * 2.0;
-      m.position.y = s.position.y + Math.sin(this.totalTime * 2.8 + s.position.z) * 0.12;
-      if (Math.hypot(p.x - s.position.x, p.z - s.position.z) < 1.9 && Math.abs(p.y - s.position.y) < 2.2) {
-        m.visible = false;
-        if (!this.save.collectedShards.includes(s.id)) {
-          this.save = { ...this.save, collectedShards: [...this.save.collectedShards, s.id] };
-          persistSaveData(this.save);
-          this.savePulseId++;
-          this.onSaveUpdate(this.save);
-        }
-        this.sound.playChime(880);
-        this.particles.spawnBurst(s.position.x, s.position.y, s.position.z, 10, 4.0, 0x6ce0d6);
-        this.showToast('Orrery Shard collected — spend at Campfire', 'gold');
-      }
-    }
-
-    this.prompt = null;
-    this.hasPromptWorldPos = false;
-    this.currentInteractAction = null;
-    this.bossDorsalActive = false;
-
-    const projectToScreen = (x: number, y: number, z: number) => {
-      if (this.promptWorldPos) {
-        this.promptWorldPos.set(x, y, z);
-        this.hasPromptWorldPos = true;
-      }
-      _proj.set(x, y, z).project(this.camera);
-      if (_proj.z < -1 || _proj.z > 1) return { sx: 0.5, sy: 0.5, visible: false };
-      return { sx: (_proj.x + 1) * 0.5, sy: (1 - _proj.y) * 0.5, visible: true };
-    };
-
-    for (const cf of this.world.campfires) {
-      if (Math.hypot(p.x - cf.position.x, p.z - cf.position.z) < 7.5) {
-        if (this.checkpoints.markCampfireDiscovered(cf.id)) {
-          this.showToast(`Campfire discovered · Fast travel unlocked`, 'gold');
-        }
-      }
-      if (Math.hypot(p.x - cf.position.x, p.z - cf.position.z) < 3.4) {
-        const sc = projectToScreen(cf.position.x, cf.position.y + 1.8, cf.position.z);
-        this.prompt = {
-          key: 'E',
-          label: 'Rest at Campfire',
-          sublabel: 'Heal · Refill · Upgrades',
-          screenX: sc.sx,
-          screenY: sc.sy,
-          visible: sc.visible,
-        };
-        this.currentInteractAction = () => {
-          this.checkpoints.markCampfireDiscovered(cf.id);
-          this.hp = this.maxHp;
-          this.ghostHp = this.maxHp;
-          this.combat.refillAll();
-          this.saveCheckpoint();
-          this.sound.playChime(523.25);
-          this.showToast('Vitals restored, ammo refilled & checkpoint saved.', 'gold');
-          this.setMode('campfire');
-        };
-        return;
-      }
-    }
-
-    const bossAlive = this.enemies.enemies.some((e) => e.kind === 'sentinel' && e.state !== 'dead');
-    if (Math.hypot(p.x, p.z - -156) < 4.5 && !bossAlive) {
-      const sc = projectToScreen(0, 0.5, -156);
-      this.prompt = {
-        key: 'E',
-        label: 'Claim Crown of Vespera',
-        screenX: sc.sx,
-        screenY: sc.sy,
-        visible: sc.visible,
-      };
-      this.currentInteractAction = () => this.finishRun('victory');
-      return;
-    }
-
-    for (const m of this.world.mirrors) {
-      if (Math.hypot(p.x - m.position.x, p.z - m.position.z) < 3.8 && Math.abs(p.y - m.position.y) < 2.5) {
-        const sc = projectToScreen(m.position.x, m.position.y + 2.4, m.position.z);
-        this.prompt = {
-          key: 'E',
-          label: m.label,
-          sublabel: m.locked ? 'Locked' : 'Rotate',
-          screenX: sc.sx,
-          screenY: sc.sy,
-          visible: sc.visible,
-        };
-        this.currentInteractAction = () =>
-          this.puzzle.rotateMirror(this.world, m.id, this.save.settings.puzzleDifficulty, this.physics);
-        return;
-      }
-    }
-
-    for (const l of this.world.levers) {
-      if (l.activated && l.type !== 'sluice_wheel' && l.type !== 'puzzle_reset') continue;
-      if (Math.hypot(p.x - l.position.x, p.z - l.position.z) < 3.2 && Math.abs(p.y - l.position.y) < 2.5) {
-        const sc = projectToScreen(l.position.x, l.position.y + 1.5, l.position.z);
-        this.prompt = {
-          key: 'E',
-          label: l.label,
-          screenX: sc.sx,
-          screenY: sc.sy,
-          visible: sc.visible,
-        };
-        this.currentInteractAction = () =>
-          this.puzzle.activateLever(this.world, this.physics, l.id, this.save.settings.puzzleDifficulty);
-        return;
-      }
-    }
-
-    const td = this.enemies.findTakedownTarget(p, crouching, !this.traversal.grounded);
-    if (td) {
-      const sc = projectToScreen(
-        td.enemy.position.x,
-        td.enemy.position.y + td.enemy.height * 0.82,
-        td.enemy.position.z
-      );
-      this.prompt = {
-        key: 'E',
-        label: td.finisher
-          ? 'Grapple-Strike Finisher'
-          : td.aerial
-          ? 'Aerial Takedown'
-          : 'Silent Takedown',
-        sublabel: td.finisher ? '+Focus · +HP' : 'Stealth',
-        screenX: sc.sx,
-        screenY: sc.sy,
-        visible: sc.visible,
-      };
-      this.currentInteractAction = () => {
-        const src = td.finisher ? 'combat' : 'stealth';
-        if (this.enemies.executeTakedown(td.enemy, src)) {
-          this.cameraRig.addShake(td.finisher ? 0.38 : 0.24);
-          this.particles.spawnBurst(
-            td.enemy.position.x,
-            td.enemy.position.y + 1.1,
-            td.enemy.position.z,
-            td.finisher ? 18 : 12,
-            td.finisher ? 6.2 : 4.5,
-            0xffd27a
-          );
-          if (td.finisher) {
-            const mult = getCombatMultipliers(
-              this.save.settings.combatDifficulty,
-              this.save.settings.ngPlus.glassCannon
-            );
-            this.hp = this.combat.applyFinisherBonus(
-              this.save.upgrades.focusDuration,
-              mult.focusGain,
-              this.hp,
-              this.maxHp
-            );
-            this.sound.playImpact(true, true, td.enemy.position);
-            this.showToast('Grapple-Strike Finisher! +Focus · +12 HP', 'gold');
-          }
-        }
-      };
-      return;
-    }
-
-    for (const blk of this.world.counterweightBlocks) {
-      if (blk.latchedPlateId || blk.zone !== this.zone) continue;
-      if (Math.hypot(p.x - blk.position.x, p.z - blk.position.z) < 2.85 && Math.abs(p.y - (blk.position.y - 0.625)) < 1.5) {
-        const sc = projectToScreen(blk.position.x, blk.position.y + 1.1, blk.position.z);
-        this.prompt = {
-          key: 'E',
-          label: 'Push Counterweight',
-          sublabel: 'Slide onto plate',
-          screenX: sc.sx,
-          screenY: sc.sy,
-          visible: sc.visible,
-        };
-        this.currentInteractAction = () => {
-          const dx = blk.position.x - p.x;
-          const dz = blk.position.z - p.z;
-          const len = Math.hypot(dx, dz) || 1;
-          this.puzzle.nudgeCounterweightBlock(this.world, this.physics, blk.id, dx / len, dz / len);
-        };
-        return;
-      }
-    }
-
-    if (this.zone === 'zone3') {
-      const dorsal = this.enemies.getBossDorsalAnchor();
-      if (dorsal && dorsal.grappleable) {
-        const dist = dorsal.position.distanceTo(p);
-        if (dorsal.finisherReady && dist <= 16.0) {
-          const sc = projectToScreen(dorsal.position.x, dorsal.position.y, dorsal.position.z);
-          this.prompt = {
-            key: 'E',
-            label: 'Core Overdrive Takedown',
-            sublabel: 'Finish Sentinel',
-            screenX: sc.sx,
-            screenY: sc.sy,
-            visible: sc.visible,
-          };
-          this.currentInteractAction = () => {
-            if (this.enemies.executeBossFinisher()) {
-              this.cameraRig.addShake(0.75);
-              this.particles.spawnBurst(0, 2.5, -138, 30, 9.5, 0xffd27a);
-            }
-          };
-          return;
-        }
-        if (dist <= 14.0 && dist >= 2.2) {
-          const sc = projectToScreen(dorsal.position.x, dorsal.position.y, dorsal.position.z);
-          this.prompt = {
-            key: 'E',
-            label: 'Rip Dorsal Plate',
-            sublabel: 'Stagger Sentinel',
-            screenX: sc.sx,
-            screenY: sc.sy,
-            visible: sc.visible,
-          };
-          this.currentInteractAction = () => {
-            this.bossDorsalActive = true;
-            this.traversal.startGrapple({
-              id: 'boss_dorsal',
-              zone: 'zone3',
-              position: { x: dorsal.position.x, y: dorsal.position.y, z: dorsal.position.z },
-              radius: 14,
-              label: 'Dorsal Anchor',
-              active: true,
-            });
-          };
-          return;
-        }
-      }
-    }
-
-    const maxGrappleRange = 20 + this.save.upgrades.grappleRange * 4;
-    this.camera.getWorldDirection(_camDir);
-    const anchor = this.traversal.findBestAnchor(
-      this.world.grappleAnchors,
-      maxGrappleRange,
-      this.camera.position,
-      _camDir,
-      this.puzzle.zone2WaterLow
-    );
-    if (anchor) {
-      const sc = projectToScreen(anchor.position.x, anchor.position.y, anchor.position.z);
-      this.prompt = {
-        key: 'E',
-        label: anchor.label,
-        sublabel: 'Kinetix-IV',
-        screenX: sc.sx,
-        screenY: sc.sy,
-        visible: sc.visible,
-      };
-      this.currentInteractAction = () => this.traversal.startGrapple(anchor);
+    const res = updateCollectiblesAndInteractions({
+      dt,
+      totalTime: this.totalTime,
+      crouching,
+      zone: this.zone,
+      hp: this.hp,
+      maxHp: this.maxHp,
+      save: this.save,
+      camera: this.camera,
+      cameraRig: this.cameraRig,
+      world: this.world,
+      physics: this.physics,
+      traversal: this.traversal,
+      puzzle: this.puzzle,
+      combat: this.combat,
+      enemies: this.enemies,
+      checkpoints: this.checkpoints,
+      particles: this.particles,
+      postFx: this.postFx,
+      sound: this.sound,
+      persistAndNotify: (nextSave) => {
+        this.save = nextSave;
+        persistSaveData(this.save);
+        this.savePulseId++;
+        this.onSaveUpdate(this.save);
+      },
+      saveCheckpoint: () => this.saveCheckpoint(),
+      setModeCampfire: () => this.setMode('campfire'),
+      setHp: (hp) => {
+        this.hp = hp;
+        if (hp > this.ghostHp) this.ghostHp = hp;
+      },
+      setBossDorsalActive: (v) => { this.bossDorsalActive = v; },
+      finishVictory: () => this.finishRun('victory'),
+      showToast: (text, tone) => this.showToast(text, tone),
+    });
+    this.prompt = res.prompt;
+    this.currentInteractAction = res.action;
+    if (res.promptWorldPos && this.promptWorldPos) {
+      this.promptWorldPos.copy(res.promptWorldPos);
+      this.hasPromptWorldPos = true;
+    } else {
+      this.hasPromptWorldPos = false;
     }
   }
 
@@ -1581,68 +1177,25 @@ export class GameEngine {
   }
 
   private updateTrapsAndHazards(dt: number, isCrouching: boolean): void {
-    const p = this.traversal.position;
-    const hurtPlayer = (dmg: number, sx: number, sy: number, sz: number) => {
-      if (this.traversal.invulnTimer > 0 || this.mode !== 'playing') return;
-      _hurtSrc.set(sx, sy, sz);
-      this.enemies.onPlayerHit?.(dmg, _hurtSrc);
-    };
-
-    this.hazards.update(
+    runTrapsAndHazards({
       dt,
-      this.totalTime,
-      this.zone,
-      p,
-      this.traversal.grounded,
-      isCrouching || this.traversal.state === 'dodge',
-      this.world,
-      this.physics,
-      {
-        onPlayerHurt: hurtPlayer,
-        onStoneTrigger: () => this.sound.playMechanismStone(),
-        onBurst: (x, y, z, count, speed, colorHex) =>
-          this.particles.spawnBurst(x, y, z, count, speed, colorHex),
-        onEnemyDartHit: (x, y, z, dirX, dirZ, length, halfWidth) => {
-          for (const e of this.enemies.enemies) {
-            if (e.state === 'dead' || e.zone !== this.zone) continue;
-            const rx = e.position.x - x;
-            const rz = e.position.z - z;
-            const along = rx * dirX + rz * dirZ;
-            const side = Math.abs(rx * -dirZ + rz * dirX);
-            if (along > -0.5 && along < length && side < halfWidth + e.radius) {
-              this.enemies.applyDamage(e, 26, 20, 'trap', false);
-            }
-          }
-        },
-      }
-    );
-
-    this.vfx.update(
-      dt,
-      this.totalTime,
-      p,
-      (x, _y, z) => {
-        this.particles.spawnBurst(x, -1.6, z, 18, 6.2, 0xc49c6e);
-        this.cameraRig.addShake(0.35);
-        this.sound.playMechanismStone();
-        if (this.zone === 'zone3' && Math.hypot(p.x - x, p.z - z) < 2.4) {
-          hurtPlayer(20, x, -1.5, z);
-        }
-      },
-      (weapon, amount) => {
-        this.combat.addAmmoPickup(weapon, amount);
-        if (weapon === 'bow') this.arrowsRecovered += amount;
-        this.sound.playReloadClick();
-        const label =
-          weapon === 'pistols'
-            ? `+${amount} 9mm Rounds`
-            : weapon === 'bow'
-            ? `+${amount} Arrows`
-            : `+${amount} Shells`;
-        this.showToast(label, 'neutral');
-      },
-      (damage, sx, sy, sz) => hurtPlayer(damage, sx, sy, sz)
-    );
+      totalTime: this.totalTime,
+      zone: this.zone,
+      mode: this.mode,
+      isCrouching,
+      hazards: this.hazards,
+      vfx: this.vfx,
+      world: this.world,
+      physics: this.physics,
+      traversal: this.traversal,
+      enemies: this.enemies,
+      combat: this.combat,
+      cameraRig: this.cameraRig,
+      particles: this.particles,
+      sound: this.sound,
+      showToast: (text, tone) => this.showToast(text, tone),
+      onArrowRecovered: (amount) => { this.arrowsRecovered += amount; },
+    });
   }
 
   private emitProjectionFrame(): void {
@@ -1747,6 +1300,8 @@ export class GameEngine {
         crouching: false,
         photoMode: true,
         photoYawOffset: this.photoYawOffset,
+        photoFov: this.photoFov,
+        photoRoll: this.photoRoll,
         baseFov: this.save.settings.baseFov,
         reducedMotion: this.save.settings.reducedMotion,
       });
@@ -1946,6 +1501,8 @@ export class GameEngine {
         rightFootHitY,
         baseGroundY: this.traversal.position.y,
         exhausted: this.traversal.staminaExhausted,
+        bowCharge: this.combat.bowCharge,
+        scannerCooldownPct: this.scanner.getCooldownPct(),
         slopePitch:
           leftFootHitY !== null && rightFootHitY !== null
             ? (leftFootHitY - rightFootHitY) * 0.25
@@ -2119,6 +1676,9 @@ export class GameEngine {
     this.renderer.setSize(w, h);
     this.postFx.resize(w, h);
     this.modalNeedsRender = true;
+    if (!this.disposed) {
+      this.postFx.render();
+    }
   }
 
   public dispose(): void {
@@ -2137,6 +1697,7 @@ export class GameEngine {
     this.traversal.dispose();
     this.scanner.dispose();
     this.enemies.dispose();
+    this.character.dispose();
     this.world.dispose();
     this.textures.dispose();
     this.postFx.dispose();

@@ -37,6 +37,7 @@ export class EnemyManager {
   public onBossTelegraph?: () => void;
   public onBossPhaseChange?: (phase: 1 | 2 | 3) => void;
   public onSniperGlint?: (pos: THREE.Vector3) => void;
+  public onScoutAlert?: (pos: THREE.Vector3) => void;
   public onEnemyDefeated?: (enemy: EnemyEntity, source?: 'combat' | 'stealth' | 'trap') => void;
   public onSpawnAmmoPickup?: (pos: THREE.Vector3, weapon: WeaponId, amount: number) => void;
   public onPillarShatter?: (pillarIndex: number, pos: THREE.Vector3) => void;
@@ -576,6 +577,7 @@ export class EnemyManager {
             if (e.suspicion >= 1) {
               e.alerted = true;
               e.state = 'chase';
+              this.onScoutAlert?.(e.position);
               this.notifySound(e.position.x, e.position.z, 12.0, currentZone);
             }
           }
@@ -605,6 +607,7 @@ export class EnemyManager {
           if (e.suspicion >= 1) {
             e.alerted = true;
             e.state = 'chase';
+            this.onScoutAlert?.(e.position);
           }
         }
         if (e.stateTimer <= 0) {

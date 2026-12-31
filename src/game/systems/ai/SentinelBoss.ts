@@ -29,7 +29,11 @@ export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
     roughness: 0.25,
     metalness: 0.94,
   });
-  const ironMat = new THREE.MeshStandardMaterial({ color: 0x26292c, roughness: 0.38, metalness: 0.88 });
+  const ironMat = new THREE.MeshStandardMaterial({
+    color: 0x454d55,
+    roughness: 0.48,
+    metalness: 0.62,
+  });
   const chromeMat = new THREE.MeshStandardMaterial({ color: 0xd0d4d8, roughness: 0.16, metalness: 0.98 });
   const coreMat = new THREE.MeshStandardMaterial({
     color: 0xffc05e,
@@ -84,6 +88,13 @@ export function buildBronzeSentinelMesh(textures?: ProceduralTextureSet): {
   breastTrim.position.set(0, 5.12, 0);
   const backPack = new THREE.Mesh(new THREE.BoxGeometry(2.05, 1.9, 0.72), ironMat);
   backPack.position.set(0, 4.35, 1.08);
+  const backFrame = new THREE.Mesh(new THREE.BoxGeometry(1.76, 1.56, 0.08), brassMat);
+  backFrame.position.set(0, 4.35, 1.44);
+  const backCorePanel = new THREE.Mesh(new THREE.BoxGeometry(1.48, 1.24, 0.1), ironMat);
+  backCorePanel.position.set(0, 4.35, 1.46);
+  const backVent = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.24, 0.06), coreMat);
+  backVent.position.set(0, 4.35, 1.51);
+  g.add(backFrame, backCorePanel, backVent);
 
   const dorsalAnchor = new THREE.Group();
   dorsalAnchor.position.set(0, 5.55, 1.45);

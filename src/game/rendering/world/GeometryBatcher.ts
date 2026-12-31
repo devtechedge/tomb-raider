@@ -6,6 +6,8 @@ export interface BatchStats {
   mergedMeshes: number;
   trianglesPreserved: number;
   drawCallsSaved: number;
+  zone2Meshes?: THREE.Object3D[];
+  zone3Meshes?: THREE.Object3D[];
 }
 
 export interface BatchOptions {
@@ -17,6 +19,8 @@ export interface BatchOptions {
   targetParent?: THREE.Object3D;
   /** Dispose original source geometries once merged into a batch buffer. */
   disposeSources?: boolean;
+  /** Split merged static batches by world-Z zone (z1 >= -44, z2 -104..-44, z3 < -104) for gate occlusion culling. */
+  splitByZone?: boolean;
 }
 
 /**
@@ -98,6 +102,7 @@ interface BucketEntry {
   castShadow: boolean;
   receiveShadow: boolean;
   renderOrder: number;
+  zoneBucket: 'all' | 'z1' | 'z2' | 'z3';
   meshes: THREE.Mesh[];
   localMatrices: THREE.Matrix4[];
   needsUv1: boolean;
@@ -134,9 +139,31 @@ export function batchGroupStaticMeshes(root: THREE.Object3D, options: BatchOptio
     candidates.push(obj);
   });
 
+  const worldCenter = new THREE.Vector3();
+  const splitByZone = options.splitByZone ?? false;
+  const zone2Meshes: THREE.Object3D[] = [];
+  const zone3Meshes: THREE.Object3D[] = [];
+
   for (const mesh of candidates) {
     const mat = mesh.material as THREE.Material;
-    const key = `${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}`;
+    let zoneBucket: 'all' | 'z1' | 'z2' | 'z3' = 'all';
+    if (splitByZone) {
+      mesh.geometry.computeBoundingBox();
+      if (mesh.geometry.boundingBox) {
+        mesh.geometry.boundingBox.getCenter(worldCenter);
+        worldCenter.applyMatrix4(mesh.matrixWorld);
+        const spanZ =
+          (mesh.geometry.boundingBox.max.z - mesh.geometry.boundingBox.min.z) *
+          Math.abs(mesh.scale.z);
+        // Only split meshes localized inside Zone 2 or Zone 3; leave spanning geometry visible
+        if (spanZ < 38 && worldCenter.z < -104) zoneBucket = 'z3';
+        else if (spanZ < 38 && worldCenter.z < -44) zoneBucket = 'z2';
+        else zoneBucket = 'z1';
+      } else {
+        zoneBucket = 'z1';
+      }
+    }
+    const key = `${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}|${zoneBucket}`;
     let entry = buckets.get(key);
     if (!entry) {
       entry = {
@@ -144,6 +171,7 @@ export function batchGroupStaticMeshes(root: THREE.Object3D, options: BatchOptio
         castShadow: mesh.castShadow,
         receiveShadow: mesh.receiveShadow,
         renderOrder: mesh.renderOrder,
+        zoneBucket,
         meshes: [],
         localMatrices: [],
         needsUv1: false,
@@ -203,11 +231,13 @@ export function batchGroupStaticMeshes(root: THREE.Object3D, options: BatchOptio
     merged.computeBoundingBox();
 
     const batchMesh = new THREE.Mesh(merged, bucket.material);
-    batchMesh.name = `StaticBatch_${bucket.material.name || bucket.material.uuid.slice(0, 6)}`;
+    batchMesh.name = `StaticBatch_${bucket.zoneBucket}_${bucket.material.name || bucket.material.uuid.slice(0, 6)}`;
     batchMesh.castShadow = bucket.castShadow;
     batchMesh.receiveShadow = bucket.receiveShadow;
     batchMesh.renderOrder = bucket.renderOrder;
     targetParent.add(batchMesh);
+    if (bucket.zoneBucket === 'z2') zone2Meshes.push(batchMesh);
+    else if (bucket.zoneBucket === 'z3') zone3Meshes.push(batchMesh);
 
     for (const m of bucket.meshes) {
       sourceGeosToDispose.add(m.geometry);
@@ -232,6 +262,8 @@ export function batchGroupStaticMeshes(root: THREE.Object3D, options: BatchOptio
     mergedMeshes,
     trianglesPreserved,
     drawCallsSaved: Math.max(0, sourceMeshes - mergedMeshes),
+    zone2Meshes,
+    zone3Meshes,
   };
 }
 

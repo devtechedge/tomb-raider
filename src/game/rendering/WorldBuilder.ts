@@ -10,6 +10,8 @@ import {
   buildShardMesh,
   createSharedCollectibleAssets,
   createSkyDome,
+  disposeCachedCampMaterials,
+  disposeCachedSkyPropMaterials,
   type WorldBuildState,
   type WorldMaterialLibrary,
   type WorldRefs,
@@ -17,8 +19,10 @@ import {
 import { buildSluiceZone } from './world/SluiceBuilder';
 import { buildCisternZone } from './world/CisternBuilder';
 import { buildAstrolabeZone } from './world/AstrolabeBuilder';
-import { batchFoliageGroup, batchGroupStaticMeshes } from './world/GeometryBatcher';
+import { batchGroupStaticMeshes } from './world/GeometryBatcher';
 import { applyEnvironmentDetailPass } from './world/EnvironmentDetailPass';
+import { buildInstancedFlames } from './world/InstancedFlames';
+import { buildWindFoliageBatches } from './world/WindFoliageBatch';
 
 export type { WorldRefs };
 
@@ -398,10 +402,11 @@ export function buildWorld(
   // Add seam weathering, instanced rubble scatter, wet-line/foam trim, and volumetric dust shafts
   applyEnvironmentDetailPass(state);
 
-  // Consolidate foliage sub-meshes (each swaying Group becomes 1–2 draw calls)
-  for (const fg of state.foliageGroups) {
-    batchFoliageGroup(fg);
-  }
+  // Replace ~33 flame sprite triplets with 1 GPU-instanced procedural FBM flame billboard mesh
+  const flameBatch = buildInstancedFlames(group, state.flameMeshes);
+
+  // Collapse ~33 animated foliage Groups into ~2 merged GPU vertex-wind meshes
+  const foliageBatch = buildWindFoliageBatches(group, state.foliageGroups);
 
   // Build exclusion set of all animated, interactive, destructible, or named meshes
   const excludeBatch = new Set<THREE.Object3D>([
@@ -414,6 +419,8 @@ export function buildWorld(
     crownAltar,
     crownBeam,
     dustPoints,
+    ...foliageBatch.meshes,
+    ...(flameBatch ? [flameBatch.mesh] : []),
   ]);
   const addAll = (items: Iterable<THREE.Object3D>) => {
     for (const item of items) excludeBatch.add(item);
@@ -521,10 +528,11 @@ export function buildWorld(
   if (cogL instanceof THREE.Group) batchGroupStaticMeshes(cogL, { disposeSources: true });
   if (cogR instanceof THREE.Group) batchGroupStaticMeshes(cogR, { disposeSources: true });
 
-  batchGroupStaticMeshes(group, {
+  const staticBatchStats = batchGroupStaticMeshes(group, {
     exclude: excludeBatch,
     batchTransparent: true,
     disposeSources: true,
+    splitByZone: true,
   });
 
   physics.rebuildSpatialGrid();
@@ -556,6 +564,8 @@ export function buildWorld(
         }
       }
     });
+    disposeCachedSkyPropMaterials();
+    disposeCachedCampMaterials();
   };
 
   return {
@@ -618,6 +628,10 @@ export function buildWorld(
     shortcuts,
     shortcutMeshes,
     scannableMeshes: state.scannableMeshes,
+    flameShaderMat: flameBatch?.material ?? null,
+    foliageWindUniforms: foliageBatch.uniforms,
+    zone2Batches: staticBatchStats.zone2Meshes ?? [],
+    zone3Batches: staticBatchStats.zone3Meshes ?? [],
     dispose,
   };
 }

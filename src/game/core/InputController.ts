@@ -336,13 +336,14 @@ export class InputController {
         this.jumpQueued = true;
       }
     }
-    if (e.code === 'KeyE') this.actions.onInteract();
-    if (e.code === 'KeyQ') this.actions.onShoulderSwap();
-    if (e.code === 'KeyR') this.actions.onReload();
-    if (e.code === 'KeyF') this.actions.onToggleFocus();
-    if (e.code === 'KeyH') this.actions.onBandage();
-    if (e.code === 'KeyG') this.actions.onDistraction();
-    if (e.code === 'Tab' || e.code === 'KeyV') this.actions.onScanner();
+    const kb = settings.keybinds;
+    if (e.code === kb.interact) this.actions.onInteract();
+    if (e.code === kb.shoulderSwap) this.actions.onShoulderSwap();
+    if (e.code === kb.reload) this.actions.onReload();
+    if (e.code === kb.focus) this.actions.onToggleFocus();
+    if (e.code === kb.bandage) this.actions.onBandage();
+    if (e.code === kb.distraction) this.actions.onDistraction();
+    if (e.code === 'Tab' || e.code === kb.scanner) this.actions.onScanner();
     if (e.code === 'Digit1') this.actions.onSwitchWeapon('pistols');
     if (e.code === 'Digit2') this.actions.onSwitchWeapon('bow');
     if (e.code === 'Digit3') this.actions.onSwitchWeapon('scattergun');

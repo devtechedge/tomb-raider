@@ -31,6 +31,17 @@ function getCampSharedMats() {
   };
 }
 
+export function disposeCachedCampMaterials(): void {
+  _brazierCoalsMat?.dispose();
+  _brazierEmberGlowMat?.dispose();
+  _campfireAshMat?.dispose();
+  _campfireEmberMat?.dispose();
+  _brazierCoalsMat = null;
+  _brazierEmberGlowMat = null;
+  _campfireAshMat = null;
+  _campfireEmberMat = null;
+}
+
 export function buildBrazier(
   parent: THREE.Group,
   textures: ProceduralTextureSet,

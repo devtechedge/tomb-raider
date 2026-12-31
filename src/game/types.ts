@@ -36,6 +36,15 @@ export type CombatDifficulty = 'explorer' | 'raider' | 'apex';
 export type PuzzleDifficulty = 'guided' | 'standard' | 'purist';
 export type GraphicsQuality = 'auto' | 'low' | 'medium' | 'high';
 export type InputTriggerMode = 'hold' | 'toggle';
+export type ColorblindMode = 'default' | 'deuteranopia' | 'protanopia' | 'tritanopia';
+export type KeybindAction =
+  | 'interact'
+  | 'scanner'
+  | 'focus'
+  | 'reload'
+  | 'bandage'
+  | 'distraction'
+  | 'shoulderSwap';
 
 export type MasteryMedal = 'none' | 'bronze' | 'silver' | 'gold' | 'obsidian';
 
@@ -64,6 +73,8 @@ export interface GameSettings {
   reducedMotion: boolean;
   audioCaptions: boolean;
   highContrastScanner: boolean;
+  colorblindMode: ColorblindMode;
+  keybinds: Record<KeybindAction, string>;
   ngPlus: NgPlusModifiers;
 }
 
@@ -451,4 +462,5 @@ export interface HudSnapshot {
   bowSweetSpot?: boolean;
   grappleStrikeTarget?: boolean;
   cinematicActive?: boolean;
+  colorblindMode?: ColorblindMode;
 }

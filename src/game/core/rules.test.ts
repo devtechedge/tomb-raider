@@ -10,12 +10,15 @@ import {
   computeStealthFillRate,
   createDefaultSaveData,
   createSeededRng,
+  DEFAULT_KEYBINDS,
+  formatKeyCode,
   formatSplitDelta,
   formatTime,
   getBossPhase,
   getBowDrawMultiplier,
   getBowReloadSpeedMultiplier,
   getCombatMultipliers,
+  getReticlePalette,
   getScannerEchoDuration,
   getScannerRange,
   getZoneEnvConfig,
@@ -397,4 +400,28 @@ test('v2 to v3 save migration populates split audio sliders and personal-best sp
   assert.equal(withSplits.settings.sfxVolume, 0);
   assert.equal(withSplits.settings.ambienceVolume, 0.35);
 });
+
+test('getReticlePalette returns distinct colorblind-safe palettes for all modes', () => {
+  const def = getReticlePalette('default');
+  const deut = getReticlePalette('deuteranopia');
+  const trit = getReticlePalette('tritanopia');
+  assert.notEqual(def.bowSweet, deut.bowSweet);
+  assert.notEqual(def.danger, deut.danger);
+  assert.notEqual(deut.lockPrimary, trit.lockPrimary);
+  assert.equal(def.lockPrimary, '#52c7c2');
+});
+
+test('formatKeyCode formats standard keyboard codes cleanly', () => {
+  assert.equal(formatKeyCode('KeyE'), 'E');
+  assert.equal(formatKeyCode('Digit2'), '2');
+  assert.equal(formatKeyCode('Space'), 'Space');
+  assert.equal(formatKeyCode('Tab'), 'Tab');
+});
+
+test('createDefaultSaveData includes complete default keybinds', () => {
+  const save = createDefaultSaveData();
+  assert.deepEqual(save.settings.keybinds, DEFAULT_KEYBINDS);
+  assert.equal(save.settings.colorblindMode, 'default');
+});
+
 

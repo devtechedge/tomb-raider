@@ -95,6 +95,8 @@ export class CameraRig {
       crouching: boolean;
       photoMode: boolean;
       photoYawOffset: number;
+      photoFov?: number;
+      photoRoll?: number;
       baseFov?: number;
       reducedMotion?: boolean;
     }
@@ -203,12 +205,15 @@ export class CameraRig {
       this.smoothedPos.z
     );
     camera.lookAt(this.smoothedLook);
-    if (Math.abs(this.recoilRoll) > 0.0005 || shake > 0.001) {
-      camera.rotateZ(this.recoilRoll * (options.reducedMotion ? 0.35 : 1.0) + shakeRoll);
+    const photoRoll = options.photoMode ? (options.photoRoll ?? 0) : 0;
+    if (Math.abs(this.recoilRoll) > 0.0005 || shake > 0.001 || Math.abs(photoRoll) > 0.0005) {
+      camera.rotateZ(photoRoll + this.recoilRoll * (options.reducedMotion ? 0.35 : 1.0) + shakeRoll);
     }
 
     const base = options.baseFov ?? 58;
-    const targetFov = options.focusActive
+    const targetFov = options.photoMode && options.photoFov
+      ? THREE.MathUtils.clamp(options.photoFov, 28, 95)
+      : options.focusActive
       ? Math.max(38, base - 12)
       : options.aiming
       ? Math.max(34, base - 16)
